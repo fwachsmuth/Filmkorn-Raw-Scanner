@@ -7,13 +7,24 @@ from PIL import Image, ImageDraw, ImageFont
 from picamera2 import MappedArray
 
 
+def inset_bounds(width, height):
+    """Return left, top, right and bottom for the RAW exposure meter."""
+    # Keep one eighth clear on each side, rounded up to whole Bayer cells.
+    # Centre a 4:3 rectangle on the same Bayer phase in both scanner modes.
+    dx = 2 * ((width + 15) // 16)
+    meter_height = (width - 2 * dx) * 3 // 4
+    dy = 2 * ((height - meter_height) // 4)
+    return dx, dy, width - dx, height - dy
+
+
 def measure(buffer, config):
     width, height = config["size"]
     fmt = config["format"]
     if fmt not in ("SGRBG12", "SRGGB12", "SBGGR12", "SGBRG12"):
         raise ValueError(f"Expected unpacked 12-bit Bayer data, got {fmt}")
     # Rows may have padding. Each sensor site occupies the low 12 bits of a word.
-    raw = buffer[:height, :width * 2].view("<u2")
+    left, top, right, bottom = inset_bounds(width, height)
+    raw = buffer[top:bottom, left * 2:right * 2].view("<u2")
     counts = np.zeros((3, 128))
     clipped = [0, 0, 0]
     # Sample whole Bayer cells for the graph, but check every site for clipping.
@@ -40,7 +51,7 @@ def draw_histogram(counts, clipped, exposure):
         font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 15)
     except OSError:
         font = ImageFont.load_default()
-    draw.text((6, 2), f"RAW   {exposure / 1000:.2f} ms", font=font, fill="white")
+    draw.text((6, 2), f"RAW inset  {exposure / 1000:.2f} ms", font=font, fill="white")
     draw.text((184, 2), "CLIP", font=font, fill="white")
     # Log heights keep small highlights visible alongside the film border.
     bars = np.log1p(counts)

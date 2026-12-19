@@ -141,11 +141,32 @@ class Capture(unittest.TestCase):
 
 
 class Histogram(unittest.TestCase):
+    def test_inset_edges_and_bayer_order(self):
+        for width, height, dx, dy in ((4056, 3040, 508, 380), (2028, 1520, 254, 190)):
+            left, top, right, bottom = raw_histogram.inset_bounds(width, height)
+            self.assertEqual((left, top, width - right, height - bottom), (dx, dy, dx, dy))
+            self.assertEqual(3 * (right - left), 4 * (bottom - top))
+            raw = np.full((height, width + 8), 4095, dtype="<u2")
+            film = raw[dy:height-dy, dx:width-dx]
+            film[:] = 320
+            film[0, 0] = film[-1, -1] = 4095
+            film[0, -1] = 4095
+            for fmt in ("SGRBG12", "SRGGB12", "SBGGR12", "SGBRG12"):
+                with self.subTest(width=width, fmt=fmt):
+                    config = {"size": (width, height), "format": fmt}
+                    counts, clipped = raw_histogram.measure(raw.view("u1"), config)
+                    sites = fmt[1] + fmt[2] + fmt[4]
+                    self.assertEqual(clipped, [sites.count(c) for c in "RGB"])
+                    samples = film[::8, ::8].size
+                    np.testing.assert_array_equal(counts.sum(axis=1), [samples] * 3)
+                    self.assertEqual(counts[:, -1].sum(), 0.5 if fmt[1] == "G" else 1)
+
     def test_counts_include_unsampled_sites_and_ignore_padding(self):
         raw = np.full((16, 20), 4095, dtype="<u2")
         raw[:, :16] = 4094
         raw[4:6, 6:8] = 4095
-        raw[2, 1] = 4095
+        raw[2, 3] = 4095
+        raw[2, 1] = 4095  # Just outside the inset.
         config = {"size": (16, 16), "format": "SGRBG12"}
         counts, clipped = raw_histogram.measure(raw.view("u1"), config)
         self.assertEqual(clipped, [2, 2, 1])
