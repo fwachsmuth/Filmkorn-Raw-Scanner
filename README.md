@@ -11,11 +11,17 @@ Yes, it is. Now anyone can build a scanner that digitizes their films gently and
 
 *(Click to play on Youtube)*
 
+## Filmkorn DNG Tool
+
+Scanned with firmware 1.0.0 or earlier? Use the [DNG Tool](host-computer/dng-tool/) to correct the color tags before importing your scans into DaVinci Resolve.
+
+[Mac (Apple silicon, ZIP)](https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-macOS.zip) · [Windows x64](https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-Windows-x64.exe) · [Windows ARM64](https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-Windows-ARM64.exe) · [Windows x86](https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-Windows-x86.exe)
+
 ## Links
 - You find extensive documentation on the [Project Wiki](https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/wiki) (English and German)
 - [Example Demo Video](https://www.youtube.com/watch?v=y674Rku_erA) (compressed, since Youtube)
 - [Shop 🛒](https://lectronz.com/a/PGcJh6Vl) to get a ready-made and populated Controller PCB and optionally some special accessories
-- The latest [Image file](https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases) for the Raspberry Pi
+- [Latest Raspberry Pi image](https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/latest)
 - Got your Scanner? [Getting Started](https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/wiki/3.-User-Guide-EN)
 
 **Special offer: Send me detailed photos and a description of converting another projector (Bauer, Eumig, whatever) for publication on this page, and I’ll refund the cost of the Scan‑Controller on request!**
