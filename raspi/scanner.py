@@ -4426,6 +4426,50 @@ def _sync_folder_to_usb(folder_name: str) -> None:
         logging.warning("USB folder sync: failed for '%s': %s", folder_name, exc)
 
 
+_dng_usb_lock = threading.Lock()
+
+
+def _sync_dng_tool_to_usb(usb_root: str = "/mnt/usb") -> None:
+    """Refresh only the four portable apps, whether or not a host is paired."""
+    folder = "Filmkorn DNG Tool"
+    src = os.path.join(repo_root, "host-computer", "helper", "tools", folder)
+    files = [
+        "Filmkorn DNG Tool.app/Contents/CodeResources",  # Stapled Apple notarization ticket
+        "Filmkorn DNG Tool.app/Contents/Info.plist",
+        "Filmkorn DNG Tool.app/Contents/MacOS/FilmkornDNG",
+        "Filmkorn DNG Tool.app/Contents/Resources/FilmkornDNG.icns",
+        "Filmkorn DNG Tool.app/Contents/_CodeSignature/CodeResources",
+        "Filmkorn DNG Tool (Windows x64).exe",
+        "Filmkorn DNG Tool (Windows x86).exe",
+        "Filmkorn DNG Tool (Windows ARM64).exe",
+    ]
+    # Startup and the ready screen can notice the same drive at once.
+    with _dng_usb_lock:
+        if not os.path.ismount(usb_root):
+            return
+        dst = os.path.join(usb_root, folder)
+        try:
+            if os.path.islink(dst):
+                logging.warning("DNG Tool: skipping USB symlink %s", dst)
+                return
+            for name in files:
+                path = os.path.join(src, name)
+                if not os.path.isfile(path) or os.path.islink(path):
+                    logging.warning("DNG Tool: missing portable file %s, skipping update", path)
+                    return
+            # exFAT timestamps can differ from Git checkout times. Compare contents
+            # and finish transferring the new files before replacing existing ones.
+            result = subprocess.run(
+                ["rsync", "--checksum", "--delay-updates", "--files-from=-", src + "/", folder + "/"],
+                cwd=usb_root, input="\n".join(files) + "\n", text=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30,
+            )
+            if result.returncode:
+                logging.warning("DNG Tool: USB copy failed (%s): %s", result.returncode, result.stderr.strip())
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logging.warning("DNG Tool: USB copy failed: %s", exc)
+
+
 def _ensure_install_bundle_on_usb() -> None:
     """Keep Pair Filmkorn-Scanner (Mac).app on USB up to date.
 
@@ -4577,6 +4621,8 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
             # USB is now mounted, show ready screen (only if not in menu mode)
             if storage_location == 1 and not menu_mode:
                 show_screen("ready-to-scan-local")
+        if target_conf == LSYNCD_CONF_LOCAL:
+            _sync_dng_tool_to_usb()
         if target_conf == LSYNCD_CONF_NET:
             user_and_host = _read_user_and_host()
             host = user_and_host.split("@", 1)[-1] if user_and_host else None
@@ -5135,10 +5181,13 @@ def setup():
     # When storage_location==1 and USB not mounted, this blocks until user plugs USB.
     switch_lsyncd_config(storage_location)
 
-    # Keep Install Remote Scanning bundle and asset folders on USB current.
+    # Local mode already copied the DNG Tool when selecting the drive.
+    # Also offer it on a drive present at startup when scanning over the network.
     # Run after switch_lsyncd_config so we see USB once it has been waited for.
     if os.path.ismount("/mnt/usb"):
         _ensure_install_bundle_on_usb()
+        if storage_location != 1:
+            _sync_dng_tool_to_usb()
         _sync_folder_to_usb("Davinci Resolve Assets")
         _sync_folder_to_usb("3D-printable Parts")
     # ---- Make sure we only run once, to avoid horrible crashes ¯\_(ツ)_/¯ 
