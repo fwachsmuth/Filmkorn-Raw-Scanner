@@ -5,6 +5,7 @@
   "locale.title": "Sprache wählen",
   "locale.current": "Aktuell: {name}",
 
+  "screen.dng-error.title": "DNG nicht gespeichert",
   "screen.insert-film.title": "Film einlegen",
   "screen.no-drive-connected.title": "USB-Drive\nanschließen",
   "screen.checking-filesystem.title": "Dateisystem\nwird geprüft...",

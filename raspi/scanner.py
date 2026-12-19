@@ -6,6 +6,7 @@ from typing import Optional
 import argparse
 import enum
 import errno
+import io
 import math
 import subprocess
 import sys
@@ -30,6 +31,11 @@ from smbus2 import SMBus
 from picamera2 import Picamera2, Preview
 from libcamera import Transform, controls
 from datetime import datetime
+from raw_histogram import RawHistogram
+
+repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.append(os.path.join(repo_root, "host-computer", "dng-tool", "tools"))
+import filmkorn_dng_normalize as dng
 
 # basic configuration variables
 RAW_DIRS_PATH = "/mnt/ramdisk/" # This is where the camera saves to. Has to end with a slash
@@ -57,7 +63,6 @@ LSYNCD_ACTIVE_CONF = os.path.join(LSYNCD_DIR, "lsyncd.active.conf")
 LSYNCD_CONF_NET = os.path.join(LSYNCD_DIR, "lsyncd-to-host.conf")
 LSYNCD_CONF_LOCAL = os.path.join(LSYNCD_DIR, "lsyncd-local-hd.conf")
 
-AUTO_SHUTTER_SPEED = 0  # Zero enables AE, used in Preview mode
 DISK_SPACE_WAIT_THRESHOLD = 200_000_000  # 200 MB
 DISK_SPACE_ABORT_THRESHOLD = 30_000_000  # 30 MB
 FPS_AVG_WINDOW = 0  # 0 = all frames in scan, >0 = rolling window size
@@ -100,7 +105,9 @@ sleep_button_armed = True
 idle_since = None
 _scan_idle_since = None  # monotonic timestamp of first consecutive IDLE during active scan
 SCAN_IDLE_TIMEOUT = 3.0  # seconds of continuous IDLE during scan before re-sending READY
-shutter_speed = AUTO_SHUTTER_SPEED
+shutter_speed = None
+preview_zoom = 0  # Lamp off
+histogram = None
 # Per-frame sensor-clock calibration for transport-frame drain.
 # Recorded after each saved frame to anchor SensorTimestamp ↔ monotonic mapping.
 _last_frame_sensor_ts = None   # SensorTimestamp (camera clock, nanoseconds)
@@ -218,7 +225,6 @@ BOARD_REV_FILE = os.path.join(os.path.dirname(__file__), ".board_revision")
 current_locale = "en"
 _translations: dict = {}
 
-repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 current_version_label = None
 mcu_flash_in_progress = False
 mcu_flash_checked = False
@@ -306,9 +312,14 @@ SCAN_BLOCKING_SCREENS = {
     "no-drive-connected",
     "no-host-computer-paired-yet",
     "no-camera-connected",
+    "dng-error",
 }
 
 SCREEN_DEFINITIONS = {
+    "dng-error": {
+        "icon_name": "warning.png",
+        "title_key": "screen.dng-error.title",
+    },
     "insert-film": {
         "icon_name": "film.png",
         "title_key": "screen.insert-film.title",
@@ -528,6 +539,11 @@ class State:
             logging.warning("start_scan: blocked - no camera connected")
             tell_arduino(Command.SCAN_REJECTED)
             return
+        if shutter_speed is None:
+            logging.warning("Waiting for the exposure setting before scanning")
+            tell_arduino(Command.SCAN_REJECTED)
+            tell_arduino(Command.TELL_INITVALUES)
+            return
         if storage_location == 1 and not os.path.ismount("/mnt/usb"):
             logging.warning("start_scan: blocked - no USB drive connected")
             tell_arduino(Command.SCAN_REJECTED)
@@ -560,7 +576,6 @@ class State:
         global sleep_mode
         sleep_mode = False
         self.warmup_needed = True
-        set_zoom_mode_1_1()
         set_lamp_on()
         self.set_raws_path()
         logging.info("Started scanning")
@@ -3309,7 +3324,8 @@ def _format_shutter_speed(speed_us: int) -> str:
 def update_shutter_overlay(speed_us: int):
     global last_shutter_value
     last_shutter_value = speed_us
-    _render_scan_overlay()
+    if current_screen or state.scanning:
+        _render_scan_overlay()
 
 def cleanup_terminal():
     print("Restoring terminal settings...")
@@ -3337,6 +3353,10 @@ def _show_tty_warning(text: str):
 
 def _enter_sleep_mode():
     global sleep_mode, preview_started, camera_running, pairing_mode, current_screen, pairing_exit_pending
+    global preview_zoom, histogram, shutter_speed
+    shutter_speed = None
+    preview_zoom = 0
+    histogram = None
     logging.info("Entering sleep mode")
     if pairing_mode:
         logging.info("pairing: exiting pairing screen due to sleep")
@@ -3394,6 +3414,8 @@ def _exit_sleep_mode():
             except Exception:
                 pass
         camera_start()
+        _apply_camera_controls()
+        _apply_zoom()
         overlay_supported = True
         overlay_ready = True
     elif no_camera:
@@ -3431,6 +3453,8 @@ def _exit_sleep_mode():
     last_usb_speed_check = 0.0
 
 def _post_wake_checks():
+    if shutter_speed is None and not sleep_mode and not state.scanning:
+        tell_arduino(Command.TELL_INITVALUES)
     _check_usb_power_warning()
     if (
         storage_location == 1
@@ -3474,10 +3498,23 @@ def _reset_sleep_button_state():
     last_sleep_button_change = time.monotonic()
     sleep_button_armed = (last_sleep_button_state == 1)
 
+def _exposure_controls():
+    if shutter_speed is None or (preview_zoom > 1 and not state.scanning):
+        return {
+            "AeEnable": True, "ExposureTime": 0, "AnalogueGain": 0.0,
+            "FrameDurationLimits": (100, 83_333),
+        }
+    # The preview configuration otherwise limits long exposures to about 1/12 s.
+    return {
+        "AeEnable": False, "ExposureTime": shutter_speed, "AnalogueGain": 1.0,
+        "FrameDurationLimits": (100, 1_000_000),
+    }
+
+
 def _apply_camera_controls():
     awb_mode_setting = _get_current_awb_mode()
     camera.set_controls({
-        "AeEnable": True,
+        **_exposure_controls(),
         "AwbEnable": True,
         "AwbMode": awb_mode_setting,
         "Brightness": 0.0,
@@ -3516,6 +3553,7 @@ def _reconfigure_camera(raw_size):
     _apply_camera_controls()
     default_scaler_crop = None
     camera_start()
+    _apply_zoom()
     overlay_ready = True
     overlay_supported = True
     if overlay_snapshot is not None:
@@ -3529,7 +3567,7 @@ def showInsertFilm(arg_bytes=None):
     if current_screen in SCAN_BLOCKING_SCREENS:
         last_status_screen = "insert-film"
         return
-    # When user has lamp on (preview only, no overlay), don't replace the preview with the overlay
+    # Leave the live preview visible while the lamp is on.
     if current_screen is not None:
         logging.info("Showing Screen: Please insert film")
         show_screen("insert-film")
@@ -3541,7 +3579,7 @@ def showReadyToScan(arg_bytes=None):
     ready_to_scan = True
     if current_screen in SCAN_BLOCKING_SCREENS:
         return
-    # When user has lamp on (preview only, no overlay), don't replace the preview with the overlay
+    # Leave the live preview visible while the lamp is on.
     if current_screen is not None:
         logging.info("Showing Screen: Ready to Scan")
         show_ready_to_scan()
@@ -3635,7 +3673,7 @@ def _ramdisk_empty_poll_loop():
             os.sync()
         except OSError:
             pass
-        if not shutting_down:
+        if not shutting_down and current_screen != "dng-error":
             if last_status_screen:
                 show_screen(last_status_screen)
             else:
@@ -3689,10 +3727,39 @@ def camera_start():
 def camera_stop():
     return
 
-def set_auto_exposure(enabled: bool):
+def _preview_frame(request):
+    global histogram
+    panel = histogram
+    if panel is None or state.scanning or current_screen or sleep_mode:
+        return
+    try:
+        panel.draw(request)
+    except Exception:
+        # A preview failure must never stop the camera request loop.
+        logging.exception("RAW histogram unavailable")
+        if histogram is panel:
+            histogram = None
+
+
+def _apply_exposure():
+    global histogram
+    histogram = None
     if no_camera:
         return
-    camera.set_controls({"AeEnable": enabled})
+    camera.set_controls(_exposure_controls())
+    if preview_zoom == 1 and not state.scanning and shutter_speed is not None:
+        histogram = RawHistogram(shutter_speed)
+
+
+def _apply_zoom():
+    _apply_exposure()
+    if preview_zoom == 3:
+        set_zoom_crop(1 / 3, 1 / 3, 1 / 3, 1 / 3)
+    elif preview_zoom == 6:
+        set_zoom_crop(0.42, 0.42, 1 / 6, 1 / 6)
+    else:
+        set_zoom_crop(0.0, 0.0, 1.0, 1.0)
+
 
 def set_zoom_crop(x_frac: float, y_frac: float, w_frac: float, h_frac: float):
     if no_camera or sensor_size is None:
@@ -4739,7 +4806,6 @@ def check_available_disk_space():
     available = get_available_disk_space()
     if available < DISK_SPACE_WAIT_THRESHOLD:   # 200 MB
         logging.warning(f"Only {available} bytes left on the volume; waiting for more space")
-        set_auto_exposure(True)
         show_screen("waiting-for-files-to-sync")
         last_available = available
         last_increase_at = time.time()
@@ -4772,22 +4838,10 @@ def set_init_values(arg_bytes):
         logging.info("board_rev: dotfile missing, requesting from Arduino")
         tell_arduino(Command.TELL_BOARD_REV)
 
-    exposure_val = arg_bytes[1] << 8 | arg_bytes[0]
-    logging.info(f"Received currently set Exposure Value: {exposure_val}")
-
-    # ADC is 10-bit (0-1023); values above that indicate corrupted I2C data
-    if exposure_val > 1023:
-        logging.error(
-            "Ignoring SET_INITVALUES: exposure %d exceeds ADC range (raw: %s)",
-            exposure_val, list(arg_bytes),
-        )
+    if not set_exposure(arg_bytes):
         return
-
-    # calculate the pot value into meaningful new shutter speeds
-    global shutter_speed
-    shutter_speed = int(math.exp(exposure_val * EXPOSURE_VAL_FACTOR) * SHUTTER_SPEED_RANGE[0])
-    logging.info(f"This equals shutter speed {shutter_speed} µs")
-    update_shutter_overlay(shutter_speed)
+    if preview_zoom:
+        return
 
     if current_screen in SCAN_BLOCKING_SCREENS:
         logging.info("Skipping initial screen (current blocking screen: %s)", current_screen)
@@ -4798,26 +4852,25 @@ def set_init_values(arg_bytes):
         logging.info("Starting with Screen \"Ready to scan\"")
         show_ready_to_scan()
 
-def set_zoom_mode_1_1(arg_bytes=None):
-    set_auto_exposure(True)
-    set_zoom_crop(0.0, 0.0, 1.0, 1.0)
-    logging.info("Changing Preview Zoom Level to 1:1")
+def _show_preview(zoom):
+    global preview_zoom
+    camera_start()
+    preview_zoom = zoom
+    if zoom == 1 and shutter_speed is None:
+        tell_arduino(Command.TELL_INITVALUES)
+    _apply_zoom()
+    clear_overlay()
+    logging.info("Preview zoom %d:1", zoom)
 
-def set_zoom_mode_3_1(arg_bytes=None):
-    set_lamp_on()
-    set_auto_exposure(True)
-    set_zoom_crop(1 / 3, 1 / 3, 1 / 3, 1 / 3)
-    logging.info("Changing Preview Zoom Level to 3:1")
 
-def set_zoom_mode_10_1(arg_bytes=None):
-    set_lamp_on()
-    set_auto_exposure(True)
-    set_zoom_crop(0.42, 0.42, 1 / 6, 1 / 6)
-    logging.info("Changing Preview Zoom Level to 6:1")
+def set_lamp_on(arg_bytes=None):
+    _show_preview(1)
+
 
 def set_lamp_off(arg_bytes=None):
-    set_zoom_mode_1_1()
-    set_auto_exposure(True)
+    global preview_zoom
+    preview_zoom = 0
+    _apply_zoom()
     if last_status_screen in ("ready-to-scan", "ready-to-scan-local", "ready-to-scan-net"):
         show_ready_to_scan()
     elif last_status_screen:
@@ -4826,12 +4879,25 @@ def set_lamp_off(arg_bytes=None):
         show_ready_to_scan()
     logging.info("Lamp turned off while keeping preview active")
 
-def set_lamp_on(arg_bytes=None):
-    set_zoom_crop(0.0, 0.0, 1.0, 1.0)
-    camera_start()
-    set_auto_exposure(True)
-    clear_overlay()
-    logging.info("Lamp turned on and camera preview enabled")
+
+def save_scan_dng(request, path):
+    # Finish the header before lsyncd sees the file. Keep PiDNG's packed strip.
+    with io.BytesIO() as frame:
+        request.save_dng(frame, name="raw")
+        size = frame.seek(0, os.SEEK_END)
+        frame.seek(0)
+        _, _, offsets = dng.inspect(frame.read(4096), size)
+        for tag, payload in dng.EDITS.items():
+            frame.seek(offsets[tag])
+            frame.write(payload)
+        with open(path, "xb") as output:
+            try:
+                with frame.getbuffer() as data:
+                    output.write(data)
+            except OSError:
+                os.unlink(path)
+                raise
+
 
 def shoot_raw(arg_bytes=None):
     # CMD_SHOOT_RAW is sent by the Arduino's stopMotorISR() immediately after
@@ -4846,7 +4912,7 @@ def shoot_raw(arg_bytes=None):
     # There are three drain strategies, selected below based on shutter speed
     # and whether we have a SensorTimestamp anchor from the previous frame.
     global _last_frame_sensor_ts, _last_frame_mono_ts, _last_shoot_raw_end_time
-    if no_camera:
+    if no_camera or shutter_speed is None:
         return
     # Snapshot of Pi's monotonic clock at the moment this command arrived.
     # Used as a proxy for "motor stopped at this wall-clock time".
@@ -4856,11 +4922,7 @@ def shoot_raw(arg_bytes=None):
         logging.error("RAWs path inaccessible; stopping scan")
         state.stop_scan()
         return
-    camera.set_controls({
-        "AeEnable": False,
-        "ExposureTime": shutter_speed,
-        "AnalogueGain": 1.0,  # ISO 100 on HQ camera (IMX477)
-    })
+    camera.set_controls(_exposure_controls())
     request = None
     try:
         if state.warmup_needed:
@@ -5002,7 +5064,14 @@ def shoot_raw(arg_bytes=None):
                 logging.info("drain: accepted %s (discarded=%d) delta_ms=%.1f [%s]", dng_name, discarded, delta_ms, note)
         _last_frame_sensor_ts = request.get_metadata().get("SensorTimestamp")
         _last_frame_mono_ts   = time.monotonic()
-        request.save_dng(state.raws_path.format(state.raw_count), name="raw")
+        try:
+            save_scan_dng(request, state.raws_path.format(state.raw_count))
+        except Exception:
+            logging.exception("Could not save frame %d", state.raw_count)
+            tell_arduino(Command.SCAN_REJECTED)
+            state.stop_scan()
+            show_screen("dng-error")
+            return
     finally:
         if request is not None:
             request.release()
@@ -5039,14 +5108,19 @@ def shoot_raw(arg_bytes=None):
     say_ready()
 
 def set_exposure(arg_bytes):
-    exposure_val = arg_bytes[1] << 8 | arg_bytes[0]
-    logging.info(f"Received new Exposure Value from Scan Controller: {exposure_val}")
-
-    # calculate the pot value into meaningful new shutter speeds
     global shutter_speed
+    exposure_val = arg_bytes[1] << 8 | arg_bytes[0]
+    if exposure_val > 1023:
+        logging.warning("Ignoring invalid exposure pot value %d", exposure_val)
+        return False
+
     shutter_speed = int(math.exp(exposure_val * EXPOSURE_VAL_FACTOR) * SHUTTER_SPEED_RANGE[0])
+    if preview_zoom <= 1:
+        _apply_exposure()
     update_shutter_overlay(shutter_speed)
-    logging.info(f"This equals shutter speed {shutter_speed} µs")
+    logging.info("Shutter speed %d µs", shutter_speed)
+    return True
+
 
 def say_ready():
     ok = tell_arduino(Command.READY)
@@ -5146,6 +5220,7 @@ def setup():
         # See: https://forums.kinograph.cc/t/pi-hq-camera-vs-dslr-image-fidelity/2810/32
         tuning = Picamera2.load_tuning_file('imx477_scientific.json')
         camera = Picamera2(tuning=tuning)
+        camera.pre_callback = _preview_frame
         global raw_format
         for candidate in camera.sensor_modes:
             if candidate.get("bit_depth") == SENSOR_BIT_DEPTH:
@@ -5533,9 +5608,9 @@ def loop():
             return
         # Using a dict instead of a switch/case, mapping I2C commands to functions
         func = {
-            Command.Z1_1: set_zoom_mode_1_1,
-            Command.Z3_1: set_zoom_mode_3_1,
-            Command.Z10_1: set_zoom_mode_10_1,
+            Command.Z1_1: set_lamp_on,
+            Command.Z3_1: lambda _: _show_preview(3),
+            Command.Z10_1: lambda _: _show_preview(6),
             Command.SHOOT_RAW: shoot_raw,
             Command.LAMP_ON: set_lamp_on,
             Command.LAMP_OFF: set_lamp_off,
@@ -5574,8 +5649,7 @@ if __name__ == '__main__':
             sorted(os.listdir(RAW_DIRS_PATH))[-1], '') + "{:08d}.dng"
         state.raw_count = args.continue_at
         state.continue_dir = True
-        camera_start()
-        shoot_raw()
+        state.warmup_needed = True
 
     try:
         last_disk_check = 0.0
@@ -5625,6 +5699,10 @@ if __name__ == '__main__':
                     continue
             loop()
             if not no_camera:
+                if state.continue_dir and state.warmup_needed and shutter_speed is not None:
+                    state.scanning = True
+                    set_lamp_on()
+                    shoot_raw()
                 if now - last_disk_check >= (1.0 if state.scanning else 3.0):
                     check_available_disk_space()
                     last_disk_check = now

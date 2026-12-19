@@ -5,6 +5,7 @@
   "locale.title": "Seleccionar idioma",
   "locale.current": "Actual: {name}",
 
+  "screen.dng-error.title": "No se guardó el DNG",
   "screen.insert-film.title": "Insertar película",
   "screen.no-drive-connected.title": "Conectar\nUSB disco",
   "screen.checking-filesystem.title": "Verificando\nsistema...",
