@@ -28,6 +28,7 @@ class Capture(unittest.TestCase):
         self.path = Path(tmp.name) / "00000000.dng"
         self.camera = MagicMock()
         self.camera.camera_properties = {"ScalerCropMaximum": (0, 0, 4056, 3040)}
+        self.camera.camera_configuration.return_value = {"main": {"size": (640, 480)}}
         self.controls = {}
         self.camera.set_controls.side_effect = self.controls.update
         state = scanner.State()
@@ -51,6 +52,208 @@ class Capture(unittest.TestCase):
     def send(self, command, pot=0, flags=0):
         with patch.object(scanner, "ask_arduino", return_value=[command.value, pot & 255, pot >> 8, flags]):
             scanner.loop()
+
+    def gate_frame(self, *, sample=2048, gain=1, exposure=None, edge=2048, data=None):
+        request = MagicMock()
+        request.config = {"raw": {"size": (32, 24), "format": "SGRBG12"},
+                          "main": {"size": (640, 480)}}
+        request.get_metadata.return_value = {
+            "ExposureTime": exposure or scanner.shutter_speed, "AnalogueGain": gain}
+        request.save_dng.side_effect = lambda out, name: out.write(data if data is not None else fixture()[0])
+        raw = np.full((24, 40), 4095, dtype="<u2")
+        raw[:, :32] = 2048
+        raw[9, 15], raw[0, 6] = sample, edge
+        main = np.zeros((480, 640, 4), dtype="u1")
+
+        def mapped(_, name, **kwargs):
+            mapping = MagicMock()
+            mapping.__enter__.return_value.array = raw.view("u1") if name == "raw" else main
+            return mapping
+
+        scanner.raw_preview.refresh_at = 0
+        with patch.object(raw_histogram, "MappedArray", mapped):
+            scanner._preview_frame(request)
+        return request
+
+    def arm_gate(self):
+        self.send(scanner.Command.IDLE)
+        self.assertIsNotNone(scanner.state.flat_capture)
+        scanner.state.flat_capture.after = 0
+
+    def test_empty_gate_then_film_sequence(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 400)
+        self.send(cmd.LAMP_ON)
+        self.send(cmd.IDLE)
+        self.gate_frame().save_dng.assert_not_called()  # Lamp warming up.
+        self.arm_gate()
+        for bad in (dict(sample=4095), dict(sample=256), dict(edge=4095),
+                    dict(gain=2), dict(exposure=100)):
+            self.gate_frame(**bad).save_dng.assert_not_called()
+        self.gate_frame().save_dng.assert_called_once()
+        self.send(cmd.IDLE)
+        self.assertFalse(self.path.exists())
+        flat = scanner.state.flat_dng
+        self.assertIn(b"Filmkorn Technical RGB v1", flat[:4096])
+        self.gate_frame().save_dng.assert_not_called()
+        self.send(cmd.SHOW_READY_TO_SCAN)
+        self.send(cmd.Z3_1)
+        self.send(cmd.Z1_1)
+        self.send(cmd.LAMP_OFF)
+        self.assertIs(scanner.state.flat_dng, flat)
+        with patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent) + "/"):
+            self.send(cmd.START_SCAN)
+        self.path = next(self.path.parent.glob("*/00000000.dng"))
+        self.assertEqual(self.path.read_bytes(), flat)
+        self.assertIsNone(scanner.state.flat_dng)
+        self.camera.capture_request.assert_not_called()
+        film = fixture()[0][:-1] + b"\x00"
+        request = self.camera.capture_request.return_value
+        request.save_dng.side_effect = lambda out, name: out.write(film)
+        request.get_metadata.return_value = {"ExposureTime": scanner.shutter_speed}
+        with patch.multiple(scanner, _last_frame_sensor_ts=None, _last_frame_mono_ts=None,
+                            _last_shoot_raw_end_time=None):
+            for number in (1, 2):
+                self.send(cmd.SHOOT_RAW)
+                self.assertEqual(self.path.with_name(f"{number:08d}.dng").read_bytes()[-1], 0)
+        self.assertEqual(self.path.read_bytes(), flat)
+        self.assertEqual(scanner.state.raw_count, 3)
+
+    def test_gate_requires_sensor_and_stable_preview(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_EXP, 400)
+        self.send(cmd.LAMP_ON)
+        self.send(cmd.IDLE)
+        self.assertIsNone(scanner.state.flat_capture)
+        self.send(cmd.SHOW_INSERT_FILM)
+        for mode in (cmd.LAMP_OFF, cmd.Z3_1, cmd.Z10_1):
+            self.send(mode)
+            self.send(cmd.IDLE)
+            self.assertIsNone(scanner.state.flat_capture)
+        self.send(cmd.Z1_1)
+        self.send(cmd.TOGGLE_EXPOSURE, 400)
+        self.send(cmd.IDLE)
+        self.assertIsNone(scanner.state.flat_capture)
+        self.send(cmd.TOGGLE_EXPOSURE, 400)
+        for action in (cmd.SET_EXP, cmd.IDLE, cmd.SHOW_READY_TO_SCAN):
+            self.arm_gate()
+            self.gate_frame()
+            self.send(action, 450, 2 if action == cmd.IDLE else 0)
+            self.send(cmd.IDLE)
+            self.assertIsNone(scanner.state.flat_dng)
+        self.assertIsNone(scanner.state.flat_capture)
+        scanner.state.set_raws_path = MagicMock()
+        self.send(cmd.START_SCAN)
+        self.assertEqual(scanner.state.raw_count, 1)
+        self.assertFalse(self.path.exists())
+
+    def test_flat_badge_and_recapture(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_EXP, 400)
+        self.send(cmd.SHOW_INSERT_FILM)
+        self.send(cmd.LAMP_ON)
+        for pot in (420, 440):
+            self.arm_gate()
+            self.gate_frame()
+            self.send(cmd.IDLE)
+            overlay = self.camera.set_overlay.call_args.args[0]
+            self.assertTrue(overlay[:40, :120, 3].any())
+            self.assertTrue((overlay[43:71, :105, :3] == [118, 235, 144]).all(axis=2).any())
+            self.assertFalse(overlay[71:, :, 3].any())
+            if pot == 440:
+                self.send(cmd.SHOW_READY_TO_SCAN)
+            self.send(cmd.SET_EXP, pot)
+            self.assertIsNone(scanner.state.flat_dng)
+            self.camera.set_overlay.assert_called_with(None)
+        self.send(cmd.IDLE)
+        self.assertIsNone(scanner.state.flat_capture)
+
+    def test_flat_encoding_failure_leaves_preview_running(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 400)
+        self.send(cmd.LAMP_ON)
+        self.arm_gate()
+        with self.assertLogs(level="ERROR"):
+            self.gate_frame(data=b"broken")
+        self.assertIsNotNone(scanner.raw_preview)
+        self.send(cmd.IDLE)
+        self.assertIsNone(scanner.state.flat_dng)
+        self.gate_frame().save_dng.assert_not_called()
+
+    def test_flat_lifetime(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 500)
+        self.send(cmd.LAMP_ON)
+        self.arm_gate()
+        self.gate_frame()
+        self.send(cmd.IDLE)
+        self.send(cmd.SHOW_READY_TO_SCAN)
+        self.assertIsNotNone(scanner.state.flat_dng)
+        self.send(cmd.SHOW_INSERT_FILM)
+        self.assertIsNone(scanner.state.flat_dng)
+        self.arm_gate()
+        self.gate_frame()
+        self.send(cmd.IDLE)
+        self.camera.capture_metadata.return_value = {}
+        scanner._reconfigure_camera((2028, 1520))
+        self.assertIsNone(scanner.state.flat_dng)
+        self.arm_gate()
+        self.gate_frame()
+        self.send(cmd.IDLE)
+        self.send(cmd.SHOW_READY_TO_SCAN)
+        self.lock_exposure()
+        self.assertIsNone(scanner.state.flat_dng)
+        self.send(cmd.SHOW_INSERT_FILM)
+        self.arm_gate()
+        self.gate_frame()
+        self.send(cmd.IDLE, 502, 1)
+        overlay = self.camera.set_overlay.call_args.args[0]
+        self.assertTrue((overlay[:40, :, :3] == [255, 206, 73]).all(axis=2).any())
+        self.assertTrue((overlay[43:71, :105, :3] == [118, 235, 144]).all(axis=2).any())
+        with patch.object(scanner, "sleep_mode", False), patch.object(scanner.subprocess, "run"):
+            scanner._enter_sleep_mode()
+            self.assertIsNone(scanner.state.flat_dng)
+            self.assertFalse(scanner.state.gate_empty)
+
+    def test_no_flat_with_sensor_disabled_or_existing_sequence(self):
+        cmd = scanner.Command
+        self.send(cmd.LAMP_ON)
+        with patch.object(scanner, "filmend_stored_idx", 2):
+            self.send(cmd.SET_INITVALUES, 450)
+            self.send(cmd.IDLE)
+            self.assertIsNone(scanner.state.flat_capture)
+        scanner.state.continue_dir = True
+        scanner.state.raw_count = 73
+        self.send(cmd.SHOW_INSERT_FILM)
+        self.send(cmd.IDLE)
+        self.assertIsNone(scanner.state.flat_capture)
+        self.send(cmd.START_SCAN)
+        self.assertEqual(scanner.state.raw_count, 73)
+
+    def test_flat_cannot_overwrite_an_existing_file(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 450)
+        scanner.state.flat_dng = b"new"
+        scanner.state.set_raws_path = MagicMock()
+        self.path.write_bytes(b"existing")
+        with self.assertLogs(level="ERROR"):
+            self.send(cmd.START_SCAN)
+        self.assertEqual(self.path.read_bytes(), b"existing")
+        self.assertIsNone(scanner.state.flat_dng)
+        self.assertTrue(scanner.state.scanning)
+        self.assertEqual(scanner.state.raw_count, 1)
+
+    def test_failed_roll_directory_never_writes_flat_to_previous_roll(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 450)
+        scanner.state.flat_dng = b"new"
+        with patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent) + "/"), \
+                patch.object(scanner.os, "makedirs", side_effect=OSError), self.assertLogs(level="ERROR"):
+            self.send(cmd.START_SCAN)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(scanner.state.scanning)
+        scanner.tell_arduino.assert_any_call(cmd.SCAN_REJECTED)
+        self.assertNotIn(call(cmd.READY), scanner.tell_arduino.mock_calls)
 
     def meter_frame(self, signal, *, exposure=None, gain=1):
         preview = scanner.raw_preview
@@ -127,9 +330,22 @@ class Capture(unittest.TestCase):
                 self.assertEqual(gold.any(), pot is not None)
                 self.assertFalse(overlay[:, logo_left:320, 3].any())
         for confirm in (True, False):
-            scanner._show_locked_shutter(confirm=confirm)
+            scanner._show_preview_shutter(confirm=confirm)
             overlay = self.camera.set_overlay.call_args.args[0]
             self.assertTrue((overlay[:, :, :3] == [255, 206, 73]).all(axis=2).any())
+
+    def test_lightbulb_in_each_exposure_hint(self):
+        scanner.state.locked_pot = 0
+        scanner.shutter_speed = 300
+        with patch.multiple(scanner, current_locale="en", _translations={}):
+            for locale, _ in scanner.LOCALE_OPTIONS:
+                with self.subTest(locale=locale):
+                    scanner._load_locale(locale)
+                    scanner._show_preview_shutter(confirm=True)
+                    overlay = self.camera.set_overlay.call_args.args[0]
+                    # Check the hint to the right of the gold padlock.
+                    self.assertTrue((overlay[:, 120:, :3] == [255, 206, 73]).all(axis=2).any())
+                    self.assertFalse(overlay[:, -1, 3].any())
 
     def test_second_hold_cancels_pending_measurement(self):
         cmd = scanner.Command

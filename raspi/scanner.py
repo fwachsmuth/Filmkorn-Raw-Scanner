@@ -508,6 +508,14 @@ def process_is_running(contents: str) -> bool:
 
     return True
 
+class FlatCapture:
+    """One attempt shared by the controller loop and the camera callback."""
+
+    def __init__(self):
+        self.after = time.monotonic() + 1.0  # Allow the lamp and shutter to settle.
+        self.dng = None
+
+
 class State:
     def __init__(self):
         self.raws_path: Optional[str] = None
@@ -518,10 +526,18 @@ class State:
         self.locked_pot = None
         self.pot_movement = 0
         self.exposure_notice_until = 0
+        # Only the film sensor can confirm an empty gate. A missing drive
+        # also clears ready_to_scan, even with film in the scanner.
+        self.reset_gate()
         self.fps_history = deque(maxlen=FPS_AVG_WINDOW) if FPS_AVG_WINDOW > 0 else None
         self.fps_sum = 0.0
         self.fps_count = 0
         self.warmup_needed = False
+
+    def reset_gate(self):
+        self.gate_empty = False
+        self.flat_capture = None
+        self.flat_dng = None
 
     def set_raws_path(self):
         raws_path = datetime_to_raws_path(datetime.now()) + _resolution_suffix()
@@ -531,6 +547,7 @@ class State:
         except OSError as exc:
             logging.error("Failed to create RAWs path %s: %s", raws_path, exc)
             show_screen("target-dir-does-not-exist")
+            tell_arduino(Command.SCAN_REJECTED)
             self.stop_scan()
             return
         self.raws_path = os.path.join(raws_path, "{:08d}.dng")
@@ -568,7 +585,9 @@ class State:
                 _wifi_radio_on()
                 return
 
-        self.raw_count = 0
+        self.raw_count = 1  # Reserve frame zero even when there is no reference.
+        self.gate_empty = False
+        self.flat_capture = None
         self.scanning = True
         self.pot_movement = 0
         if self.fps_history is not None:
@@ -584,12 +603,21 @@ class State:
         self.warmup_needed = True
         set_lamp_on()
         self.set_raws_path()
+        if not self.scanning:
+            return
+        if self.flat_dng is not None:
+            try:
+                _write_dng(self.raws_path.format(0), self.flat_dng)
+            except OSError:
+                logging.exception("Could not save the empty gate. Continuing with frame 1.")
+            self.flat_dng = None
         logging.info("Started scanning")
         sleep(1.0)  # allow lamp to reach full brightness
         say_ready()
 
     def stop_scan(self, arg_bytes=None):
         global _scan_idle_since
+        self.reset_gate()
         self.continue_dir = False
         self.scanning = False
         _scan_idle_since = None
@@ -3019,6 +3047,8 @@ def _filmend_confirm(_args=None):
         return
     logging.info("filmend: confirmed %s", FILMEND_OPTIONS[filmend_selected][0])
     _save_filmend_setting(filmend_selected)
+    if filmend_selected != filmend_stored_idx:
+        state.reset_gate()
     filmend_stored_idx = filmend_selected
     filmend_mode = False
     _send_filmend_mode_to_arduino(filmend_stored_idx)
@@ -3202,6 +3232,28 @@ def _draw_padlock(draw, x, y):
     draw.rectangle((x + 6, y + 12, x + 7, y + 14), fill="#302410")
 
 
+def _draw_lightbulb(draw, x, y):
+    # The scanner font has no lightbulb glyph.
+    draw.ellipse((x + 1, y, x + 13, y + 12), fill="#ffce49")
+    draw.rectangle((x + 4, y + 10, x + 10, y + 12), fill="#ffce49")
+    draw.line([(x + 4, y + 6), (x + 7, y + 9), (x + 10, y + 6)], fill="#805410")
+    draw.line((x + 7, y + 9, x + 7, y + 12), fill="#805410")
+    draw.rectangle((x + 4, y + 14, x + 10, y + 15), fill="white")
+    draw.line((x + 5, y + 17, x + 9, y + 17), fill="white")
+
+
+def _draw_flat_badge(image, y):
+    draw = ImageDraw.Draw(image)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
+    except OSError:
+        font = ImageFont.load_default()
+    green = "#76eb90"
+    draw.rounded_rectangle((12, y, 104, y + 27), radius=5, fill=(0, 0, 0, 175))
+    draw.text((33, y + 13), "FFC", font=font, anchor="lm", fill=green)
+    draw.line([(70, y + 13), (75, y + 18), (85, y + 8)], fill=green, width=3)
+
+
 def _draw_text_badge(base_img, text: str, position: str, y_offset: int = 0, *, locked=False):
     draw = ImageDraw.Draw(base_img)
     font = None
@@ -3306,6 +3358,8 @@ def _render_scan_overlay():
     if last_shutter_value is not None and show_shutter:
         _draw_text_badge(base_img, _format_shutter_speed(last_shutter_value), "top-left",
                          top_left_y_offset, locked=state.locked_pot is not None)
+        if state.flat_dng is not None and not state.scanning:
+            _draw_flat_badge(base_img, top_left_y_offset + 25)
     if current_screen in STATUS_SCREENS and current_version_label:
         _draw_text_badge(base_img, current_version_label, "top-right")
     
@@ -3370,6 +3424,7 @@ def _enter_sleep_mode():
     global sleep_mode, preview_started, camera_running, pairing_mode, current_screen, pairing_exit_pending
     global preview_zoom, raw_preview, shutter_speed
     shutter_speed = None
+    state.reset_gate()
     state.calibration = None
     state.locked_pot = None
     state.pot_movement = 0
@@ -3472,7 +3527,10 @@ def _exit_sleep_mode():
     last_usb_speed_check = 0.0
 
 def _post_wake_checks():
-    if shutter_speed is None and not sleep_mode and not state.scanning:
+    if not sleep_mode and not state.scanning:
+        # A pot reading can arrive before the first film sensor reading.
+        # Restore the sensor polarity after cycling power to the controller.
+        _send_filmend_mode_to_arduino(filmend_stored_idx)
         tell_arduino(Command.TELL_INITVALUES)
     _check_usb_power_warning()
     if (
@@ -3565,6 +3623,8 @@ def _create_camera_config(raw_size, raw_format="SBGGR12"):
 
 def _reconfigure_camera(raw_size):
     global overlay_ready, preview_started, camera_running, preview_size, default_scaler_crop, overlay_supported, overlay_retry_count
+    state.flat_capture = None
+    state.flat_dng = None
     if state.calibration:
         _end_calibration()
     overlay_snapshot = pending_overlay
@@ -3594,11 +3654,23 @@ def _reconfigure_camera(raw_size):
         show_screen(current_screen)
     elif preview_zoom > 1:
         _show_zoom_badge()
-    elif preview_zoom == 1 and state.locked_pot is not None:
-        _show_locked_shutter()
+    elif preview_zoom == 1:
+        _show_preview_shutter()
+
+
+def _film_sensor(empty):
+    state.flat_capture = None
+    if filmend_stored_idx == 2:  # Sensor disabled
+        state.reset_gate()
+        return
+    if empty and not state.gate_empty:
+        _discard_flat()
+    state.gate_empty = empty
+
 
 def showInsertFilm(arg_bytes=None):
     global ready_to_scan, last_status_screen
+    _film_sensor(True)
     ready_to_scan = False
     if current_screen in SCAN_BLOCKING_SCREENS:
         last_status_screen = "insert-film"
@@ -3612,6 +3684,7 @@ def showInsertFilm(arg_bytes=None):
 
 def showReadyToScan(arg_bytes=None):
     global ready_to_scan, last_status_screen
+    _film_sensor(False)
     ready_to_scan = True
     if current_screen in SCAN_BLOCKING_SCREENS:
         return
@@ -3763,18 +3836,55 @@ def camera_start():
 def camera_stop():
     return
 
+def _discard_flat():
+    state.flat_capture = None
+    if state.flat_dng is None:
+        return
+    state.flat_dng = None
+    if preview_zoom == 1 and current_screen is None and not state.calibration:
+        _show_preview_shutter()
+
+
+def _poll_flat():
+    if (not state.gate_empty or preview_zoom != 1 or current_screen or state.scanning
+            or state.continue_dir or sleep_mode or state.calibration or raw_preview is None
+            or state.flat_dng is not None):
+        state.flat_capture = None
+        return
+    if state.flat_capture is None:
+        state.flat_capture = FlatCapture()
+    elif state.flat_capture.dng is not None:
+        # Wait for an idle controller poll after encoding. A film insertion
+        # or a knob turn during capture cancels the attempt instead.
+        state.flat_dng = state.flat_capture.dng
+        state.flat_capture = None
+        logging.info("Empty gate ready at %d µs", shutter_speed)
+        _show_preview_shutter(confirm=bool(state.exposure_notice_until))
+
+
 def _preview_frame(request):
     global raw_preview
     preview = raw_preview
     if preview is None or current_screen or sleep_mode:
         return
+    capture = state.flat_capture
+    check_flat = (capture is not None and capture.dng is None and time.monotonic() >= capture.after)
     try:
-        preview.draw(request, show_histogram=not state.scanning, adjust_wb=awb_stored_idx == AWB_ON)
+        usable = preview.draw(request, show_histogram=not state.scanning,
+                              adjust_wb=awb_stored_idx == AWB_ON, check_flat=check_flat)
     except Exception:
         # A preview failure must never stop the camera request loop.
         logging.exception("RAW preview unavailable")
         if raw_preview is preview:
             raw_preview = None
+        return
+    if usable and capture is not None and capture is state.flat_capture:
+        try:
+            # Keep only the encoded bytes. The camera can reuse its RAW buffer.
+            capture.dng = _encode_scan_dng(request)
+        except Exception:
+            logging.exception("Could not encode the empty gate")
+            capture.after = time.monotonic() + 5
 
 
 def _apply_exposure():
@@ -4729,6 +4839,8 @@ def set_init_values(arg_bytes):
         logging.info("board_rev: dotfile missing, requesting from Arduino")
         tell_arduino(Command.TELL_BOARD_REV)
 
+    if not state.scanning:
+        _film_sensor(arg_bytes[2] == 0)
     if not set_exposure(arg_bytes):
         return
     if preview_zoom:
@@ -4747,9 +4859,13 @@ def _show_zoom_badge():
     _show_preview_badge(f"{preview_zoom}x Zoom")
 
 
-def _show_locked_shutter(*, confirm=False):
-    hint = _("exposure.manual") if confirm else ""
-    _show_preview_badge(_format_shutter_speed(shutter_speed), locked=True, hint=hint)
+def _show_preview_shutter(*, confirm=False):
+    locked = state.locked_pot is not None
+    if locked or state.flat_dng is not None:
+        hint = _("exposure.manual") if locked and confirm else ""
+        _show_preview_badge(_format_shutter_speed(shutter_speed), locked=locked, hint=hint)
+    else:
+        clear_overlay()
 
 
 def _show_preview_badge(text, *, locked=False, hint=""):
@@ -4764,7 +4880,11 @@ def _show_preview_badge(text, *, locked=False, hint=""):
     label_width = round(draw.textlength(text, font=font))
     content_width = label_width + (20 if locked else 0)
     if hint:
-        content_width += 16 + round(draw.textlength(hint, font=font))
+        hint_offset = content_width + 16
+        before, bulb, after = hint.partition("💡")
+        bulb_width = 15 if bulb else 0
+        before_width = round(draw.textlength(before, font=font))
+        content_width = hint_offset + before_width + bulb_width + round(draw.textlength(after, font=font))
     width = max(92, content_width + 20)
     draw.rounded_rectangle((12, 12, 12 + width, 39), radius=5, fill=(0, 0, 0, 175))
     x = 12 + (width - content_width) // 2
@@ -4772,7 +4892,13 @@ def _show_preview_badge(text, *, locked=False, hint=""):
     if locked:
         _draw_padlock(draw, x + label_width + 6, 17)
     if hint:
-        draw.text((x + content_width, 25), hint, font=font, anchor="rm", fill="white")
+        hint_x = x + hint_offset
+        draw.text((hint_x, 25), before, font=font, anchor="lm", fill="white")
+        if bulb:
+            _draw_lightbulb(draw, hint_x + before_width, 16)
+            draw.text((hint_x + before_width + bulb_width, 25), after, font=font, anchor="lm", fill="white")
+    if state.flat_dng is not None and preview_zoom == 1 and not state.calibration:
+        _draw_flat_badge(image, 43)
     pending_overlay = np.array(image)
     _apply_overlay_if_ready()
 
@@ -4787,8 +4913,8 @@ def _show_preview(zoom):
     _apply_zoom()
     if zoom > 1 and not no_camera:
         _show_zoom_badge()
-    elif state.locked_pot is not None and not state.scanning:
-        _show_locked_shutter()
+    elif not state.scanning:
+        _show_preview_shutter()
     else:
         clear_overlay()
     logging.info("Preview zoom %d:1", zoom)
@@ -4814,7 +4940,7 @@ def set_lamp_off(arg_bytes=None):
     logging.info("Lamp turned off while keeping preview active")
 
 
-def save_scan_dng(request, path):
+def _encode_scan_dng(request):
     # Finish the header before lsyncd sees the file. Keep PiDNG's packed strip.
     with io.BytesIO() as frame:
         request.save_dng(frame, name="raw")
@@ -4824,13 +4950,20 @@ def save_scan_dng(request, path):
         for tag, payload in dng.EDITS.items():
             frame.seek(offsets[tag])
             frame.write(payload)
-        with open(path, "xb") as output:
-            try:
-                with frame.getbuffer() as data:
-                    output.write(data)
-            except OSError:
-                os.unlink(path)
-                raise
+        return frame.getvalue()
+
+
+def _write_dng(path, data):
+    with open(path, "xb") as output:
+        try:
+            output.write(data)
+        except OSError:
+            os.unlink(path)
+            raise
+
+
+def save_scan_dng(request, path):
+    _write_dng(path, _encode_scan_dng(request))
 
 
 def shoot_raw(arg_bytes=None):
@@ -5057,9 +5190,9 @@ def _end_calibration(*, failed=False):
         if failed:
             _show_preview_badge(_("exposure.failed"))
         elif state.locked_pot is not None:
-            _show_locked_shutter(confirm=True)
+            _show_preview_shutter(confirm=True)
         else:
-            clear_overlay()
+            _show_preview_shutter()
             return
         state.exposure_notice_until = time.monotonic() + 3
 
@@ -5073,7 +5206,7 @@ def _return_to_manual(arg_bytes):
     raw_preview = None
     set_exposure(arg_bytes)
     if preview_zoom == 1 and current_screen is None:
-        clear_overlay()
+        _show_preview_shutter()
 
 
 def toggle_exposure(arg_bytes):
@@ -5103,6 +5236,8 @@ def _advance_calibration(pot):
     if trial is not None:
         _trial_exposure(trial)
         return
+    if preview.shutter != shutter_speed:
+        _discard_flat()
     shutter_speed = preview.shutter
     state.locked_pot = pot
     state.pot_movement = 0
@@ -5151,7 +5286,10 @@ def set_exposure(arg_bytes):
         logging.warning("Ignoring invalid exposure pot value %d", exposure_val)
         return False
 
-    shutter_speed = int(math.exp(exposure_val * EXPOSURE_VAL_FACTOR) * SHUTTER_SPEED_RANGE[0])
+    speed = int(math.exp(exposure_val * EXPOSURE_VAL_FACTOR) * SHUTTER_SPEED_RANGE[0])
+    if speed != shutter_speed:
+        _discard_flat()
+    shutter_speed = speed
     if preview_zoom <= 1 and not state.calibration:
         _apply_exposure()
     update_shutter_overlay(shutter_speed)
@@ -5168,7 +5306,7 @@ def say_ready():
 
 # Now let's go
 def setup():
-    global awb_stored_idx
+    global awb_stored_idx, filmend_stored_idx
     global PID_FILE_PATH, arduino, arduino_i2c_address, ssh_subprocess, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label, latency_stored_idx
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
     
@@ -5331,7 +5469,8 @@ def setup():
     awb_stored_idx = _load_awb_setting()
     time.sleep(0.1)  # let I2C bus settle after EEPROM operations
     _send_motor_calib_to_arduino(_load_motor_calib())
-    _send_filmend_mode_to_arduino(_load_filmend_setting())
+    filmend_stored_idx = _load_filmend_setting()
+    _send_filmend_mode_to_arduino(filmend_stored_idx)
 
     # Seed pairing file mtimes so the first loop() check doesn't trigger a spurious backup
     for path in EEPROM_PAIRING_FILES:
@@ -5412,15 +5551,13 @@ def loop():
     if state.exposure_notice_until and time.monotonic() >= state.exposure_notice_until:
         state.exposure_notice_until = 0
         if preview_zoom == 1 and current_screen is None and not state.scanning:
-            if state.locked_pot is None:
-                clear_overlay()
-            else:
-                _show_locked_shutter()
+            _show_preview_shutter()
     if state.calibration and (time.monotonic() >= state.calibration.deadline or raw_preview is None):
         logging.warning("No usable preview for exposure calibration")
         _end_calibration(failed=True)
     command = None
     if received is None:
+        state.flat_capture = None
         if state.scanning:
             logging.warning("I2C failure during active scan; attempting to re-send READY")
             for retry in range(3):
@@ -5458,13 +5595,17 @@ def loop():
         return
 
     if command is not None:
+        if command != Command.IDLE or received[3] == 2:
+            state.flat_capture = None
         if state.calibration and command not in (
             Command.IDLE, Command.SET_EXP, Command.TOGGLE_EXPOSURE
         ):
             _end_calibration()
-        if command == Command.IDLE and received[3] in (1, 2):
-            if state.calibration or state.locked_pot is not None:
+        if command == Command.IDLE:
+            if received[3] in (1, 2) and (state.calibration or state.locked_pot is not None):
                 _exposure_sample(received[1:], idle=True)
+            if received[3] != 2:
+                _poll_flat()
             return
         # Menu system commands
         if command == Command.MENU_ENTER:

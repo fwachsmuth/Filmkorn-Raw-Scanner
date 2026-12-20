@@ -6,7 +6,7 @@
   "locale.current": "Current: {name}",
 
   "exposure.measuring": "Measuring exposure…",
-  "exposure.manual": "Hold LIGHT for manual exposure",
+  "exposure.manual": "Hold 💡 for manual exposure",
   "exposure.failed": "Measurement failed. Manual exposure",
 
   "screen.dng-error.title": "Could not save DNG",

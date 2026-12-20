@@ -231,7 +231,7 @@ class RawPreview:
         self.refresh_at = 0
         self.image = None
 
-    def _refresh_histogram(self, request, buffer, meta):
+    def _refresh_histogram(self, request, buffer, meta, *, check_flat=False):
         exposure = meta["ExposureTime"]
         if meta["AnalogueGain"] != 1.0:
             self.image = None
@@ -242,23 +242,33 @@ class RawPreview:
         target = self.shutter
         # Publish one result to the main loop, only from this trial's frames.
         # The sensor rounds requested times to whole lines.
-        if self.metering and self.reading is None and abs(exposure - target) <= max(40, target * .01):
+        settled = abs(exposure - target) <= max(40, target * .01)
+        if self.metering and self.reading is None and settled:
             self.reading = (exposure, *exposure_peak(buffer, request.config["raw"]))
         if self.image is None and abs(exposure - target) > max(200, target * 0.05):
             return
         now = time.monotonic()
         if exposure == self.last_exposure and now < self.refresh_at:
             return
-        self.image = draw_histogram(*measure(buffer, request.config["raw"]))
+        config = request.config["raw"]
+        counts, shadows, highlights = measure(buffer, config)
+        self.image = draw_histogram(counts, shadows, highlights)
         self.last_exposure = exposure
         self.refresh_at = now + 0.33
+        if check_flat and settled and not self.metering and not any(shadows) and not any(highlights):
+            # Also check highlights outside the inset, up to the gate edges.
+            left, top, right, bottom = calibration_bounds(*config["size"])
+            gate = buffer[top:bottom, left * 2:right * 2].view("<u2")
+            return bool(gate.max() < WHITE_LEVEL)
 
-    def draw(self, request, *, show_histogram, adjust_wb=True):
+    def draw(self, request, *, show_histogram, adjust_wb=True, check_flat=False):
+        """Return true only for the request that passed the empty-gate check."""
+        flat = False
         meta = request.get_metadata() if adjust_wb or show_histogram else {}
         gains = _preview_gains(meta) if adjust_wb else (1.0, 1.0, 1.0)
         with MappedArray(request, "raw", write=False) as raw:
             if show_histogram:
-                self._refresh_histogram(request, raw.array, meta)
+                flat = self._refresh_histogram(request, raw.array, meta, check_flat=check_flat)
             # XBGR8888 is RGBX in memory. Only the HDMI stream gets the display.
             with MappedArray(request, "main") as main:
                 width, height = request.config["main"]["size"]
@@ -269,3 +279,4 @@ class RawPreview:
                     if self.image is not None:
                         h, w = self.image.shape[:2]
                         rgb[-h-3:-3, -w-8:-8] = self.image
+        return flat

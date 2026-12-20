@@ -14,13 +14,17 @@ The Raspi is the central coordinator. It runs `scanner.py`, a Python application
 
 **Auto WB in Preview** defaults to **On**. At 1:1 and during scanning, the Pi applies the camera’s automatic white balance gains only to the HDMI image. Choose **Off** to see the scanner RGB balance when using a gel. The 3× and 6× focus views show a black-and-white image with spot metering and −1 EV exposure compensation. Both white balance settings use the same capture controls, RAW histogram and Technical RGB v1 DNG writer.
 
-**Exposure** starts in manual mode. For an automatic setting, stop on clear processed film or a frame with a very bright highlight. With the lamp on at 1×, hold **LIGHT** for two seconds. Wait for the padlock next to the shutter speed. A short press still switches the lamp on or off.
+**Exposure** starts in manual mode. For an automatic setting, stop on clear processed film or a frame with a very bright highlight. With the lamp on at 1×, hold the 💡 button for two seconds. Wait for the padlock next to the shutter speed. A short press still switches the lamp on or off.
 
-Exposure stays fixed during a scan. Stopping the scan or removing the film keeps the lock for the next roll. To return to manual, hold **LIGHT** again at 1× or turn the exposure knob. The Pi waits for three consecutive readings at least 10 ADC counts to the same side of the position recorded at lock. Sleep and power-off clear the lock.
+Exposure stays fixed during a scan. Stopping the scan or removing the film keeps the lock for the next roll. To return to manual, hold the 💡 button again at 1× or turn the exposure knob. The Pi waits for three consecutive readings at least 10 ADC counts to the same side of the position recorded at lock. Sleep and power-off clear the lock.
 
 Automatic exposure measurement uses the full image height. It excludes 18% on the left and 5% on the right, rounded to whole Bayer cells. The Pi averages four neighbouring samples of each Bayer phase and aims for 94% of the usable RAW range in the brightest group. It checks every site for clipping and verifies the setting on a second frame. If calibration fails or the film moves during measurement, the scanner returns to manual exposure.
 
 At 1:1, the histogram checks every RAW sample inside the outlined rectangle before scanning. A yellow triangle on the left of an RGB row means at least one sample reached the preview’s black level (256 or below). A triangle on the right means at least one sample reached 4095. The arrow shows which way to turn the exposure knob. Turn counterclockwise for longer exposure or clockwise for shorter exposure. If both ends clip, the triangles remain and the arrow disappears.
+
+**Empty gate.** Before threading film, switch on the lamp at 1× and wait for the green **FFC ✓** below the shutter speed. With the film sensor reporting **Insert Film**, the Pi waits a second for the lamp and exposure to settle. It checks the histogram for clipping and the wider automatic exposure area for blown highlights. It keeps the checked frame in RAM as a Technical RGB DNG.
+
+Changing the exposure or resolution clears the reference. The scanner can take another while the gate is empty. When you start a scan, the Pi saves the reference as `00000000.dng` and clears it from RAM. The first film frame is always `00000001.dng`, even if you skipped the reference. With the film sensor disabled, scans start at frame 1 without a reference.
 
 The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, `1` and `2` all load as On. Changing the setting saves `3` for Off or `2` for On. Older firmware falls back to Daylight when it reads `3`.
 
@@ -80,6 +84,9 @@ sequenceDiagram
     User->>Controller: Press SCAN button
     Controller->>Pi: I2C poll → CMD_START_SCAN
     Pi->>Pi: Check storage available
+    opt Empty gate ready
+        Pi->>Disk: Write 00000000.dng
+    end
     Pi->>Controller: I2C → CMD_READY
     Controller->>Controller: Enable lamp + fan
 

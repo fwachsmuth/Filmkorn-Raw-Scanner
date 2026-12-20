@@ -6,7 +6,7 @@
   "locale.current": "Aktuell: {name}",
 
   "exposure.measuring": "Belichtung wird gemessen…",
-  "exposure.manual": "Für manuelle Belichtung LIGHT gedrückt halten",
+  "exposure.manual": "Für manuelle Belichtung 💡 gedrückt halten",
   "exposure.failed": "Messung fehlgeschlagen. Manuelle Belichtung",
 
   "screen.dng-error.title": "DNG nicht gespeichert",

@@ -6,7 +6,7 @@
   "locale.current": "Corrente: {name}",
 
   "exposure.measuring": "Misurazione in corso…",
-  "exposure.manual": "Tieni premuto LIGHT per il modo manuale",
+  "exposure.manual": "Tieni premuto 💡 per il modo manuale",
   "exposure.failed": "Misurazione fallita. Esposizione manuale",
 
   "screen.dng-error.title": "DNG non salvato",

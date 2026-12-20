@@ -6,7 +6,7 @@
   "locale.current": "Actuel\u00a0: {name}",
 
   "exposure.measuring": "Mesure de l’exposition…",
-  "exposure.manual": "Maintenez LIGHT pour revenir en mode manuel",
+  "exposure.manual": "Maintenez 💡 pour revenir en mode manuel",
   "exposure.failed": "Échec de la mesure. Exposition manuelle",
 
   "screen.dng-error.title": "DNG non enregistr\u00e9",
