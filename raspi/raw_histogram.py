@@ -8,9 +8,12 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from picamera2 import MappedArray
 
+BLACK_LEVEL = 256
+WHITE_LEVEL = 4095
+
 
 def inset_bounds(width, height):
-    """Return left, top, right and bottom for the RAW exposure meter."""
+    """Return left, top, right and bottom for the live RAW histogram."""
     # Meter the central half of each axis. Round down to 16×12 blocks to keep
     # the 4:3 rectangle centred on whole Bayer cells in both scanner modes.
     meter_width = max(8, (width // 32) * 16)
@@ -20,11 +23,67 @@ def inset_bounds(width, height):
     return dx, dy, width - dx, height - dy
 
 
+def calibration_bounds(width, height):
+    # Keep whole Bayer cells between the perforations and the far gate edge.
+    return 2 * round(width * .18 / 2), 0, 2 * round(width * .95 / 2), height
+
+
 def _bayer_order(config):
     fmt = config["format"]
     if fmt not in ("SGRBG12", "SRGGB12", "SBGGR12", "SGBRG12"):
         raise ValueError(f"Expected unpacked 12-bit Bayer data, got {fmt}")
     return fmt[1:5]
+
+
+def exposure_peak(buffer, config):
+    """Return the brightest local signal above black and any single-site clipping."""
+    _bayer_order(config)
+    left, top, right, bottom = calibration_bounds(*config["size"])
+    raw = buffer[top:bottom, left * 2:right * 2].view("<u2")
+    maximum = raw.max()
+    if maximum > WHITE_LEVEL:
+        raise ValueError("RAW samples exceed 12 bits")
+    # Average four sites of the same Bayer phase. Slide by one pixel to
+    # cover every colour and both edges. Process strips to bound peak memory.
+    peak = 0
+    for y in range(0, raw.shape[0] - 2, 128):
+        strip = raw[y:y+130]
+        pairs = strip[:-2] + strip[2:]
+        peak = max(peak, int((pairs[:, :-2] + pairs[:, 2:]).max()))
+    return max(0, peak / 4 - BLACK_LEVEL), bool(maximum == WHITE_LEVEL)
+
+
+class ExposureCalibration:
+    """Choose trial shutters from linear RAW measurements at unity gain."""
+
+    def __init__(self, limits):
+        self.minimum, self.maximum = limits
+        self.ceiling = self.maximum
+        self.deadline = time.monotonic() + 15
+        self.confirming = False
+
+    def next_shutter(self, requested, exposure, peak, clipped):
+        """Return the next trial in microseconds, or None after verification."""
+        target = .94 * (WHITE_LEVEL - BLACK_LEVEL)
+        if clipped:
+            # A saturated reading cannot tell us how far over white we are.
+            # Back off, then extrapolate from an unclipped frame.
+            self.ceiling = max(self.minimum, round(.94 * exposure))
+            trial = max(self.minimum, round(exposure / 2))
+            if requested == self.minimum:
+                raise ValueError("Clipping at minimum exposure")
+        else:
+            if peak <= 0 or (requested == self.maximum and peak < .98 * target):
+                raise ValueError("Insufficient light for calibration")
+            trial = min(self.ceiling, max(self.minimum, round(exposure * target / peak)))
+            at_limit = trial == self.maximum and requested != self.maximum
+            if not at_limit and abs(trial - requested) <= max(40, requested * .02):
+                if self.confirming:
+                    return None
+                self.confirming = True
+                return requested
+        self.confirming = False
+        return trial
 
 
 def measure(buffer, config):
@@ -153,8 +212,10 @@ def _draw_rgb(buffer, config, rgb, gains=(1.0, 1.0, 1.0)):
 
 
 class RawPreview:
-    def __init__(self, shutter):
+    def __init__(self, shutter, *, metering=False):
         self.shutter = shutter
+        self.metering = metering
+        self.reading = None
         self.last_exposure = None
         self.refresh_at = 0
         self.image = None
@@ -168,6 +229,10 @@ class RawPreview:
         # Wait for manual exposure after focus zoom. Once live, follow the
         # frames the sensor delivers even while the knob is still moving.
         target = self.shutter
+        # Publish one result to the main loop, only from this trial's frames.
+        # The sensor rounds requested times to whole lines.
+        if self.metering and self.reading is None and abs(exposure - target) <= max(40, target * .01):
+            self.reading = (exposure, *exposure_peak(buffer, request.config["raw"]))
         if self.image is None and abs(exposure - target) > max(200, target * 0.05):
             return
         now = time.monotonic()

@@ -36,7 +36,8 @@ enum ControlButton {
   STOP,   // Radio
   FWD1,   // Push
   RUNFWD, // Radio
-  SCAN    // Radio
+  SCAN,   // Radio
+  LIGHT_HOLD
 };
 
 // Define the motor states
@@ -159,6 +160,7 @@ enum Command
 
   // Board revision (bidirectional)
   CMD_BOARD_REV        = 73,   // Arduino → Pi: [letter] — board revision letter (ASCII)
+  CMD_TOGGLE_EXPOSURE  = 74,   // Arduino → Pi: long LIGHT, with current pot reading
   CMD_TELL_BOARD_REV   = 139   // Pi → Arduino: request board revision
 };
 
@@ -211,6 +213,8 @@ uint8_t fps18MotorPower = 0;
 uint8_t singleStepMotorPower = 0;
 volatile int16_t exposurePot = 0;
 volatile int16_t lastSentExposurePot = -100;  // Force the first update.
+volatile bool freshExposurePot = false;
+volatile bool transportMoved = false;
 uint8_t filmLoadState;
 
 bool lastFilmEndState;
@@ -251,6 +255,9 @@ uint8_t menuSelected = 0;  // Current selection in main menu
 bool stopButtonPressed = false;
 uint32_t stopButtonPressedAt = 0;
 const uint32_t STOP_LONG_PRESS_MS = 2000;  // 2 seconds
+const uint32_t LIGHT_LONG_PRESS_MS = 2000;
+bool lightHeld = false;
+uint32_t lightPressedAt = 0;
 
 volatile bool piIsReady = false;
 
@@ -599,7 +606,14 @@ void loop() {
           setLampMode(!lampMode);
           nextPiCmd = (Command)((uint8_t)CMD_LAMP_OFF + lampMode);
           break;
+        case LIGHT_HOLD:
+          ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+            transportMoved = false;
+            nextPiCmd = CMD_TOGGLE_EXPOSURE;
+          }
+          break;
         case RUNREV:
+          transportMoved = true;
           if (motorState == FWD)
             stopBriefly();
           motorState = REV;
@@ -608,6 +622,7 @@ void loop() {
           motorRev();
           break;
         case REV1:
+          transportMoved = true;
           if (motorState != STOPPED || singleStepInProgress) {
             Serial.println(F("Motor not stopped."));
           } else {
@@ -617,6 +632,7 @@ void loop() {
           }
           break;
         case FWD1:
+          transportMoved = true;
           if (motorState != STOPPED || singleStepInProgress) {
             Serial.println(F("Motor not stopped."));
           } else {
@@ -626,6 +642,7 @@ void loop() {
           }
           break;
         case RUNFWD:
+          transportMoved = true;
           if (motorState == REV) {
             stopBriefly();
           }
@@ -667,17 +684,16 @@ void readExposurePot() {
   dummyread = analogRead(EXPOSURE_POT);
   const bool fine = lampMode && zoomMode == Z1_1;
   const int16_t threshold = fine ? 3 : 8;
-  int16_t value = analogRead(EXPOSURE_POT);
-  if (fine) {
-    for (uint8_t i = 1; i < 4; ++i)
-      value += analogRead(EXPOSURE_POT);
-    value = (value + 2) / 4;
-  }
+  int16_t value = 0;
+  for (uint8_t i = 0; i < 4; ++i)
+    value += analogRead(EXPOSURE_POT);
+  value = (value + 2) / 4;
 
   // Only replace exposure updates. Other commands take priority until the Pi polls.
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
     if (nextPiCmd == CMD_NONE || nextPiCmd == CMD_SET_EXP) {
       exposurePot = value;
+      freshExposurePot = true;
       nextPiCmd = abs(lastSentExposurePot - value) >= threshold ? CMD_SET_EXP : CMD_NONE;
     }
   }
@@ -1352,6 +1368,25 @@ ControlButton pollButtons() {
     }
   }
 
+  // Defer LIGHT until release only when a long press can measure exposure.
+  if (buttonChoice == LIGHT && menuState == MENU_IDLE && !isScanning &&
+      lampMode && zoomMode == Z1_1 && motorState == STOPPED &&
+      !singleStepInProgress && !filmEjectAdvances) {
+    lightHeld = true;
+    lightPressedAt = millis();
+    buttonChoice = NONE;
+  } else if (lightHeld) {
+    if (isScanning || menuState != MENU_IDLE || buttonBankB > 30) {
+      lightHeld = false;
+    } else if (millis() - lightPressedAt >= LIGHT_LONG_PRESS_MS * TIMER0_PRESCALER_SCALE) {
+      lightHeld = false;
+      buttonChoice = LIGHT_HOLD;
+    } else if (buttonBankA < 30) {
+      lightHeld = false;
+      buttonChoice = LIGHT;
+    }
+  }
+
   // Stop reading values until all buttons are clearly released
   noButtonPressed = buttonBankA < 2 && buttonBankB < 2;
 
@@ -1555,8 +1590,17 @@ void i2cRequest() {
   }
 
   // Measure movement from the value the Pi received, including the initial reading.
-  if (cmdToSend == CMD_SET_EXP || cmdToSend == CMD_SET_INITVALUES) {
+  if (cmdToSend == CMD_SET_EXP || cmdToSend == CMD_SET_INITVALUES || cmdToSend == CMD_TOGGLE_EXPOSURE) {
     lastSentExposurePot = exposurePot;
+  }
+  // IDLE carries one fresh sample per poll so the Pi can check sustained
+  // movement even when the pot has stopped just beyond the unlock threshold.
+  if (cmdToSend == CMD_SET_EXP || (cmdToSend == CMD_NONE && freshExposurePot)) {
+    response[3] = transportMoved ? 2 : 1;
+    transportMoved = false;
+  }
+  if (response[3] || cmdToSend == CMD_SET_INITVALUES || cmdToSend == CMD_TOGGLE_EXPOSURE) {
+    freshExposurePot = false;
     response[1] = (uint8_t)(exposurePot & 0xFF);        // low byte
     response[2] = (uint8_t)((exposurePot >> 8) & 0xFF);  // high byte
   }

@@ -5,6 +5,10 @@
   "locale.title": "Select Language",
   "locale.current": "Current: {name}",
 
+  "exposure.measuring": "Measuring exposure…",
+  "exposure.manual": "Hold LIGHT for manual exposure",
+  "exposure.failed": "Measurement failed. Manual exposure",
+
   "screen.dng-error.title": "Could not save DNG",
   "screen.insert-film.title": "Insert Film",
   "screen.no-drive-connected.title": "Connect\nUSB Drive",

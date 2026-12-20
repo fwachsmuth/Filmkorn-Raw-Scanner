@@ -14,6 +14,12 @@ The Raspi is the central coordinator. It runs `scanner.py`, a Python application
 
 **Auto WB in Preview** defaults to **On**. At 1:1 and during scanning, the Pi applies the camera’s automatic white balance gains only to the HDMI image. Choose **Off** to see the scanner RGB balance when using a gel. The 3× and 6× focus views show a black-and-white image with spot metering and −1 EV exposure compensation. Both white balance settings use the same capture controls, RAW histogram and Technical RGB v1 DNG writer.
 
+**Exposure** starts in manual mode. For an automatic setting, stop on clear processed film or a frame with a very bright highlight. With the lamp on at 1×, hold **LIGHT** for two seconds. Wait for the padlock next to the shutter speed. A short press still switches the lamp on or off.
+
+Exposure stays fixed during a scan. Stopping the scan or removing the film keeps the lock for the next roll. To return to manual, hold **LIGHT** again at 1× or turn the exposure knob. The Pi waits for three consecutive readings at least 10 ADC counts to the same side of the position recorded at lock. Sleep and power-off clear the lock.
+
+Automatic exposure measurement uses the full image height. It excludes 18% on the left and 5% on the right, rounded to whole Bayer cells. The Pi averages four neighbouring samples of each Bayer phase and aims for 94% of the usable RAW range in the brightest group. It checks every site for clipping and verifies the setting on a second frame. If calibration fails or the film moves during measurement, the scanner returns to manual exposure.
+
 The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, `1` and `2` all load as On. Changing the setting saves `3` for Off or `2` for On. Older firmware falls back to Daylight when it reads `3`.
 
 ### Controller PCB — Hardware Interface
@@ -28,6 +34,8 @@ The PCB is built around an **ATmega328P** (Pretty much an Arduino Pro Mini at 3.
 - **Board revision detection** (A7) — voltage divider that identifies PCB revision at runtime.
 
 The firmware acts as an I2C slave. The Pi polls it; the controller queues one command at a time in `nextPiCmd` and returns it on the next `Wire.onRequest()` call.
+
+`CMD_TOGGLE_EXPOSURE` (74) carries the current pot reading in bytes 1 and 2, low byte first. During preview, `SET_EXP` and `IDLE` can carry a fresh reading in the same bytes. Byte 3 is 1 for a fresh reading, 2 if the transport also moved, or 0 for an empty `IDLE`. This lets the Pi distinguish a steady turn from noise without changing manual hysteresis or sending extra polls.
 
 ### Host Computer — Optional Storage (macOS)
 

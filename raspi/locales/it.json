@@ -5,6 +5,10 @@
   "locale.title": "Seleziona lingua",
   "locale.current": "Corrente: {name}",
 
+  "exposure.measuring": "Misurazione in corso…",
+  "exposure.manual": "Tieni premuto LIGHT per il modo manuale",
+  "exposure.failed": "Misurazione fallita. Esposizione manuale",
+
   "screen.dng-error.title": "DNG non salvato",
   "screen.insert-film.title": "Inserire pellicola",
   "screen.no-drive-connected.title": "Collega\ndisco USB",

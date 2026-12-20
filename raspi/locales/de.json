@@ -5,6 +5,10 @@
   "locale.title": "Sprache wählen",
   "locale.current": "Aktuell: {name}",
 
+  "exposure.measuring": "Belichtung wird gemessen…",
+  "exposure.manual": "Für manuelle Belichtung LIGHT gedrückt halten",
+  "exposure.failed": "Messung fehlgeschlagen. Manuelle Belichtung",
+
   "screen.dng-error.title": "DNG nicht gespeichert",
   "screen.insert-film.title": "Film einlegen",
   "screen.no-drive-connected.title": "USB-Drive\nanschließen",

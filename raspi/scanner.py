@@ -30,7 +30,7 @@ from smbus2 import SMBus
 from picamera2 import Picamera2, Preview
 from libcamera import Transform, controls
 from datetime import datetime
-from raw_histogram import RawPreview
+from raw_histogram import ExposureCalibration, RawPreview
 from usb_resources import sync_usb_resources
 
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -481,6 +481,7 @@ class Command(enum.Enum):
     # Board revision (bidirectional)
     BOARD_REV      = 73   # Arduino → Pi: [letter] — board revision letter (ASCII)
     TELL_BOARD_REV = 139  # Pi → Arduino: request board revision
+    TOGGLE_EXPOSURE = 74  # Arduino → Pi: long LIGHT with current pot reading
 
 def process_is_running(contents: str) -> bool:
     try:
@@ -509,6 +510,10 @@ class State:
         self.raw_count = 0
         self.continue_dir = False
         self.scanning = False
+        self.calibration = None
+        self.locked_pot = None
+        self.pot_movement = 0
+        self.exposure_notice_until = 0
         self.fps_history = deque(maxlen=FPS_AVG_WINDOW) if FPS_AVG_WINDOW > 0 else None
         self.fps_sum = 0.0
         self.fps_count = 0
@@ -561,6 +566,7 @@ class State:
 
         self.raw_count = 0
         self.scanning = True
+        self.pot_movement = 0
         if self.fps_history is not None:
             self.fps_history.clear()
         self.fps_sum = 0.0
@@ -3178,7 +3184,17 @@ def _stamp_logo(base_img: Image.Image) -> Image.Image:
 
     return base_img
 
-def _draw_text_badge(base_img, text: str, position: str, y_offset: int = 0):
+def _draw_padlock(draw, x, y):
+    # Draw the icon directly so it also works on scanners without emoji fonts.
+    draw.arc((x + 2, y, x + 11, y + 10), 180, 360, fill="white", width=2)
+    for dx in (2, 10):
+        draw.rectangle((x + dx, y + 5, x + dx + 1, y + 7), fill="white")
+    draw.rounded_rectangle((x, y + 7, x + 13, y + 16), radius=2, fill="#ffce49")
+    draw.ellipse((x + 5, y + 9, x + 8, y + 12), fill="#302410")
+    draw.rectangle((x + 6, y + 12, x + 7, y + 14), fill="#302410")
+
+
+def _draw_text_badge(base_img, text: str, position: str, y_offset: int = 0, *, locked=False):
     draw = ImageDraw.Draw(base_img)
     font = None
     try:
@@ -3192,6 +3208,8 @@ def _draw_text_badge(base_img, text: str, position: str, y_offset: int = 0):
         text_w, text_h = draw.textsize(text, font=font)
     pad = 0
     margin = 12
+    if locked:
+        text_w += 20
     if position == "bottom-right":
         x = max(0, preview_size[0] - text_w - margin)
     elif position == "bottom-center":
@@ -3211,6 +3229,8 @@ def _draw_text_badge(base_img, text: str, position: str, y_offset: int = 0):
         fill=(0, 0, 0, 160),
     )
     draw.text((x, y), text, font=font, fill=(160, 160, 160, 255))
+    if locked:
+        _draw_padlock(draw, x + text_w - 14, y + 3)
 
 def _build_fps_overlay(text: str):
     if preview_size is None:
@@ -3276,7 +3296,8 @@ def _render_scan_overlay():
         spacing = int(text_h * 0.25)  # 1/4 of character height
         top_left_y_offset = badge_height + spacing
     if last_shutter_value is not None and show_shutter:
-        _draw_text_badge(base_img, _format_shutter_speed(last_shutter_value), "top-left", top_left_y_offset)
+        _draw_text_badge(base_img, _format_shutter_speed(last_shutter_value), "top-left",
+                         top_left_y_offset, locked=state.locked_pot is not None)
     if current_screen in STATUS_SCREENS and current_version_label:
         _draw_text_badge(base_img, current_version_label, "top-right")
     
@@ -3341,6 +3362,10 @@ def _enter_sleep_mode():
     global sleep_mode, preview_started, camera_running, pairing_mode, current_screen, pairing_exit_pending
     global preview_zoom, raw_preview, shutter_speed
     shutter_speed = None
+    state.calibration = None
+    state.locked_pot = None
+    state.pot_movement = 0
+    state.exposure_notice_until = 0
     preview_zoom = 0
     raw_preview = None
     logging.info("Entering sleep mode")
@@ -3532,6 +3557,8 @@ def _create_camera_config(raw_size, raw_format="SBGGR12"):
 
 def _reconfigure_camera(raw_size):
     global overlay_ready, preview_started, camera_running, preview_size, default_scaler_crop, overlay_supported, overlay_retry_count
+    if state.calibration:
+        _end_calibration()
     overlay_snapshot = pending_overlay
     overlay_ready = False
     overlay_supported = True
@@ -3559,6 +3586,8 @@ def _reconfigure_camera(raw_size):
         show_screen(current_screen)
     elif preview_zoom > 1:
         _show_zoom_badge()
+    elif preview_zoom == 1 and state.locked_pot is not None:
+        _show_locked_shutter()
 
 def showInsertFilm(arg_bytes=None):
     global ready_to_scan, last_status_screen
@@ -4682,6 +4711,15 @@ def set_init_values(arg_bytes):
         show_ready_to_scan()
 
 def _show_zoom_badge():
+    _show_preview_badge(f"{preview_zoom}x Zoom")
+
+
+def _show_locked_shutter(*, confirm=False):
+    hint = _("exposure.manual") if confirm else ""
+    _show_preview_badge(_format_shutter_speed(shutter_speed), locked=True, hint=hint)
+
+
+def _show_preview_badge(text, *, locked=False, hint=""):
     global current_screen, pending_overlay
     current_screen = None
     image = Image.new("RGBA", preview_size)
@@ -4690,14 +4728,25 @@ def _show_zoom_badge():
         font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
     except OSError:
         font = ImageFont.load_default()
-    draw.rounded_rectangle((12, 12, 104, 39), radius=5, fill=(0, 0, 0, 175))
-    draw.text((58, 25), f"{preview_zoom}x Zoom", font=font, anchor="mm", fill="white")
+    label_width = round(draw.textlength(text, font=font))
+    content_width = label_width + (20 if locked else 0)
+    if hint:
+        content_width += 16 + round(draw.textlength(hint, font=font))
+    width = max(92, content_width + 20)
+    draw.rounded_rectangle((12, 12, 12 + width, 39), radius=5, fill=(0, 0, 0, 175))
+    x = 12 + (width - content_width) // 2
+    draw.text((x, 25), text, font=font, anchor="lm", fill="white")
+    if locked:
+        _draw_padlock(draw, x + label_width + 6, 17)
+    if hint:
+        draw.text((x + content_width, 25), hint, font=font, anchor="rm", fill="white")
     pending_overlay = np.array(image)
     _apply_overlay_if_ready()
 
 
 def _show_preview(zoom):
     global preview_zoom
+    state.exposure_notice_until = 0
     camera_start()
     preview_zoom = zoom
     if zoom == 1 and shutter_speed is None:
@@ -4705,6 +4754,8 @@ def _show_preview(zoom):
     _apply_zoom()
     if zoom > 1 and not no_camera:
         _show_zoom_badge()
+    elif state.locked_pot is not None and not state.scanning:
+        _show_locked_shutter()
     else:
         clear_overlay()
     logging.info("Preview zoom %d:1", zoom)
@@ -4716,6 +4767,7 @@ def set_lamp_on(arg_bytes=None):
 
 def set_lamp_off(arg_bytes=None):
     global preview_zoom
+    state.exposure_notice_until = 0
     preview_zoom = 0
     _apply_zoom()
     if last_status_screen in ("ready-to-scan", "ready-to-scan-local", "ready-to-scan-net"):
@@ -4956,15 +5008,118 @@ def shoot_raw(arg_bytes=None):
     check_available_disk_space()
     say_ready()
 
+def _trial_exposure(shutter):
+    global raw_preview
+    # Keep the committed shutter separate. Only the preview sees trial values.
+    camera.set_controls({**_exposure_controls(), "ExposureTime": shutter})
+    raw_preview = RawPreview(shutter, metering=True)
+
+
+def _end_calibration(*, failed=False):
+    global raw_preview
+    state.calibration = None
+    raw_preview = None
+    _apply_exposure()
+    if current_screen is None and preview_zoom == 1 and not state.scanning:
+        if failed:
+            _show_preview_badge(_("exposure.failed"))
+        elif state.locked_pot is not None:
+            _show_locked_shutter(confirm=True)
+        else:
+            clear_overlay()
+            return
+        state.exposure_notice_until = time.monotonic() + 3
+
+
+def _return_to_manual(arg_bytes):
+    global raw_preview
+    state.locked_pot = None
+    state.pot_movement = 0
+    state.calibration = None
+    state.exposure_notice_until = 0
+    raw_preview = None
+    set_exposure(arg_bytes)
+    if preview_zoom == 1 and current_screen is None:
+        clear_overlay()
+
+
+def toggle_exposure(arg_bytes):
+    if (state.scanning or no_camera or preview_zoom != 1 or current_screen
+            or shutter_speed is None or arg_bytes[1] > 3):
+        return
+    if state.locked_pot is not None or state.calibration:
+        _return_to_manual(arg_bytes)
+        return
+    state.exposure_notice_until = 0
+    state.calibration = ExposureCalibration(SHUTTER_SPEED_RANGE)
+    _show_preview_badge(_("exposure.measuring"))
+    _trial_exposure(shutter_speed)
+
+
+def _advance_calibration(pot):
+    global shutter_speed
+    preview = raw_preview
+    if preview is None or preview.reading is None:
+        return
+    try:
+        trial = state.calibration.next_shutter(preview.shutter, *preview.reading)
+    except ValueError as exc:
+        logging.warning("Exposure calibration failed: %s", exc)
+        _end_calibration(failed=True)
+        return
+    if trial is not None:
+        _trial_exposure(trial)
+        return
+    shutter_speed = preview.shutter
+    state.locked_pot = pot
+    state.pot_movement = 0
+    _end_calibration()
+    update_shutter_overlay(shutter_speed)
+    logging.info("Locked exposure at %d µs, pot %d", shutter_speed, pot)
+
+
+def _exposure_sample(arg_bytes, *, idle=False):
+    if state.scanning:
+        return
+    if not state.calibration and state.locked_pot is None:
+        set_exposure(arg_bytes)
+        return
+    pot = arg_bytes[1] << 8 | arg_bytes[0]
+    if pot > 1023:
+        return
+    if state.calibration:
+        # A pot change during a trial updates the manual fallback only.
+        if not idle:
+            set_exposure(arg_bytes)
+        if arg_bytes[2] == 2:  # Film moved since the last poll.
+            _end_calibration()
+        else:
+            _advance_calibration(pot)
+    elif state.locked_pot is not None:
+        delta = pot - state.locked_pot
+        # Count consecutive readings in the same direction from the lock point.
+        if abs(delta) < 10:
+            state.pot_movement = 0
+            return
+        direction = 1 if delta > 0 else -1
+        if state.pot_movement * direction < 0:
+            state.pot_movement = 0
+        state.pot_movement += direction
+        if abs(state.pot_movement) >= 3:
+            _return_to_manual(arg_bytes)
+
+
 def set_exposure(arg_bytes):
     global shutter_speed
+    if state.scanning or state.locked_pot is not None:
+        return False
     exposure_val = arg_bytes[1] << 8 | arg_bytes[0]
     if exposure_val > 1023:
         logging.warning("Ignoring invalid exposure pot value %d", exposure_val)
         return False
 
     shutter_speed = int(math.exp(exposure_val * EXPOSURE_VAL_FACTOR) * SHUTTER_SPEED_RANGE[0])
-    if preview_zoom <= 1:
+    if preview_zoom <= 1 and not state.calibration:
         _apply_exposure()
     update_shutter_overlay(shutter_speed)
     logging.info("Shutter speed %d µs", shutter_speed)
@@ -5222,6 +5377,16 @@ def loop():
     poll_ssh_subprocess()
 
     received = ask_arduino()  # This tells us what to do next. See Command enum.
+    if state.exposure_notice_until and time.monotonic() >= state.exposure_notice_until:
+        state.exposure_notice_until = 0
+        if preview_zoom == 1 and current_screen is None and not state.scanning:
+            if state.locked_pot is None:
+                clear_overlay()
+            else:
+                _show_locked_shutter()
+    if state.calibration and (time.monotonic() >= state.calibration.deadline or raw_preview is None):
+        logging.warning("No usable preview for exposure calibration")
+        _end_calibration(failed=True)
     command = None
     if received is None:
         if state.scanning:
@@ -5261,6 +5426,14 @@ def loop():
         return
 
     if command is not None:
+        if state.calibration and command not in (
+            Command.IDLE, Command.SET_EXP, Command.TOGGLE_EXPOSURE
+        ):
+            _end_calibration()
+        if command == Command.IDLE and received[3] in (1, 2):
+            if state.calibration or state.locked_pot is not None:
+                _exposure_sample(received[1:], idle=True)
+            return
         # Menu system commands
         if command == Command.MENU_ENTER:
             _enter_menu_mode()
@@ -5459,7 +5632,8 @@ def loop():
             Command.LAMP_OFF: set_lamp_off,
             Command.START_SCAN: state.start_scan,
             Command.STOP_SCAN: state.stop_scan,
-            Command.SET_EXP: set_exposure,
+            Command.SET_EXP: _exposure_sample,
+            Command.TOGGLE_EXPOSURE: toggle_exposure,
             Command.SHOW_INSERT_FILM: showInsertFilm,
             Command.SHOW_READY_TO_SCAN: showReadyToScan,
             Command.SET_INITVALUES: set_init_values

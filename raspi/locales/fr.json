@@ -5,6 +5,10 @@
   "locale.title": "Choisir la langue",
   "locale.current": "Actuel\u00a0: {name}",
 
+  "exposure.measuring": "Mesure de l’exposition…",
+  "exposure.manual": "Maintenez LIGHT pour revenir en mode manuel",
+  "exposure.failed": "Échec de la mesure. Exposition manuelle",
+
   "screen.dng-error.title": "DNG non enregistr\u00e9",
   "screen.insert-film.title": "Ins\u00e9rer le film",
   "screen.no-drive-connected.title": "Connecter\nun disque USB",

@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import MagicMock, call, patch
 
 import numpy as np
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "raspi"))
@@ -34,6 +35,8 @@ class Capture(unittest.TestCase):
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
             camera_running=True, shutter_speed=None,
+            last_status_screen=None, ready_to_scan=False, ready_screen_polling=True,
+            last_shutter_value=None,
             preview_zoom=0, raw_preview=None, current_screen=None, ssh_subprocess=None,
             awb_stored_idx=scanner.AWB_ON, awb_selected=0, awb_mode=False,
             AWB_FILE=str(self.path.parent / ".awb_mode"),
@@ -45,9 +48,160 @@ class Capture(unittest.TestCase):
         mocks.start()
         self.addCleanup(mocks.stop)
 
-    def send(self, command, pot=0):
-        with patch.object(scanner, "ask_arduino", return_value=[command.value, pot & 255, pot >> 8, 0]):
+    def send(self, command, pot=0, flags=0):
+        with patch.object(scanner, "ask_arduino", return_value=[command.value, pot & 255, pot >> 8, flags]):
             scanner.loop()
+
+    def meter_frame(self, signal, *, exposure=None, gain=1):
+        preview = scanner.raw_preview
+        meta = {"ExposureTime": exposure or self.controls["ExposureTime"], "AnalogueGain": gain}
+        request = MagicMock()
+        request.config = {"raw": {"size": (32, 24), "format": "SGRBG12"}}
+        raw = np.full((24, 40), 4095, dtype="<u2")
+        raw[:, 6:30] = 256
+        raw[:4:2, 7:11:2] = 256 + signal
+        preview._refresh_histogram(request, raw.view("u1"), meta)
+
+    def lock_exposure(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_EXP, 500)
+        self.send(cmd.LAMP_ON)
+        self.send(cmd.TOGGLE_EXPOSURE, 500)
+        manual = scanner.shutter_speed
+        self.meter_frame(1804)
+        self.send(cmd.IDLE, 500, 1)
+        self.assertAlmostEqual(self.controls["ExposureTime"], 2 * manual, delta=5)
+        self.assertEqual(scanner.shutter_speed, manual)
+        for exposure, gain in ((manual, 1), (None, 2)):
+            self.meter_frame(3609, exposure=exposure, gain=gain)
+            self.assertIsNone(scanner.raw_preview.reading)
+        self.meter_frame(3609)
+        self.send(cmd.IDLE, 501, 1)
+        self.assertIsNone(scanner.state.locked_pot)
+        self.meter_frame(3609)
+        self.send(cmd.IDLE, 502, 1)
+        self.assertEqual(scanner.state.locked_pot, 502)
+        self.assertFalse(scanner.raw_preview.metering)
+        self.assertEqual(self.controls["ExposureTime"], scanner.shutter_speed)
+        self.assertEqual(self.controls["AnalogueGain"], 1)
+        self.assertFalse(self.controls["AeEnable"])
+        return scanner.shutter_speed
+
+    def test_lock_across_scans_and_rolls(self):
+        cmd = scanner.Command
+        locked = self.lock_exposure()
+        scanner.state.exposure_notice_until = 1
+        with patch.object(scanner, "_show_preview_badge") as badge:
+            self.send(cmd.IDLE)
+            badge.assert_called_once_with(scanner._format_shutter_speed(locked), locked=True, hint="")
+        scanner.state.set_raws_path = MagicMock()
+        self.send(cmd.START_SCAN)
+        for action in (cmd.TOGGLE_EXPOSURE, cmd.SET_INITVALUES, cmd.SET_EXP, cmd.IDLE):
+            for _ in range(3):
+                self.send(action, 800, 1)
+        self.assertEqual(self.controls["ExposureTime"], locked)
+        with patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
+            self.send(cmd.STOP_SCAN)
+        for action in (cmd.SHOW_INSERT_FILM, cmd.SHOW_READY_TO_SCAN, cmd.LAMP_ON, cmd.Z3_1, cmd.Z1_1):
+            self.send(action)
+        self.assertEqual(self.controls["ExposureTime"], locked)
+        self.assertEqual(scanner.state.locked_pot, 502)
+        self.send(cmd.TOGGLE_EXPOSURE, 505)
+        self.assertIsNone(scanner.state.locked_pot)
+        self.assertNotEqual(self.controls["ExposureTime"], locked)
+        self.camera.set_overlay.assert_called_with(None)
+
+    def test_padlock_clear_of_logo_and_hidden_in_manual(self):
+        logo = ROOT / "raspi/controller-screens/logo.png"
+        with Image.open(logo) as image:
+            logo_left = (640 - round(image.width * scanner._LOGO_SCALE)) // 2
+        scanner.current_screen = "insert-film"
+        scanner.last_shutter_value = scanner.shutter_speed = 300
+        with patch.object(scanner, "_stamp_logo", side_effect=lambda image: image), \
+                patch.object(scanner, "overlay_cache", {}):
+            for pot in (None, 0):
+                scanner.state.locked_pot = pot
+                scanner._render_scan_overlay()
+                overlay = self.camera.set_overlay.call_args.args[0]
+                gold = (overlay[:, :, :3] == [255, 206, 73]).all(axis=2)
+                self.assertEqual(gold.any(), pot is not None)
+                self.assertFalse(overlay[:, logo_left:320, 3].any())
+        for confirm in (True, False):
+            scanner._show_locked_shutter(confirm=confirm)
+            overlay = self.camera.set_overlay.call_args.args[0]
+            self.assertTrue((overlay[:, :, :3] == [255, 206, 73]).all(axis=2).any())
+
+    def test_second_hold_cancels_pending_measurement(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_EXP, 500)
+        self.send(cmd.LAMP_ON)
+        manual = scanner.shutter_speed
+        self.send(cmd.TOGGLE_EXPOSURE, 500)
+        self.meter_frame(1804)
+        self.send(cmd.IDLE, 500, 1)
+        self.send(cmd.TOGGLE_EXPOSURE, 500)
+        self.assertEqual(self.controls["ExposureTime"], manual)
+        self.assertFalse(scanner.raw_preview.metering)
+        self.assertIsNone(scanner.state.calibration)
+
+    def test_clipping_on_confirmation_requires_another_measurement(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_EXP, 500)
+        self.send(cmd.LAMP_ON)
+        manual = scanner.shutter_speed
+        self.send(cmd.TOGGLE_EXPOSURE, 500)
+        for signal in (3609, 3839):
+            self.meter_frame(signal)
+            self.send(cmd.IDLE, 500, 1)
+        self.assertIsNone(scanner.state.locked_pot)
+        trial = self.controls["ExposureTime"]
+        self.assertLess(trial, manual)
+        self.send(cmd.SET_EXP, 550, 1)
+        self.assertEqual(self.controls["ExposureTime"], trial)
+        self.send(cmd.IDLE, 550, 2)
+        self.assertGreater(self.controls["ExposureTime"], manual)
+        self.assertEqual(self.controls["ExposureTime"], scanner.shutter_speed)
+
+    def test_unlock_uses_three_fresh_samples_from_fixed_origin(self):
+        cmd = scanner.Command
+        for sign in (-1, 1):
+            locked = self.lock_exposure()
+            for offset in (3, 6, 9, 10, 10, 9, -10, -10, 10, 10):
+                self.send(cmd.SET_EXP, 502 + sign * offset)
+            self.send(cmd.IDLE)  # No new reading.
+            self.assertEqual(scanner.shutter_speed, locked)
+            self.send(cmd.IDLE, 502 + sign * 10, 1)
+            self.assertIsNone(scanner.state.locked_pot)
+            self.assertNotEqual(scanner.shutter_speed, locked)
+
+    def test_calibration_failure_and_interruption_restore_manual(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_EXP, 500)
+        manual = scanner.shutter_speed
+        self.send(cmd.TOGGLE_EXPOSURE, 500)
+        self.assertIsNone(scanner.state.calibration)
+        self.send(cmd.LAMP_ON)
+        for interruption in ("timeout", "motion", "dark", "scan"):
+            self.send(cmd.TOGGLE_EXPOSURE, 500)
+            self.meter_frame(3839)
+            self.send(cmd.IDLE, 500, 1)
+            self.assertLess(self.controls["ExposureTime"], manual)
+            if interruption == "scan":
+                scanner.state.set_raws_path = MagicMock()
+                self.send(cmd.START_SCAN)
+                self.send(cmd.SET_EXP, 800)
+            elif interruption == "motion":
+                self.send(cmd.IDLE, 500, 2)
+            else:
+                if interruption == "dark":
+                    self.meter_frame(0)
+                else:
+                    scanner.state.calibration.deadline = 0
+                with self.assertLogs(level="WARNING"):
+                    self.send(cmd.IDLE, 500, 1)
+            self.assertEqual(self.controls["ExposureTime"], manual)
+            self.assertIsNone(scanner.state.calibration)
+            self.assertIsNone(scanner.state.locked_pot)
 
     def test_preview_and_focus(self):
         cmd = scanner.Command
@@ -365,6 +519,43 @@ class Capture(unittest.TestCase):
 
 
 class Histogram(unittest.TestCase):
+    def test_exposure_limits_reject_unusable_frames(self):
+        meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE)
+        self.assertEqual(meter.next_shutter(496000, 496000, 500, False), 500000)
+        with self.assertRaises(ValueError):
+            meter.next_shutter(500000, 500000, 500, False)
+        with self.assertRaises(ValueError):
+            meter.next_shutter(300, 290, 3839, True)
+
+    def test_exposure_peak_checks_full_height_and_each_bayer_phase(self):
+        config = {"size": (32, 260), "format": "SGRBG12"}
+        raw = np.full((260, 40), 4095, dtype="<u2")
+        film = raw[:, 6:30]
+        for y in (0, 1, 126, 127, 256, 257):
+            for x in (0, 1, 20, 21):
+                film[:] = 256
+                film[y:y+4:2, x:x+4:2] = 3256
+                self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (3000, False))
+        film[0, 0] = 4095
+        self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (3000, True))
+
+    def test_calibration_sees_sky_outside_the_live_histogram(self):
+        for width, height, left, right in ((4056, 3040, 730, 3854), (2028, 1520, 366, 1926)):
+            with self.subTest(width=width):
+                config = {"size": (width, height), "format": "SGRBG12"}
+                self.assertEqual(raw_histogram.calibration_bounds(width, height),
+                                 (left, 0, right, height))
+                raw = np.full((height, width + 8), 4095, dtype="<u2")
+                raw[:, left:right] = 512
+                before = raw_histogram.measure(raw.view("u1"), config)
+                raw[:4, left:left+4] = 3856
+                self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (3600, False))
+                raw[-1, right-1] = 4095
+                self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (3600, True))
+                after = raw_histogram.measure(raw.view("u1"), config)
+                for a, b in zip(before, after):
+                    np.testing.assert_array_equal(a, b)
+
     def test_outline_follows_sampled_bayer_cells(self):
         for width, height in ((4056, 3040), (2028, 1520)):
             with self.subTest(width=width):
