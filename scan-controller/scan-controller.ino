@@ -37,7 +37,8 @@ enum ControlButton {
   FWD1,   // Push
   RUNFWD, // Radio
   SCAN,   // Radio
-  LIGHT_HOLD
+  LIGHT_HOLD,
+  STOP_HOLD
 };
 
 // Define the motor states
@@ -161,7 +162,8 @@ enum Command
   // Board revision (bidirectional)
   CMD_BOARD_REV        = 73,   // Arduino → Pi: [letter] — board revision letter (ASCII)
   CMD_TOGGLE_EXPOSURE  = 74,   // Arduino → Pi: long LIGHT, with current pot reading
-  CMD_TELL_BOARD_REV   = 139   // Pi → Arduino: request board revision
+  CMD_TELL_BOARD_REV   = 139,  // Pi → Arduino: request board revision
+  CMD_REMOTE_BUTTON    = 140
 };
 
 enum ZoomMode {
@@ -333,6 +335,14 @@ uint8_t currentMotor = 0;
 MotorState motorState = STOPPED;
 volatile Command nextPiCmd = CMD_NONE;
 
+// The Pi sends one edge, never a repeating key. Only an existing remote
+// run can be extended by a heartbeat. All times here use raw Timer 0 ticks.
+const uint8_t REMOTE_KEEP = 11, REMOTE_RELEASE = 12, REMOTE_MENU = 0x40;
+volatile uint8_t remotePending = 0;
+volatile uint32_t remoteReceived = 0;
+volatile bool remoteRun = false;
+uint32_t remoteRenewed = 0;
+
 ZoomMode zoomMode = Z1_1;
 
 // Timer 0 prescaler is set to 1 in setup() to raise the PWM frequency on motor
@@ -397,7 +407,18 @@ void setup() {
   readAndPrintBoardRevision();
 }
 
+void openSettings() {
+  menuState = MENU_MAIN;
+  menuSelected = 0;
+  stopButtonPressed = false;
+  prevButton = currentButton = NONE;
+  nextPiCmd = CMD_MENU_ENTER;
+  Serial.println(F("Menu: enter (long press STOP)"));
+}
+
 void loop() {
+  if (remoteRun && (uint32_t)(millis() - remoteRenewed) >= 1000 * TIMER0_PRESCALER_SCALE)
+    stopMotor();
   if (!updateMode && scaledMillis() < bootIgnoreUntil) {
     currentButton = pollButtons();
     prevButton = currentButton;
@@ -478,14 +499,7 @@ void loop() {
         // Button still held - check if long enough
         uint32_t pressDuration = scaledMillis() - stopButtonPressedAt;
         if (pressDuration >= STOP_LONG_PRESS_MS) {
-          // Long press detected - enter menu immediately
-          menuState = MENU_MAIN;
-          menuSelected = 0;
-          stopButtonPressed = false;
-          prevButton = NONE;  // Reset prevButton so menu navigation works
-          currentButton = NONE;  // Reset currentButton
-          nextPiCmd = CMD_MENU_ENTER;
-          Serial.println(F("Menu: enter (long press STOP)"));
+          openSettings();
           return;
         }
       }
@@ -511,6 +525,11 @@ void loop() {
   }
 
   currentButton = pollButtons();
+  if (currentButton == STOP_HOLD) {
+    openSettings();
+    return;
+  }
+  if (currentButton == STOP) filmEjectAdvances = 0;
   if (isScanning && currentButton != STOP && piIsReady && nextPiCmd != CMD_STOP_SCAN && !singleStepInProgress)
   {
     piIsReady = false;
@@ -1217,7 +1236,7 @@ void calibrateMotor() {
 }
 
 void stopMotor() {
-  // ...
+  remoteRun = false;
   motorState = STOPPED;
   fwdFilmInsertedSince = 0;  // next RUNFWD run starts with fresh 30s countdown
   singleStepInProgress = false;
@@ -1331,6 +1350,46 @@ void stopScanning() {
   zoomMode = Z1_1;
 }
 
+ControlButton remoteButton(bool panelFree) {
+  uint8_t code;
+  uint32_t received;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    code = remotePending;
+    received = remoteReceived;
+    remotePending = 0;
+  }
+  if (!code) return NONE;
+  if (code == REMOTE_RELEASE) {
+    if (remoteRun) stopMotor();
+    return NONE;
+  }
+  if (code == STOP && menuState == MENU_IDLE) return STOP;
+  if (!panelFree || isScanning || filmEjectAdvances ||
+      (uint32_t)(millis() - received) > 400 * TIMER0_PRESCALER_SCALE) return NONE;
+  if (code == REMOTE_KEEP) {
+    if (remoteRun) remoteRenewed = received;
+    return NONE;
+  }
+  // A delayed menu selection must never start the transport.
+  if (bool(code & REMOTE_MENU) != (menuState != MENU_IDLE)) return NONE;
+  ControlButton key = (ControlButton)(code & ~REMOTE_MENU);
+  if (key < ZOOM || key > STOP_HOLD || nextPiCmd != CMD_NONE || prevButton != NONE) return NONE;
+  if (menuState != MENU_IDLE) {
+    if (key == RUNFWD && (menuState == MENU_UPDATE || menuState == MENU_UNPAIR ||
+        (menuState == MENU_MAIN && (menuSelected == MENU_ITEM_CALIB_MOTOR ||
+          menuSelected == MENU_ITEM_UNPAIR || menuSelected == MENU_ITEM_UPDATE ||
+          menuSelected == MENU_ITEM_PAIRING)))) return NONE;
+    return key;
+  }
+  if (motorState != STOPPED || singleStepInProgress) return NONE;
+  if (key == LIGHT_HOLD && (!lampMode || zoomMode != Z1_1)) return NONE;
+  if (key == RUNFWD || key == RUNREV) {
+    remoteRenewed = received;
+    remoteRun = true;
+  }
+  return key;
+}
+
 ControlButton pollButtons() {
   static bool noButtonPressed = false;
   dummyread = analogRead(BUTTONS_A_PIN); // avoid spill-over from multiplexed ADC (discharge S&H cap)
@@ -1390,7 +1449,16 @@ ControlButton pollButtons() {
   // Stop reading values until all buttons are clearly released
   noButtonPressed = buttonBankA < 2 && buttonBankB < 2;
 
-  return buttonChoice;
+  const ControlButton remote = remoteButton(noButtonPressed && buttonChoice == NONE && !lightHeld);
+  if (buttonBankB > 990 && menuState == MENU_IDLE && (isScanning || remoteRun))
+    return STOP;
+  if (remote == STOP) return STOP;
+  if (remoteRun && (buttonChoice == RUNFWD || buttonChoice == RUNREV ||
+                    buttonChoice == SCAN || buttonChoice == REV1 || buttonChoice == FWD1)) {
+    stopMotor();
+    return NONE;
+  }
+  return buttonChoice == NONE ? remote : buttonChoice;
 }
 
 void i2cReceive(int howMany) {
@@ -1454,6 +1522,15 @@ void i2cReceive(int howMany) {
   }
 
   // Single-byte commands (existing behaviour unchanged)
+  if (i2cCommand == CMD_REMOTE_BUTTON && payloadLen == 2 &&
+      (payload[0] ^ payload[1]) == 0xff) {
+    if (!remotePending || payload[0] == STOP ||
+        (payload[0] == REMOTE_RELEASE && remotePending != STOP)) {
+      remotePending = payload[0];
+      remoteReceived = millis();
+    }
+    return;
+  }
   if ((Command)i2cCommand == CMD_PAIRING_EXIT) {
     pairingMode = false;
     menuState = MENU_MAIN;
@@ -1612,6 +1689,8 @@ void i2cRequest() {
   }
   if (cmdToSend == CMD_BOARD_REV) {
     response[1] = (uint8_t)boardRevision;
+    response[2] = CMD_REMOTE_BUTTON;
+    response[3] = (uint8_t)~CMD_REMOTE_BUTTON;
   }
 
   Wire.write(response, 5);

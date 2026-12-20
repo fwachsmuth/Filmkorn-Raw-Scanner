@@ -104,6 +104,28 @@ class Capture(unittest.TestCase):
             state.stop_scan()
             self.assertFalse(any("nmcli" in c.args[0] for c in run.call_args_list))
 
+    def test_remote_requires_controller_support_and_stops_before_ready(self):
+        controls = scanner.display.controls
+        controls.enabled = True
+        bus = MagicMock()
+        with patch.multiple(scanner, create=True, arduino=bus, arduino_i2c_address=42,
+                            _load_board_rev=MagicMock(return_value="F")):
+            self.send(scanner.Command.BOARD_REV, ord("F"))
+            self.assertFalse(controls.ready)
+            self.send(scanner.Command.BOARD_REV, ord("F") + (140 << 8), 115)
+            self.assertTrue(controls.ready)
+            scanner.display.screen()
+            context = scanner.display.context
+            self.assertTrue(controls.press("step", controls.ticket(context), context))
+            self.assertTrue(scanner._send_remote_button())
+            bus.write_i2c_block_data.assert_called_once_with(42, 140, [6, 249])
+            self.assertFalse(scanner._send_remote_button())
+            self.assertTrue(controls.press("stop", None, context))
+            scanner.tell_arduino.reset_mock()
+            scanner.say_ready()
+            scanner.tell_arduino.assert_not_called()
+            bus.write_i2c_block_data.assert_called_with(42, 140, [5, 250])
+
     def test_monitor_hides_pairing_and_skips_transport_frames(self):
         overlay = np.zeros((480, 640, 4), dtype="u1")
         with patch.object(scanner, "pairing_mode", True):

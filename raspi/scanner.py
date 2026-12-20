@@ -490,6 +490,7 @@ class Command(enum.Enum):
     # Board revision (bidirectional)
     BOARD_REV      = 73   # Arduino → Pi: [letter] — board revision letter (ASCII)
     TELL_BOARD_REV = 139  # Pi → Arduino: request board revision
+    REMOTE_BUTTON = 140
     TOGGLE_EXPOSURE = 74  # Arduino → Pi: long LIGHT with current pot reading
 
 def process_is_running(contents: str) -> bool:
@@ -3056,6 +3057,12 @@ def _menu_select():
 
 def _set_overlay(overlay):
     camera.set_overlay(overlay)
+    display.controls.local_only = (
+        current_screen in ("update", "update_confirm", "unpair_confirm") or
+        (current_screen == "menu" and MENU_ITEMS[menu_selected] in (
+            "menu.item.calibrate-motor", "menu.item.start-pairing",
+            "menu.item.firmware-update", "menu.item.factory-reset"))
+    )
     if pairing_mode:
         display.screen(mode="Pair on the scanner")
     elif current_screen:
@@ -3424,6 +3431,7 @@ def _enter_sleep_mode():
         camera_running = False
     preview_started = False
     sleep_mode = True
+    display.controls.ready = False
     display.screen(mode="Asleep")
     subprocess.run(
         ["sudo", "systemctl", "start", "filmkorn-sleep.service"],
@@ -4795,8 +4803,8 @@ def check_available_disk_space():
 
 # Camera Features
 def set_init_values(arg_bytes):
-    if _load_board_rev() is None:
-        logging.info("board_rev: dotfile missing, requesting from Arduino")
+    if _load_board_rev() is None or (display.controls.enabled and not display.controls.ready):
+        logging.info("board_rev: requesting revision and remote support")
         tell_arduino(Command.TELL_BOARD_REV)
 
     if not state.scanning:
@@ -5258,7 +5266,23 @@ def set_exposure(arg_bytes):
     return True
 
 
+def _send_remote_button(stop_only=False):
+    button = display.controls.take(display.context, stop_only)
+    if button is None or sleep_mode or shutting_down or mcu_flash_in_progress:
+        return False
+    try:
+        # A failed write may already have reached the controller. Never repeat a step.
+        arduino.write_i2c_block_data(arduino_i2c_address, Command.REMOTE_BUTTON.value,
+                                     [button, button ^ 0xff])
+        return True
+    except OSError as exc:
+        logging.warning("Remote button write failed: %s", exc)
+        return False
+
+
 def say_ready():
+    if _send_remote_button(stop_only=True):
+        return True
     ok = tell_arduino(Command.READY)
     if ok:
         logging.debug("Told Arduino we are ready for next image")
@@ -5751,11 +5775,15 @@ def loop():
             show_ready_to_scan()
             return
         if command == Command.BOARD_REV:
+            signature = Command.REMOTE_BUTTON.value
+            display.controls.ready = display.controls.enabled and received[2:4] == [signature, signature ^ 255]
+            logging.info("Remote buttons available: %s", display.controls.ready)
             letter_byte = received[1] if len(received) > 1 else 0
             if letter_byte:
                 letter = chr(letter_byte)
                 logging.info("board_rev: received '%s' from Arduino", letter)
-                _save_board_rev(letter)
+                if letter != _load_board_rev():
+                    _save_board_rev(letter)
             else:
                 logging.warning("board_rev: received empty revision from Arduino")
             return
@@ -5856,6 +5884,7 @@ if __name__ == '__main__':
                 last_usb_check = now
                 sync_usb_resources(_is_paired())
             loop()
+            _send_remote_button()
             if not no_camera:
                 if state.continue_dir and state.warmup_needed and shutter_speed is not None:
                     state.scanning = True

@@ -1,4 +1,4 @@
-"""Read-only scanner display. Only the HTTP threads encode images."""
+"""Scanner display and optional controls. Only the HTTP threads encode images."""
 
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +16,78 @@ from PIL import Image
 
 
 KEY_FILE = Path("/run/filmkorn-monitor.key")
+CONTROL_FILE = Path("/run/filmkorn-control.key")
+
+# ControlButton values in scan-controller.ino. The menu bit prevents a late
+# navigation press from moving film after someone exits settings at the panel.
+BUTTONS = {"zoom": 1, "lamp": 2, "reverse": 3, "back": 4, "stop": 5,
+           "step": 6, "forward": 7, "scan": 8, "exposure": 9, "settings": 10,
+           "keep": 11, "release": 12}
+MENU_BIT = 0x40
+
+
+class Controls:
+    """Pass one fresh action to the scanner loop. HTTP threads never touch I²C."""
+
+    def __init__(self):
+        self.enabled = self.ready = False
+        self.local_only = False
+        self._lock = threading.Lock()
+        self._tickets = {}
+        self._pending = None
+
+    def ticket(self, context):
+        with self._lock:
+            ticket = secrets.token_hex(12)
+            if len(self._tickets) >= 20:
+                del self._tickets[next(iter(self._tickets))]
+            self._tickets[ticket] = (time.monotonic(), context)
+            return ticket
+
+    def press(self, name, ticket, context):
+        if not self.ready or name not in BUTTONS:
+            return False
+        code = BUTTONS[name]
+        with self._lock:
+            now = time.monotonic()
+            mode = context[0]
+            if name in ("stop", "release"):
+                self._tickets.clear()
+                if name == "stop" and mode == "Menu":
+                    code |= MENU_BIT
+                if name == "release" and self._pending and self._pending[0] == BUTTONS["stop"]:
+                    return True
+            else:
+                issued, previous = self._tickets.pop(ticket, (0, None))
+                if previous != context or now - issued > 1 or self._pending:
+                    return False
+                if mode == "Menu":
+                    if name not in ("reverse", "back", "step", "forward"):
+                        return False
+                    if name == "forward" and self.local_only:
+                        return False
+                    code |= MENU_BIT
+                elif mode not in ("Preview", "Status"):
+                    return False
+            self._pending = (code, now, context)
+            return True
+
+    def take(self, context, stop_only=False):
+        if self._pending is None:
+            return None
+        with self._lock:
+            if not self._pending:
+                return None
+            code, when, previous = self._pending
+            if stop_only and code != BUTTONS["stop"]:
+                return None
+            self._pending = None
+            if not self.ready:
+                return None
+            if code not in (BUTTONS["stop"], BUTTONS["release"]):
+                if context != previous or time.monotonic() - when > 0.45:
+                    return None
+            return code
 
 
 def _image(pixels, kind):
@@ -39,12 +111,16 @@ class Monitor:
         self.mode = "Starting"
         self._lock = threading.Lock()
         self._cached = {}
+        self.controls = Controls()
+        self.context = (self.mode, 0)
 
     def screen(self, overlay=None, mode="Preview"):
         # The scanner replaces each overlay and never paints into a published array.
         if mode != self.mode:
             self.frame = None
             self.next_frame = 0
+        if mode != self.mode or mode == "Menu":
+            self.context = (mode, self.context[1] + 1)
         self.mode = mode
         self.overlay = overlay
 
@@ -63,12 +139,15 @@ class Monitor:
             self.until = 0
             logging.exception("Could not copy the monitor preview")
 
-    def snapshot(self, versions):
+    def snapshot(self, versions, control=False):
         # Only HTTP readers take this lock. A slow viewer never holds up a scan.
         with self._lock:
             self.until = time.monotonic() + 1
             mode = self.mode
             result = {"mode": mode}
+            if control and self.controls.ready:
+                result["ticket"] = self.controls.ticket(self.context)
+                result["localOnly"] = self.controls.local_only
             for kind, pixels in (("jpeg", self.frame), ("png", self.overlay)):
                 previous, version, data = self._cached.get(kind, (None, "-", None))
                 # The scanner redraws the same shutter and rounded fps badges on each shot.
@@ -86,9 +165,11 @@ class Monitor:
 
 
 class Server(ThreadingHTTPServer):
-    def __init__(self, address, monitor, key):
+    def __init__(self, address, monitor, key, control_key=None):
         self.monitor = monitor
         self.auth = "Bearer " + key
+        self.control_auth = "Bearer " + control_key if control_key and control_key != key else None
+        monitor.controls.enabled = bool(self.control_auth)
         self.page = Path(__file__).with_name("monitor.html").read_bytes()
         self.slots = threading.BoundedSemaphore(6)
         super().__init__(address, Handler)
@@ -112,6 +193,19 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def authorized(self, expected):
+        return bool(expected) and secrets.compare_digest(
+            self.headers.get("Authorization", "").encode(), expected.encode())
+
+    def do_POST(self):
+        if self.path != "/press" or not self.authorized(self.server.control_auth):
+            self.reply(403)
+            return
+        monitor = self.server.monitor
+        ok = monitor.controls.press(self.headers.get("X-Button"), self.headers.get("X-Ticket"),
+                                    monitor.context)
+        self.reply(202 if ok else 409)
+
     def reply(self, status, content=b"", mime="text/plain"):
         self.send_response(status)
         self.send_header("Content-Type", mime)
@@ -128,12 +222,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, self.server.page, "text/html; charset=utf-8")
         elif self.path != "/view":
             self.reply(404)
-        elif not secrets.compare_digest(self.headers.get("Authorization", "").encode(),
-                                        self.server.auth.encode()):
+        elif not (self.authorized(self.server.auth) or self.authorized(self.server.control_auth)):
             self.reply(401)
         else:
             versions = {k: self.headers.get("X-" + k) for k in ("jpeg", "png")}
-            self.reply(200, self.server.monitor.snapshot(versions), "application/json")
+            control = self.authorized(self.server.control_auth)
+            self.reply(200, self.server.monitor.snapshot(versions, control), "application/json")
 
 
 def start(monitor):
@@ -143,13 +237,17 @@ def start(monitor):
         key = KEY_FILE.read_text().strip()
         if len(key) != 64 or not all(c in "0123456789abcdef" for c in key):
             raise ValueError("Invalid monitor key")
-        server = Server(("0.0.0.0", 8777), monitor, key)
+        control = CONTROL_FILE.read_text().strip() if CONTROL_FILE.exists() else None
+        if control and (len(control) != 64 or not all(c in "0123456789abcdef" for c in control)):
+            logging.warning("Invalid control key. Monitor is read-only.")
+            control = None
+        server = Server(("0.0.0.0", 8777), monitor, key, control)
 
         def serve():
             os.nice(10)  # On Linux this affects only this thread and its children.
             server.serve_forever()
 
         threading.Thread(target=serve, name="monitor", daemon=True).start()
-        logging.info("Read-only monitor listening on port 8777")
+        logging.info("Monitor listening on port 8777")
     except Exception:
         logging.exception("Could not start the monitor")

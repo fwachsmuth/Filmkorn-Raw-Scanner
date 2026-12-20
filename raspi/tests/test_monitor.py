@@ -20,15 +20,19 @@ class MonitorTest(unittest.TestCase):
         self.display = monitor.Monitor()
 
     def test_authentication_and_screen_changes(self):
-        server = monitor.Server(("127.0.0.1", 0), self.display, "test")
+        server = monitor.Server(("127.0.0.1", 0), self.display, "test", "control")
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
 
-        def fetch(status, key="", **versions):
+        def fetch(status, key="", button=None, **versions):
             client = http.client.HTTPConnection(*server.server_address, timeout=2)
             try:
-                client.request("GET", "/view", headers={"Authorization": "Bearer " + key, **versions})
+                headers = {"Authorization": "Bearer " + key, **versions}
+                if button:
+                    client.request("POST", "/press", headers={"X-Button": button, **headers})
+                else:
+                    client.request("GET", "/view", headers=headers)
                 response = client.getresponse()
                 self.assertEqual(response.status, status)
                 return response.read()
@@ -45,6 +49,48 @@ class MonitorTest(unittest.TestCase):
         self.assertNotIn("png", json.loads(fetch(200, "test", **headers)))
         self.display.screen()
         self.assertIsNone(json.loads(fetch(200, "test", **headers))["png"])
+        self.assertNotIn("ticket", json.loads(fetch(200, "control")))
+        self.display.controls.ready = True
+        self.assertNotIn("ticket", json.loads(fetch(200, "test")))
+        ticket = {"X-Ticket": json.loads(fetch(200, "control"))["ticket"]}
+        fetch(403, "test", "stop")
+        fetch(403, "", "scan", **ticket)
+        fetch(409, "control", "scan")
+        fetch(202, "control", "step", **ticket)
+        self.assertEqual(self.display.controls.take(self.display.context), 6)
+        fetch(409, "control", "step", **ticket)
+
+    def test_remote_stop_preempts_motion_and_cancels_stale_requests(self):
+        buttons = self.display.controls
+        buttons.ready = True
+        idle = ("Status", 1)
+        ticket = buttons.ticket(idle)
+        self.assertTrue(buttons.press("forward", buttons.ticket(idle), idle))
+        self.assertTrue(buttons.press("stop", None, idle))
+        self.assertEqual(buttons.take(idle, stop_only=True), 5)
+        self.assertFalse(buttons.press("scan", ticket, idle))
+        self.assertIsNone(buttons.take(idle))
+        with patch.object(monitor.time, "monotonic", return_value=10) as clock:
+            ticket = buttons.ticket(idle)
+            clock.return_value = 12
+            self.assertFalse(buttons.press("scan", ticket, idle))
+            self.assertTrue(buttons.press("scan", buttons.ticket(idle), idle))
+            clock.return_value = 13
+            self.assertIsNone(buttons.take(idle))
+
+    def test_menu_actions_do_not_turn_into_transport_requests(self):
+        buttons = self.display.controls
+        buttons.ready = True
+        menu = ("Menu", 1)
+        idle = ("Status", 2)
+        self.assertFalse(buttons.press("forward", buttons.ticket(menu), idle))
+        self.assertTrue(buttons.press("forward", buttons.ticket(menu), menu))
+        self.assertIsNone(buttons.take(idle))
+        self.assertTrue(buttons.press("forward", buttons.ticket(menu), menu))
+        self.assertEqual(buttons.take(menu), 0x47)
+        buttons.local_only = True
+        self.assertFalse(buttons.press("forward", buttons.ticket(menu), menu))
+        self.assertFalse(buttons.press("scan", buttons.ticket(menu), menu))
 
     def test_capture_is_demand_driven(self):
         request = MagicMock()

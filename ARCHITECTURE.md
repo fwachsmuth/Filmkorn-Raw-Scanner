@@ -28,7 +28,7 @@ Changing the exposure or resolution clears the reference. The scanner can take a
 
 The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, `1` and `2` all load as On. Changing the setting saves `3` for Off or `2` for On. Older firmware falls back to Daylight when it reads `3`.
 
-### Read-only monitor
+### Browser monitor and remote control
 
 The monitor is off by default. To try it on a trusted LAN, run these commands on the idle Pi. The private link grants access to the display until the next reboot. HTTP carries the pictures and key in clear text.
 
@@ -39,6 +39,18 @@ echo "http://filmkorn-scanner.local:8777/#$(cat /run/filmkorn-monitor.key)"
 ```
 
 The browser layers the existing menus and badges over a 640 × 480 preview. Pairing codes stay on HDMI. While a viewer is connected, the Pi copies up to five previews per second during setup. During a scan it offers the preview from each saved film frame. Slow viewers skip to the latest frame. HTTP threads encode the images and reuse unchanged badges.
+
+For remote control, create a second key alongside the monitor key. Anyone with this second link can move film. Keep it private and use it only on a trusted network. Run these commands on the idle Pi.
+
+```sh
+openssl rand -hex 32 | sudo install -o pi -m 600 /dev/stdin /run/filmkorn-control.key
+sudo systemctl restart filmkorn-scanner
+echo "http://filmkorn-scanner.local:8777/#$(cat /run/filmkorn-control.key)"
+```
+
+The eight buttons follow the order on the PCB. Hold **Stop** for two seconds to open settings. Hold **Lamp** for two seconds at 1× with the lamp on to measure exposure. In settings, the arrow buttons become Back, Up, Down and OK. Start motor calibration, pairing, firmware updates and factory reset at the scanner.
+
+Hold **Rewind** or **Forward** to run. Release to stop. If the browser loses contact, the controller stops a remote continuous run one second after the last heartbeat. **Scan** continues if the browser disconnects. Use **Stop** or Escape to end it. The physical Stop button works independently of the network.
 
 ### Controller PCB — Hardware Interface
 
