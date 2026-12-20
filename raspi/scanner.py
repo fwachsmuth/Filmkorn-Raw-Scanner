@@ -5782,7 +5782,9 @@ def loop():
             if letter_byte:
                 letter = chr(letter_byte)
                 logging.info("board_rev: received '%s' from Arduino", letter)
-                if letter != _load_board_rev():
+                # The remote capability check also returns an ADC reading.
+                # Only first-time board detection should change the EEPROM backup.
+                if _load_board_rev() is None:
                     _save_board_rev(letter)
             else:
                 logging.warning("board_rev: received empty revision from Arduino")

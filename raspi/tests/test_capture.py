@@ -109,11 +109,12 @@ class Capture(unittest.TestCase):
         controls.enabled = True
         bus = MagicMock()
         with patch.multiple(scanner, create=True, arduino=bus, arduino_i2c_address=42,
-                            _load_board_rev=MagicMock(return_value="F")):
+                            _load_board_rev=MagicMock(return_value="N"), _save_board_rev=MagicMock()):
             self.send(scanner.Command.BOARD_REV, ord("F"))
             self.assertFalse(controls.ready)
             self.send(scanner.Command.BOARD_REV, ord("F") + (140 << 8), 115)
             self.assertTrue(controls.ready)
+            scanner._save_board_rev.assert_not_called()
             scanner.display.screen()
             context = scanner.display.context
             self.assertTrue(controls.press("step", controls.ticket(context), context))
