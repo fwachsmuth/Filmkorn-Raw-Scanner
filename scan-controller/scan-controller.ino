@@ -3,6 +3,7 @@
  */
 
 #include <avr/io.h>
+#include <util/atomic.h>
 #include <Wire.h>
 #include <EEPROM.h>
 
@@ -223,7 +224,7 @@ int dummyread; // for throw-away ADC reads (avoids multiplex-carryover of S&H ca
 
 bool lampMode = false;
 bool lampModeBeforeScan = false;  // saved on SCAN entry, restored on SCAN_REJECTED
-bool isScanning = false;
+volatile bool isScanning = false;
 uint8_t scanExtraFrames = 0;  // frames to continue after film end detected
 uint8_t filmEjectAdvances = 0;  // advances to eject film after scanning done
 volatile bool singleStepInProgress = false;  // true while single-step motor advance is running
@@ -503,7 +504,7 @@ void loop() {
   }
 
   currentButton = pollButtons();
-  if (isScanning && piIsReady && nextPiCmd != CMD_STOP_SCAN && !singleStepInProgress)
+  if (isScanning && currentButton != STOP && piIsReady && nextPiCmd != CMD_STOP_SCAN && !singleStepInProgress)
   {
     piIsReady = false;
     if (!readFilmEndPin())
@@ -1288,13 +1289,22 @@ void stopMotorISR() {
 }
 
 void stopScanning() {
-  isScanning = false;
-  piIsReady = false;
-  detachInterrupt(digitalPinToInterrupt(EYE_PIN));  // cancel any pending single-step ISR
-  stopMotor();  // resets singleStepInProgress, motorState, brakes motor pins
+  // Cancel any shot the Pi has not yet picked up. A late READY must not advance the film.
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    isScanning = false;
+    piIsReady = false;
+    detachInterrupt(digitalPinToInterrupt(EYE_PIN));
+    nextPiCmd = CMD_STOP_SCAN;
+  }
+  stopMotor();
+
+  // The Pi polls again only after it has saved the current frame. Keep the lamp
+  // and fan on until that poll, with a fallback if the Pi loses contact.
+  for (uint16_t ms = 0; nextPiCmd == CMD_STOP_SCAN && ms < 5000; ++ms) {
+    scaledDelay(1);
+  }
   setLampMode(false);
   zoomMode = Z1_1;
-  nextPiCmd = CMD_STOP_SCAN;
 }
 
 ControlButton pollButtons() {
