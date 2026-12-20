@@ -127,17 +127,24 @@ class Monitor:
         self._lock = threading.Lock()
         self._cached = {}
         self.controls = Controls()
-        self.context = (self.mode, 0)
+        self.context = (self.mode, 0, 0)
+        self._menu_page = None
 
-    def screen(self, overlay=None, mode="Preview"):
+    def screen(self, overlay=None, mode="Preview", menu_page=None):
         # The scanner replaces each overlay and never paints into a published array.
         if mode != self.mode:
             self.frame = None
             self.next_frame = 0
-        if mode != self.mode or mode == "Menu":
-            self.context = (mode, self.context[1] + 1)
-        self.mode = mode
         self.overlay = overlay
+        if mode != self.mode or mode == "Menu":
+            # A redraw changes the ticket. Entering a different menu also
+            # cancels any arrow taps still waiting in the browser.
+            _, revision, page = self.context
+            if mode != self.mode or menu_page != self._menu_page:
+                page += 1
+            self._menu_page = menu_page
+            self.context = (mode, revision + 1, page)
+        self.mode = mode
 
     def capture(self, request):
         now = time.monotonic()
@@ -158,11 +165,14 @@ class Monitor:
         # Only HTTP readers take this lock. A slow viewer never holds up a scan.
         with self._lock:
             self.until = time.monotonic() + 1
-            mode = self.mode
+            context = self.context
+            mode, revision, page = context
             result = {"mode": mode}
             if control and self.controls.ready:
-                result["ticket"] = self.controls.ticket(self.context)
+                result["ticket"] = self.controls.ticket(context)
                 result["localOnly"] = self.controls.local_only
+                if mode == "Menu":
+                    result.update(menuPage=page, menuRevision=revision)
             for kind, pixels in (("jpeg", self.frame), ("png", self.overlay)):
                 previous, version, data = self._cached.get(kind, (None, "-", None))
                 # The scanner redraws the same shutter and rounded fps badges on each shot.

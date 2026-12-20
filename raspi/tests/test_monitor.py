@@ -119,6 +119,32 @@ class MonitorTest(unittest.TestCase):
         self.assertTrue(controls.press("release", None, idle, run))
         self.assertEqual(controls.take(idle), 12)
 
+    def test_menu_arrows_wait_for_a_redraw_and_stay_on_the_same_page(self):
+        display = self.display
+        display.controls.ready = True
+
+        def menu(page):
+            display.screen(mode="Menu", menu_page=page)
+            return json.loads(display.snapshot({}, control=True))
+
+        first = menu("menu")
+        self.assertNotIn("menuPage", json.loads(display.snapshot({})))
+        self.assertTrue(display.controls.press("step", first["ticket"], display.context))
+        self.assertEqual(display.controls.take(display.context), 0x46)
+        old = json.loads(display.snapshot({}, control=True))
+        self.assertEqual(old["menuRevision"], first["menuRevision"])
+        second = menu("menu")
+        self.assertEqual(first["menuPage"], second["menuPage"])
+        self.assertNotEqual(first["menuRevision"], second["menuRevision"])
+        self.assertFalse(display.controls.press("step", old["ticket"], display.context))
+        self.assertTrue(display.controls.press("back", second["ticket"], display.context))
+        self.assertEqual(display.controls.take(display.context), 0x44)
+        submenu = menu("locale")
+        self.assertNotEqual(second["menuPage"], submenu["menuPage"])
+        self.assertNotEqual(first["menuPage"], menu("menu")["menuPage"])
+        display.screen()
+        self.assertNotEqual(submenu["menuPage"], menu("locale")["menuPage"])
+
     def test_menu_actions_do_not_turn_into_transport_requests(self):
         buttons = self.display.controls
         buttons.ready = True

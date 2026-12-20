@@ -3066,7 +3066,7 @@ def _set_overlay(overlay):
     if pairing_mode:
         display.screen(mode="Pair on the scanner")
     elif current_screen:
-        display.screen(overlay, "Menu" if menu_mode else "Status")
+        display.screen(overlay, "Menu" if menu_mode else "Status", menu_page=current_screen if menu_mode else None)
     else:
         display.screen(overlay, "Scanning" if state.scanning else "Preview")
 

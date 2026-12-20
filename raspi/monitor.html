@@ -6,36 +6,48 @@
 <style>
   * { box-sizing: border-box }
   body { margin: 0; min-height: 100svh; display: grid; place-items: center;
-         background: #101413; color: #eef4ed; font: 16px system-ui, sans-serif }
+         background: #0c111b; color: #f0f5ff; font: 16px system-ui, sans-serif;
+         -webkit-text-size-adjust: 100%; text-size-adjust: 100% }
   main { width: min(94vw, 110svh, 960px) }
   header { display: flex; align-items: baseline; justify-content: space-between; gap: .6rem;
            margin-bottom: 12px; font-size: clamp(13px, 2vw, 17px) }
   strong { letter-spacing: .03em }
-  span { color: #a4b4aa; font-weight: 400 }
-  output { color: #a8e3bc; text-align: right }
+  span { color: #a7b9d1; font-weight: 400 }
+  output { color: #a6d4ff; text-align: right }
   output::before { content: '●'; margin-right: .4em; font-size: .75em }
   .waiting { color: #ebbf83 }
   section { position: relative; aspect-ratio: 4/3; background: black;
-            box-shadow: 0 0 0 1px #303935; overflow: hidden; border-radius: 4px }
+            box-shadow: 0 0 0 1px #2b3a51; overflow: hidden; border-radius: 4px }
   img { position: absolute; inset: 0; width: 100%; height: 100% }
   img:not([src]) { display: none }
   main:has(#panel:not([hidden])) { width: min(96vw, max(320px, calc(128svh - 200px)), 960px) }
   #panel:not([hidden]) { display: grid; grid-template-columns: repeat(8, minmax(0,1fr));
-      margin-top: 12px; background: #193e2f; border: 1px solid #416752; border-radius: 7px; overflow: hidden }
+      container-type: inline-size; margin-top: 12px; background: #123766; border: 1px solid #41689a;
+      border-radius: 7px; overflow: hidden }
   button { appearance: none; position: relative; border: none; font: inherit; background: none;
-      color: #fbfff8; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none;
+      color: #f8fbff; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none;
       -webkit-touch-callout: none; padding: 8px 0; min-height: 48px; -webkit-tap-highlight-color: transparent }
-  button + button::before { content: ''; position: absolute; inset: 14% auto 14% 0; border-left: 1px solid #648575 }
-  button svg { display: block; width: clamp(26px, 6vw, 42px); margin: auto; fill: currentColor; pointer-events: none }
-  button span { display: block; color: inherit; font-size: clamp(10px, 1.7vw, 13px); margin-top: 3px }
+  button + button::before { content: ''; position: absolute; inset: 14% auto 14% 0; border-left: 1px solid #6187b6 }
+  button svg { display: block; width: min(60%, 42px); margin: auto; fill: currentColor; pointer-events: none }
+  button span { display: block; color: inherit; font-size: 10px; font-size: clamp(9px, 2.7cqi, 13px);
+      line-height: 1.2; min-height: 1.2em; margin-top: 3px }
   button:disabled { opacity: .35; cursor: default }
   button:focus-visible { outline: 2px solid white; outline-offset: -3px }
-  @media (hover: hover) { button:hover:enabled { background: #28573f } }
-  button.down:enabled, button[aria-pressed=true]:enabled { background: #c8ebce; color: #163728 }
+  @media (hover: hover) { button:hover:enabled { background: #20528c } }
+  button.down:enabled, button[aria-pressed=true]:enabled { background: #c5e1ff; color: #102c51 }
   button[data-key=scan] svg { color: #ff7468 }
-  #hint { text-align: center; margin: 10px 0 0; font-size: clamp(12px, 1.8vw, 14px); color: #b6c8bc }
+  #hint { text-align: center; margin: 10px 0 0; font-size: clamp(12px, 1.8vw, 14px); color: #b3c4db }
   #hint.alert { color: #ffbd82 }
-  @media (max-width: 485px), (max-height: 480px) { button span { display: none } }
+  @media (orientation: landscape) and (max-height: 540px) {
+    main:has(#panel:not([hidden])) { width: min(96vw, max(440px, 134svh)) }
+    main:has(#panel:not([hidden])) section { width: min(100%, calc(133svh - 158px)); margin: auto }
+    header { margin-bottom: 6px; font-size: 13px }
+    #panel:not([hidden]) { margin-top: 8px }
+    button { padding: 5px 0 }
+    button svg { width: min(55%, 28px) }
+    button span { font-size: 11px; margin-top: 2px }
+    #hint { margin-top: 6px; font-size: 12px }
+  }
 </style>
 <main>
   <header><strong>Filmkorn <span>Monitor</span></strong><output class="waiting">Connecting…</output></header>
@@ -67,6 +79,8 @@ const names = buttons.map(b => b.textContent);
 const titles = buttons.map(b => b.title);
 const menuLabels = ['', '', 'Back', 'Up', 'Stop', 'Down', 'OK', ''];
 let ticket, mode, held, run, warningUntil = 0, lastView = 0;
+let menuPage, menuRevision, pendingMove;
+const menuMoves = [];
 
 function warn(message) {
   hint.textContent = message;
@@ -116,6 +130,33 @@ function startRun(button) {
     else if (ticket) send('keep');
   }, 300);
 }
+function clearNavigation() {
+  menuMoves.length = 0;
+  pendingMove = null;
+}
+function advanceMenu() {
+  if (mode !== 'Menu' || !ticket) return;
+  const now = performance.now();
+  if (pendingMove && pendingMove.revision === menuRevision) {
+    if (now - pendingMove.time > 900) {
+      clearNavigation();
+      warn('Menu hasn’t updated. Check the scanner display.');
+    }
+    return;
+  }
+  pendingMove = null;
+  if (!menuMoves.length) return;
+  if (now - menuMoves[0].time > 900) {
+    clearNavigation();
+    warn('Menu taps expired. Check the selection.');
+    return;
+  }
+  // Wait for the new selection before spending another one-use ticket.
+  const move = pendingMove = {name: menuMoves.shift().name, revision: menuRevision, time: now};
+  press(move.name).then(ok => {
+    if (!ok && pendingMove === move) clearNavigation();
+  });
+}
 function release(cancel = false) {
   if (!held) return;
   const {button, timer, toggle, name, fired} = held;
@@ -123,7 +164,17 @@ function release(cancel = false) {
   clearTimeout(timer);
   button.classList.remove('down');
   if (cancel || fired || name === 'stop') return;
-  if (toggle) startRun(button);
+  if (mode === 'Menu') {
+    // Back replaces any queued arrows. Never queue OK against an unseen selection.
+    if (pendingMove?.name === 'reverse') return;
+    if (name === 'forward') {
+      if (!pendingMove && !menuMoves.length) press(name);
+      return;
+    }
+    if (name === 'reverse') menuMoves.length = 0;
+    if (menuMoves[0]?.name !== 'reverse' && menuMoves.length < 5) menuMoves.push({name, time: performance.now()});
+    advanceMenu();
+  } else if (toggle) startRun(button);
   else press(name);
 }
 function begin(button) {
@@ -138,6 +189,7 @@ function begin(button) {
   const toggle = mode !== 'Menu' && (name === 'reverse' || name === 'forward');
   const hold = held = {button, toggle, name};
   if (name === 'stop') {
+    clearNavigation();
     endRun(true);
     press('stop');
   }
@@ -149,6 +201,7 @@ function begin(button) {
   }
 }
 function cancelControls() {
+  clearNavigation();
   release(true);
   endRun();
 }
@@ -182,14 +235,17 @@ window.addEventListener('pagehide', cancelControls);
 document.addEventListener('visibilitychange', () => { if (document.hidden) cancelControls(); });
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !panel.hidden && !event.repeat) {
+    clearNavigation();
     release(true);
     endRun(true);
     press('stop');
   }
 });
 function updatePanel(view) {
-  if (mode !== view.mode || !view.ticket) cancelControls();
+  if (mode !== view.mode || menuPage !== view.menuPage || !view.ticket) cancelControls();
   mode = view.mode;
+  menuPage = view.menuPage;
+  menuRevision = view.menuRevision;
   ticket = view.ticket;
   lastView = performance.now();
   panel.hidden = hint.hidden = !ticket;
@@ -197,6 +253,7 @@ function updatePanel(view) {
   document.title = ticket ? 'Filmkorn · Remote' : 'Filmkorn · Monitor';
   if (!ticket) return;
   const menu = mode === 'Menu';
+  if (menu) advanceMenu();
   buttons.forEach((b, i) => {
     const name = b.dataset.key;
     const label = menu ? menuLabels[i] : names[i];
@@ -208,7 +265,7 @@ function updatePanel(view) {
       b.setAttribute('aria-pressed', String(run?.button === b));
     } else b.removeAttribute('aria-pressed');
     b.disabled = run ? b !== run.button && name !== 'stop'
-               : menu ? !label || (view.localOnly && name === 'forward')
+               : menu ? !label || ((view.localOnly || pendingMove) && name === 'forward')
                       : !['Preview','Status'].includes(mode) && name !== 'stop';
   });
   if (performance.now() < warningUntil) return;
@@ -248,6 +305,7 @@ async function refresh() {
     updatePanel(view);
     statusText(view.mode, false);
     delay = (view.ticket || view.mode === 'Scanning') ? 160 : view.mode === 'Preview' ? 200 : 400;
+    if (pendingMove) delay = 80;
   } catch {
     cancelControls();
     ticket = null;
