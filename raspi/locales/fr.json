@@ -28,7 +28,7 @@
   "menu.title": "Param\u00e8tres",
   "menu.item.firmware-update": "Mise \u00e0 jour firmware",
   "menu.item.start-pairing": "SSH / Pairing",
-  "menu.item.preview-wb": "WB aperçu\u00a0: {k} K",
+  "menu.item.preview-wb": "BdB auto en aperçu : {label}",
   "menu.item.capture-latency": "Latence\u00a0: {frames} images",
   "menu.item.scan-target": "Destination scan\u00a0: {target}",
   "menu.item.setup-wifi": "Config. WiFi",
@@ -43,7 +43,9 @@
   "btn.down": "Bas",
   "btn.cancel": "Annuler",
 
-  "awb.title": "Aper\u00e7u balance des blancs",
+  "awb.title": "BdB auto en aperçu",
+  "awb.on": "Activée",
+  "awb.off": "Désactivée",
   "awb.current": "Actuel\u00a0: {label}",
 
   "latency.title": "Latence de capture",

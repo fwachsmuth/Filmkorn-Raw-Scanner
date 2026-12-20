@@ -28,7 +28,7 @@
   "menu.title": "Impostazioni",
   "menu.item.firmware-update": "Aggiorna firmware",
   "menu.item.start-pairing": "SSH / Pairing",
-  "menu.item.preview-wb": "WB anteprima: {k} K",
+  "menu.item.preview-wb": "WB automatico in anteprima: {label}",
   "menu.item.capture-latency": "Latenza: {frames} fotogrammi",
   "menu.item.scan-target": "Destinazione scan: {target}",
   "menu.item.setup-wifi": "Config. WiFi",
@@ -43,7 +43,9 @@
   "btn.down": "Gi\u00f9",
   "btn.cancel": "Annulla",
 
-  "awb.title": "Anteprima bilanciamento",
+  "awb.title": "WB automatico in anteprima",
+  "awb.on": "Sì",
+  "awb.off": "No",
   "awb.current": "Corrente: {label}",
 
   "latency.title": "Latenza di acquisizione",

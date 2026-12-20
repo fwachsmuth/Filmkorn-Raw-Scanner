@@ -31,7 +31,7 @@ from smbus2 import SMBus
 from picamera2 import Picamera2, Preview
 from libcamera import Transform, controls
 from datetime import datetime
-from raw_histogram import RawHistogram
+from raw_histogram import RawPreview
 
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.append(os.path.join(repo_root, "host-computer", "dng-tool", "tools"))
@@ -107,7 +107,7 @@ _scan_idle_since = None  # monotonic timestamp of first consecutive IDLE during 
 SCAN_IDLE_TIMEOUT = 3.0  # seconds of continuous IDLE during scan before re-sending READY
 shutter_speed = None
 preview_zoom = 0  # Lamp off
-histogram = None
+raw_preview = None
 # Per-frame sensor-clock calibration for transport-frame drain.
 # Recorded after each saved frame to anchor SensorTimestamp ↔ monotonic mapping.
 _last_frame_sensor_ts = None   # SensorTimestamp (camera clock, nanoseconds)
@@ -150,12 +150,9 @@ unpair_confirmation_selected = 0  # 0 = No, 1 = Yes
 awb_mode = False
 awb_selected = 0
 awb_scroll_offset = 0
-awb_stored_idx = 2  # Cached stored AWB setting (default to Daylight)
-AWB_OPTIONS = [
-    ("~3600K", controls.AwbModeEnum.Tungsten),
-    ("~4500K", controls.AwbModeEnum.Fluorescent),
-    ("~5500K", controls.AwbModeEnum.Daylight),
-]
+AWB_ON, AWB_OFF = 0, 1
+awb_stored_idx = AWB_ON
+AWB_OPTIONS = ("awb.on", "awb.off")
 AWB_FILE = os.path.join(os.path.dirname(__file__), ".awb_mode")
 menu_mode = False
 menu_selected = 0
@@ -1579,26 +1576,23 @@ def _update_cancel(_args=None):
 # --- AWB Menu ---
 
 def _load_awb_setting() -> int:
-    """Load the stored AWB mode index from file. Returns 2 (Daylight) as default."""
-    if os.path.exists(AWB_FILE):
-        try:
-            with open(AWB_FILE, "r") as f:
-                idx = int(f.read().strip())
-                if 0 <= idx < len(AWB_OPTIONS):
-                    return idx
-        except (ValueError, IOError):
-            pass
-    return 2  # Default to Daylight (~5500K)
-
-def _save_awb_setting(idx: int):
-    """Save the AWB mode index to file."""
+    # EEPROM slot 5 holds the file verbatim. All three old presets (0–2)
+    # enabled white balance. Reserve 3 for Off and leave old files intact.
     try:
-        with open(AWB_FILE, "w") as f:
-            f.write(str(idx))
-        logging.info("awb: saved setting %d (%s)", idx, AWB_OPTIONS[idx][0])
-        _eeprom_backup_all()
-    except IOError as e:
+        with open(AWB_FILE, "rb") as f:
+            return AWB_OFF if f.read().strip() == b"3" else AWB_ON
+    except OSError:
+        return AWB_ON
+
+def _save_awb_setting(idx: int) -> bool:
+    try:
+        with open(AWB_FILE, "wb") as f:
+            f.write(b"3" if idx == AWB_OFF else b"2")
+    except OSError as e:
         logging.error("awb: failed to save setting: %s", e)
+        return False
+    _eeprom_backup_all()
+    return True
 
 def _load_latency_setting() -> int:
     """Load the stored capture latency index from file. Returns CAPTURE_LATENCY_DEFAULT_IDX on missing/invalid."""
@@ -1623,19 +1617,14 @@ def _save_latency_setting(idx: int):
         logging.error("latency: failed to save setting: %s", e)
 
 
-def _get_current_awb_mode():
-    """Get the current AWB mode enum based on stored setting."""
-    idx = _load_awb_setting()
-    return AWB_OPTIONS[idx][1]
-
 def _show_awb_selection():
     global awb_selected, awb_scroll_offset, current_screen, pending_overlay, overlay_ready, preview_started, awb_stored_idx
     # Show options in vertical list (like settings menu)
     lines = [_("awb.title"), "", ""]
     for opt in AWB_OPTIONS:
-        lines.append(opt[0])
+        lines.append(_(opt))
     lines.append("")
-    stored_label = AWB_OPTIONS[awb_stored_idx][0]
+    stored_label = _(AWB_OPTIONS[awb_stored_idx])
     lines.append(_("awb.current", label=stored_label))
 
     selected_line_idx = 3 + awb_selected  # 3 = title + 2 empty lines
@@ -1679,7 +1668,7 @@ def _awb_prev(_args=None):
     if not awb_mode:
         return
     awb_selected = (awb_selected - 1) % len(AWB_OPTIONS)
-    logging.info("awb: selected %s", AWB_OPTIONS[awb_selected][0])
+    logging.info("awb: selected %s", AWB_OPTIONS[awb_selected])
     _show_awb_selection()
 
 def _awb_next(_args=None):
@@ -1687,22 +1676,22 @@ def _awb_next(_args=None):
     if not awb_mode:
         return
     awb_selected = (awb_selected + 1) % len(AWB_OPTIONS)
-    logging.info("awb: selected %s", AWB_OPTIONS[awb_selected][0])
+    logging.info("awb: selected %s", AWB_OPTIONS[awb_selected])
     _show_awb_selection()
 
 def _awb_confirm(_args=None):
     global awb_mode, awb_stored_idx, menu_mode
     if not awb_mode:
         return
-    logging.info("awb: confirmed %s", AWB_OPTIONS[awb_selected][0])
-    _save_awb_setting(awb_selected)
-    awb_stored_idx = awb_selected  # Update cached stored index
+    if awb_selected != awb_stored_idx and _save_awb_setting(awb_selected):
+        awb_stored_idx = awb_selected
+        if preview_zoom > 1 and not no_camera:
+            camera.set_controls(_focus_wb_controls())
     awb_mode = False
     try:
         tell_arduino(Command.AWB_EXIT)
     except Exception as exc:
         logging.warning("awb: failed to notify controller to exit AWB mode: %s", exc)
-    _apply_camera_controls()
     # If we came from menu, go back to menu; otherwise show ready screen
     if menu_mode:
         _show_menu_screen()
@@ -2812,9 +2801,7 @@ def _show_menu_screen():
     lines = [_("menu.title"), "", ""]  # Extra empty line after title
     for item_key in MENU_ITEMS:
         if item_key == "menu.item.preview-wb":
-            awb_label = AWB_OPTIONS[awb_stored_idx][0]
-            k_value = awb_label.replace("~", "").replace("K", "").strip()
-            display_item = _("menu.item.preview-wb", k=k_value)
+            display_item = _(item_key, label=_(AWB_OPTIONS[awb_stored_idx]))
         elif item_key == "menu.item.capture-latency":
             frames = CAPTURE_LATENCY_STEPS_FRAMES[latency_stored_idx]
             display_item = _("menu.item.capture-latency", frames=frames)
@@ -3353,10 +3340,10 @@ def _show_tty_warning(text: str):
 
 def _enter_sleep_mode():
     global sleep_mode, preview_started, camera_running, pairing_mode, current_screen, pairing_exit_pending
-    global preview_zoom, histogram, shutter_speed
+    global preview_zoom, raw_preview, shutter_speed
     shutter_speed = None
     preview_zoom = 0
-    histogram = None
+    raw_preview = None
     logging.info("Entering sleep mode")
     if pairing_mode:
         logging.info("pairing: exiting pairing screen due to sleep")
@@ -3511,12 +3498,18 @@ def _exposure_controls():
     }
 
 
+def _focus_wb_controls():
+    # Only the magnified focus view uses the ISP image. Always return to
+    # automatic gain estimation before drawing the RAW preview or scanning.
+    manual = preview_zoom > 1 and not state.scanning and awb_stored_idx == AWB_OFF
+    return {"AwbEnable": not manual, "ColourGains": (1.0, 1.0) if manual else (0.0, 0.0)}
+
+
 def _apply_camera_controls():
-    awb_mode_setting = _get_current_awb_mode()
     camera.set_controls({
         **_exposure_controls(),
-        "AwbEnable": True,
-        "AwbMode": awb_mode_setting,
+        **_focus_wb_controls(),
+        "AwbMode": controls.AwbModeEnum.Auto,
         "Brightness": 0.0,
         "Sharpness": 1.0,
         "Contrast": 1.0,
@@ -3728,31 +3721,33 @@ def camera_stop():
     return
 
 def _preview_frame(request):
-    global histogram
-    panel = histogram
-    if panel is None or state.scanning or current_screen or sleep_mode:
+    global raw_preview
+    preview = raw_preview
+    if preview is None or current_screen or sleep_mode:
         return
     try:
-        panel.draw(request)
+        preview.draw(request, show_histogram=not state.scanning, adjust_wb=awb_stored_idx == AWB_ON)
     except Exception:
         # A preview failure must never stop the camera request loop.
-        logging.exception("RAW histogram unavailable")
-        if histogram is panel:
-            histogram = None
+        logging.exception("RAW preview unavailable")
+        if raw_preview is preview:
+            raw_preview = None
 
 
 def _apply_exposure():
-    global histogram
-    histogram = None
+    global raw_preview
+    raw_preview = None
     if no_camera:
         return
     camera.set_controls(_exposure_controls())
-    if preview_zoom == 1 and not state.scanning and shutter_speed is not None:
-        histogram = RawHistogram(shutter_speed)
+    if preview_zoom == 1 and shutter_speed is not None:
+        raw_preview = RawPreview(shutter_speed)
 
 
 def _apply_zoom():
     _apply_exposure()
+    if not no_camera:
+        camera.set_controls(_focus_wb_controls())
     if preview_zoom == 3:
         set_zoom_crop(1 / 3, 1 / 3, 1 / 3, 1 / 3)
     elif preview_zoom == 6:
@@ -5131,6 +5126,7 @@ def say_ready():
 
 # Now let's go
 def setup():
+    global awb_stored_idx
     global PID_FILE_PATH, arduino, arduino_i2c_address, ssh_subprocess, state, camera, storage_location, sensor_size, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label, latency_stored_idx
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
     
@@ -5298,6 +5294,7 @@ def setup():
     # Restore any dotfiles missing from the filesystem from EEPROM backup,
     # then sync all currently present dotfiles back to EEPROM.
     _eeprom_restore_all()
+    awb_stored_idx = _load_awb_setting()
     _eeprom_backup_all()
     time.sleep(0.1)  # let I2C bus settle after EEPROM operations
     _send_motor_calib_to_arduino(_load_motor_calib())

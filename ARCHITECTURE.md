@@ -12,6 +12,10 @@ The Raspi is the central coordinator. It runs `scanner.py`, a Python application
 - Manages **file sync**: captured frames land in a RAM disk (`/mnt/ramdisk`), from which lsyncd moves them to the host Mac over Ethernet or to a local USB drive.
 - Handles **OTA firmware updates**, SSH pairing, WiFi captive portal for network setup, and sleep/wake power management.
 
+**Auto WB in Preview** defaults to **On**. At 1:1 and during scanning, the Pi applies the camera’s automatic white balance gains only to the HDMI image. Choose **Off** to see the scanner RGB balance when using a gel. The magnified focus views use the camera’s image processor with automatic or unity gains. Both settings use the same capture controls, RAW histogram and Technical RGB v1 DNG writer.
+
+The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, `1` and `2` all load as On. Changing the setting saves `3` for Off or `2` for On. Older firmware falls back to Daylight when it reads `3`.
+
 ### Controller PCB — Hardware Interface
 
 The PCB is built around an **ATmega328P** (Pretty much an Arduino Pro Mini at 3.3V and 8 MHz). It owns everything physical:

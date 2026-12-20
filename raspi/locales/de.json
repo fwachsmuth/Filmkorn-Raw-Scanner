@@ -28,7 +28,7 @@
   "menu.title": "Einstellungen",
   "menu.item.firmware-update": "Firmware-Update",
   "menu.item.start-pairing": "SSH / Pairing",
-  "menu.item.preview-wb": "WB Vorschau: {k} K",
+  "menu.item.preview-wb": "Auto-WB Vorschau: {label}",
   "menu.item.capture-latency": "Aufnahme-Latenz: {frames} Frames",
   "menu.item.scan-target": "Scan-Ziel: {target}",
   "menu.item.setup-wifi": "WLAN-Setup",
@@ -43,7 +43,9 @@
   "btn.down": "Runter",
   "btn.cancel": "Abbruch",
 
-  "awb.title": "Weißabgleich Vorschau",
+  "awb.title": "Auto-WB Vorschau",
+  "awb.on": "Ein",
+  "awb.off": "Aus",
   "awb.current": "Aktuell: {label}",
 
   "latency.title": "Aufnahme-Latenz",

@@ -33,7 +33,9 @@ class Capture(unittest.TestCase):
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
             camera_running=True, sensor_size=(4056, 3040), shutter_speed=None,
-            preview_zoom=0, histogram=None, current_screen=None, ssh_subprocess=None,
+            preview_zoom=0, raw_preview=None, current_screen=None, ssh_subprocess=None,
+            awb_stored_idx=scanner.AWB_ON, awb_selected=0, awb_mode=False,
+            AWB_FILE=str(self.path.parent / ".awb_mode"),
             preview_started=True, overlay_ready=True, default_scaler_crop=None,
             _check_pairing_file_mtimes=MagicMock(), tell_arduino=MagicMock(),
             show_screen=MagicMock(), sleep=MagicMock(), check_available_disk_space=MagicMock(),
@@ -51,7 +53,7 @@ class Capture(unittest.TestCase):
         self.send(cmd.LAMP_ON)
         self.assertEqual(self.controls["ExposureTime"], 300)
         self.assertFalse(self.controls["AeEnable"])
-        self.assertIsNotNone(scanner.histogram)
+        self.assertIsNotNone(scanner.raw_preview)
         self.send(cmd.SET_EXP, 1023)
         slow = self.controls["ExposureTime"]
         self.assertGreater(slow, 490000)
@@ -62,7 +64,7 @@ class Capture(unittest.TestCase):
             self.assertTrue(self.controls["AeEnable"])
             self.assertEqual(self.controls["ExposureTime"], 0)
             self.assertEqual(self.controls["AnalogueGain"], 0)
-            self.assertIsNone(scanner.histogram)
+            self.assertIsNone(scanner.raw_preview)
         self.send(cmd.Z1_1)
         self.assertFalse(self.controls["AeEnable"])
         self.assertEqual(self.controls["ExposureTime"], scanner.shutter_speed)
@@ -70,15 +72,15 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.controls["AnalogueGain"], 1)
         self.assertEqual(self.controls["ScalerCrop"], (0, 0, 4056, 3040))
         self.send(cmd.LAMP_OFF)
-        self.assertIsNone(scanner.histogram)
+        self.assertIsNone(scanner.raw_preview)
 
     def test_late_initial_exposure(self):
         self.send(scanner.Command.LAMP_ON)
         scanner.tell_arduino.assert_called_with(scanner.Command.TELL_INITVALUES)
-        self.assertIsNone(scanner.histogram)
+        self.assertIsNone(scanner.raw_preview)
         self.send(scanner.Command.SET_INITVALUES, 320)
         self.assertFalse(self.controls["AeEnable"])
-        self.assertIsNotNone(scanner.histogram)
+        self.assertIsNotNone(scanner.raw_preview)
         scanner.show_screen.assert_not_called()
         shutter = scanner.shutter_speed
         with self.assertLogs(level="WARNING"):
@@ -96,18 +98,140 @@ class Capture(unittest.TestCase):
             scanner._reconfigure_camera((2028, 1520))
             self.assertEqual(self.controls["AeEnable"], zoom > 1)
             self.assertEqual(self.controls["ScalerCrop"][2], 4056 // zoom)
-            self.assertEqual(scanner.histogram is None, zoom > 1)
+            self.assertEqual(scanner.raw_preview is None, zoom > 1)
 
     def test_scan_from_focus(self):
+        scanner.awb_stored_idx = scanner.AWB_OFF
         self.send(scanner.Command.Z3_1)
+        self.assertFalse(self.controls["AwbEnable"])
+        self.assertEqual(self.controls["ColourGains"], (1.0, 1.0))
         self.send(scanner.Command.SET_EXP, 600)
         scanner.state.set_raws_path = MagicMock()
         self.send(scanner.Command.START_SCAN)
-        self.assertIsNone(scanner.histogram)
+        self.assertIsNotNone(scanner.raw_preview)
         self.assertFalse(self.controls["AeEnable"])
         self.assertEqual(self.controls["ExposureTime"], scanner.shutter_speed)
         self.assertEqual(self.controls["AnalogueGain"], 1)
+        self.assertTrue(self.controls["AwbEnable"])
+        self.assertEqual(self.controls["ColourGains"], (0.0, 0.0))
         self.assertEqual(self.controls["ScalerCrop"], (0, 0, 4056, 3040))
+
+    def test_preview_wb_menu(self):
+        cmd = scanner.Command
+        path = Path(scanner.AWB_FILE)
+        self.assertEqual(scanner._load_awb_setting(), scanner.AWB_ON)
+        path.write_bytes(b"1")  # Older firmware's fluorescent preset.
+        with patch.object(scanner, "_eeprom_backup_all") as backup, \
+                patch.object(scanner, "_show_awb_selection"), patch.object(scanner, "show_ready_to_scan"):
+            self.send(cmd.AWB_ENTER)
+            self.send(cmd.AWB_NEXT)
+            self.send(cmd.AWB_CANCEL)
+            self.send(cmd.AWB_ENTER)
+            self.send(cmd.AWB_CONFIRM)
+            backup.assert_not_called()
+            self.assertEqual(path.read_bytes(), b"1")
+            for value, action, saved in ((scanner.AWB_OFF, cmd.AWB_NEXT, b"3"),
+                                         (scanner.AWB_ON, cmd.AWB_PREV, b"2")):
+                self.send(cmd.AWB_ENTER)
+                self.send(action)
+                self.send(cmd.AWB_CONFIRM)
+                self.assertEqual(path.read_bytes(), saved)
+                self.assertEqual(scanner.awb_stored_idx, value)
+                self.assertEqual(scanner._load_awb_setting(), value)
+                scanner.tell_arduino.assert_called_with(cmd.AWB_EXIT)
+            self.assertEqual(backup.call_count, 2)
+            self.camera.set_controls.assert_not_called()
+
+    def test_preview_wb_eeprom_round_trip(self):
+        self.assertIn((5, str(ROOT / "raspi/.awb_mode")), scanner.EEPROM_BACKUP_FILES)
+        for value in (b"0", b"1", b"2", b"3"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as root:
+                files = [(i, str(Path(root) / str(i))) for i in (4, 5, 6)]
+                data = b"\x04\x00\x02ab\x05\x00\x01" + value + b"\x06\x00\x011"
+                image = bytes([0xc7, len(data), 0]) + data
+                with patch.multiple(scanner, create=True, arduino=MagicMock(),
+                                    EEPROM_BACKUP_FILES=files, AWB_FILE=files[1][1],
+                                    _eeprom_read_bytes=lambda offset, n: image[offset:offset+n],
+                                    _eeprom_write_bytes=MagicMock()):
+                    scanner._eeprom_restore_all()
+                    expected = scanner.AWB_OFF if value == b"3" else scanner.AWB_ON
+                    self.assertEqual(scanner._load_awb_setting(), expected)
+                    scanner._eeprom_backup_all()
+                    scanner._eeprom_write_bytes.assert_called_once_with(0, image)
+
+    def test_preview_wb_only_changes_display(self):
+        self.send(scanner.Command.SET_EXP, 600)
+        request = MagicMock()
+        request.config = {"raw": {"size": (16, 16), "format": "SGRBG12"},
+                          "main": {"size": (640, 480)}}
+        request.get_metadata.return_value = {"ExposureTime": scanner.shutter_speed,
+                                             "AnalogueGain": 1.0, "ColourGains": (2.0, 4.0)}
+        raw = np.tile(np.array([[2176, 1216], [736, 2176]], dtype="<u2"), (8, 8))
+        raw.flags.writeable = False
+        main = np.zeros((480, 640, 4), dtype="u1")
+        original, _ = fixture()
+        request.save_dng.side_effect = lambda out, name: out.write(original)
+
+        def mapped(_, name, **kwargs):
+            mapping = MagicMock()
+            mapping.__enter__.return_value.array = raw.view("u1") if name == "raw" else main
+            return mapping
+
+        results = []
+        with patch.object(raw_histogram, "MappedArray", mapped):
+            for mode, expected in ((scanner.AWB_ON, [188, 188, 188]), (scanner.AWB_OFF, [137, 188, 99])):
+                scanner.awb_stored_idx = mode
+                scanner.state.scanning = False
+                scanner._apply_camera_controls()
+                for zoom in (3, 6):
+                    scanner._show_preview(zoom)
+                    self.assertEqual(self.controls["AwbEnable"], mode == scanner.AWB_ON)
+                    self.assertTrue(self.controls["AeEnable"])
+                scanner._show_preview(1)
+                scanner._preview_frame(request)
+                np.testing.assert_array_equal(main[0, 0, :3], expected)
+                meter = scanner.raw_preview.image.copy()
+                scanner.state.set_raws_path = MagicMock()
+                self.send(scanner.Command.START_SCAN)
+                main.fill(0)
+                scanner._preview_frame(request)
+                np.testing.assert_array_equal(main[0, 0, :3], expected)
+                path = self.path.with_name(f"{mode}.dng")
+                scanner.save_scan_dng(request, path)
+                results.append((meter, self.controls.copy(), path.read_bytes()))
+        np.testing.assert_array_equal(results[0][0], results[1][0])
+        self.assertEqual(results[0][1:], results[1][1:])
+
+    def test_scan_keeps_preview_colours_without_metering(self):
+        self.send(scanner.Command.SET_EXP, 600)
+        self.send(scanner.Command.LAMP_ON)
+        request = MagicMock()
+        request.config = {"raw": {"size": (16, 16), "format": "SGRBG12"},
+                          "main": {"size": (640, 480)}}
+        request.get_metadata.return_value = {"ExposureTime": scanner.shutter_speed, "AnalogueGain": 1.0}
+        raw = np.tile(np.array([[256, 4095], [256, 4095]], dtype="<u2"), (8, 8))
+        main = np.zeros((480, 648, 4), dtype="u1")
+
+        def mapped(_, name, **kwargs):
+            mapping = MagicMock()
+            mapping.__enter__.return_value.array = raw.view("u1") if name == "raw" else main
+            return mapping
+
+        with patch.object(raw_histogram, "MappedArray", mapped):
+            scanner._preview_frame(request)
+            self.assertIsNotNone(scanner.raw_preview.image)
+            expected = main[0, 0, :3].copy()
+            np.testing.assert_array_equal(expected, [255, 188, 0])
+            self.assertTrue((main[400:, 420:640, :3] != expected).any())
+            scanner.state.set_raws_path = MagicMock()
+            self.send(scanner.Command.START_SCAN)
+            main[:, :640, :3] = [255, 0, 255]
+            with patch.object(raw_histogram, "measure") as measure:
+                scanner._preview_frame(request)
+                measure.assert_not_called()
+            self.assertTrue((main[:, :640, :3] == expected).all())
+            self.assertFalse(main[:, 640:].any())
+            self.assertFalse(main[:, :, 3].any())
 
     def test_dng(self):
         original, offsets = fixture()
@@ -173,9 +297,28 @@ class Histogram(unittest.TestCase):
         np.testing.assert_array_equal(counts[:, -1], [4, 4, 4])
         self.assertEqual(counts.sum(), 12)
 
+    def test_preview_samples_whole_cells_and_skips_padding(self):
+        for fmt in ("SGRBG12", "SRGGB12", "SBGGR12", "SGBRG12"):
+            for stride in (8, 12):
+                with self.subTest(fmt=fmt, stride=stride):
+                    raw = np.full((8, stride), 65535, dtype="<u2")
+                    for i, colour in enumerate(fmt[1:5]):
+                        y, x = divmod(i, 2)
+                        raw[y::2, x:8:2] = {"R": 4095, "G": 256, "B": 256}[colour]
+                    raw[2:4, 6:8] = 4095
+                    raw[6:8, 2:4] = 256
+                    raw.flags.writeable = False
+                    rgb = np.zeros((2, 2, 3), dtype="u1")
+                    config = {"size": (8, 8), "format": fmt}
+                    raw_histogram._draw_rgb(raw.view("u1"), config, rgb)
+                    np.testing.assert_array_equal(rgb, [
+                        [[255, 0, 0], [255, 255, 255]],
+                        [[0, 0, 0], [255, 0, 0]],
+                    ])
+
     def test_preview_leaves_raw_untouched(self):
         request = MagicMock()
-        request.config = {"raw": {"size": (16, 16), "format": "SGRBG12"}}
+        request.config = {"raw": {"size": (16, 16), "format": "SGRBG12"}, "main": {"size": (640, 480)}}
         request.get_metadata.return_value = {"ExposureTime": 12500, "AnalogueGain": 1.0}
         raw = np.full((16, 32), 15, dtype="u1")
         main = np.zeros((480, 640, 4), dtype="u1")
@@ -186,15 +329,15 @@ class Histogram(unittest.TestCase):
             return mapping
 
         with patch.object(raw_histogram, "MappedArray", mapped):
-            raw_histogram.RawHistogram(12500).draw(request)
+            raw_histogram.RawPreview(12500).draw(request, show_histogram=True)
         self.assertTrue(main[:, :, :3].any())
         self.assertFalse(main[:, :, 3].any())
         self.assertTrue((raw == 15).all())
 
     def test_wait_for_manual_exposure(self):
         request = MagicMock()
-        panel = raw_histogram.RawHistogram(12500)
+        panel = raw_histogram.RawPreview(12500)
         for shutter, gain in ((1000, 1), (12500, 4)):
             request.get_metadata.return_value = {"ExposureTime": shutter, "AnalogueGain": gain}
-            panel.draw(request)
+            panel._refresh_histogram(request, None, request.get_metadata())
             self.assertIsNone(panel.image)
