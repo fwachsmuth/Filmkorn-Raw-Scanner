@@ -135,9 +135,9 @@ enum Command
   CMD_MOTOR_CALIB_RESULT = 60,   // Arduino → Pi: [motorMinDuty] — calibration result to save as dotfile
 
   // Raspi to Arduino
-  CMD_READY = 128,
+  // 128 was an unnumbered READY. It must never start the motor.
   CMD_TELL_INITVALUES = 129, // send film load state and exposure pot value (both only get send when they change)
-  CMD_TELL_LOADSTATE = 130,
+  CMD_ACK_STOP = 130,
   CMD_AWB_EXIT = 131,
   CMD_TARGET_EXIT = 132,
   CMD_TARGET_REENTER = 133,  // Re-enter target mode (used when returning from validation error)
@@ -170,7 +170,8 @@ enum Command
   CMD_REMOTE_CONFIRM   = 78,
   CMD_REMOTE_CANCEL    = 79,
   CMD_TELL_BOARD_REV   = 139,  // Pi → Arduino: request board revision
-  CMD_REMOTE_BUTTON    = 140
+  CMD_REMOTE_BUTTON    = 140,
+  CMD_READY_FRAME      = 141  // [sequence low, sequence high, CRC-8]
 };
 
 enum ZoomMode {
@@ -271,6 +272,8 @@ bool lightHeld = false;
 uint32_t lightPressedAt = 0;
 
 volatile bool piIsReady = false;
+volatile uint16_t frameSequence = 0;
+volatile uint8_t scanCheck = 0;
 
 // A zero tag selects the old Pi's raw read protocol. New tags are 0xE0..0xEF.
 const uint8_t EEPROM_BUSY = 0xF0;
@@ -425,7 +428,7 @@ void openSettings() {
   Serial.println(F("Menu: enter (long press STOP)"));
 }
 
-uint8_t eepromCRC8(const uint8_t *data, uint8_t length) {
+uint8_t crc8(const uint8_t *data, uint8_t length) {
   uint8_t crc = 0;
   for (uint8_t i = 0; i < length; ++i) {
     crc ^= data[i];
@@ -433,6 +436,11 @@ uint8_t eepromCRC8(const uint8_t *data, uint8_t length) {
       crc = (crc & 0x80) ? (crc << 1) ^ 0x07 : crc << 1;
   }
   return crc;
+}
+
+uint8_t frameCRC(uint8_t command, uint16_t sequence) {
+  const uint8_t data[] = {command, (uint8_t)sequence, (uint8_t)(sequence >> 8)};
+  return crc8(data, sizeof(data));
 }
 
 void prepareEEPROMReply() {
@@ -453,7 +461,7 @@ void prepareEEPROMReply() {
   for (uint8_t i = 0; i < length; ++i)
     eepromReadBuf[n++] = EEPROM.read(EEPROM_BACKUP_BASE_ADDR + offset + i);
   if (tag) {
-    eepromReadBuf[n] = eepromCRC8(eepromReadBuf, n);
+    eepromReadBuf[n] = crc8(eepromReadBuf, n);
     ++n;
   }
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
@@ -571,6 +579,8 @@ void loop() {
   if (isScanning && currentButton != STOP && piIsReady && nextPiCmd != CMD_STOP_SCAN && !singleStepInProgress)
   {
     piIsReady = false;
+    // Prepare the reply before motion so neither the eye nor the poll ISR needs a CRC loop.
+    scanCheck = frameCRC(CMD_SHOOT_RAW, frameSequence);
     if (!readFilmEndPin())
     {
       if (scanExtraFrames == 0)
@@ -711,14 +721,20 @@ void loop() {
           motorFwd();
           break;
         case SCAN:
+          if (singleStepInProgress) break;
           lampModeBeforeScan = lampMode;
-          isScanning = true;
           scanExtraFrames = 0;  // reset extra frames counter
           scanFilmEndCount = 0;  // reset film end debounce counter
           filmEjectAdvances = 0;  // cancel any pending eject
-          nextPiCmd = CMD_START_SCAN;
+          // Skip the number a late READY from the previous roll could carry.
+          ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+            frameSequence += 2;
+            scanCheck = frameCRC(CMD_START_SCAN, frameSequence);
+            piIsReady = false;
+            isScanning = true;
+            nextPiCmd = CMD_START_SCAN;
+          }
           setLampMode(true);
-          // ... (don't forget to detach ISR)
           break;
       }
     } 
@@ -1397,12 +1413,13 @@ void stopScanning() {
     isScanning = false;
     piIsReady = false;
     detachInterrupt(digitalPinToInterrupt(EYE_PIN));
+    scanCheck = frameCRC(CMD_STOP_SCAN, frameSequence);
     nextPiCmd = CMD_STOP_SCAN;
   }
   stopMotor();
 
-  // The Pi polls again only after it has saved the current frame. Keep the lamp
-  // and fan on until that poll, with a fallback if the Pi loses contact.
+  // Keep the lamp and fan on until the Pi acknowledges STOP after saving the
+  // current frame, with a fallback if the Pi loses contact.
   for (uint16_t ms = 0; nextPiCmd == CMD_STOP_SCAN && ms < 5000; ++ms) {
     scaledDelay(1);
   }
@@ -1541,6 +1558,10 @@ void i2cReceive(int howMany) {
     return;
   }
   eepromReadLen = 0;
+  // Keep unrelated writes from replacing a pending scan request.
+  if ((isScanning || nextPiCmd == CMD_STOP_SCAN) &&
+      i2cCommand != CMD_READY_FRAME && i2cCommand != CMD_REMOTE_BUTTON &&
+      i2cCommand != CMD_SCAN_REJECTED && i2cCommand != CMD_ACK_STOP) return;
   if (i2cCommand == CMD_EEPROM_READ_REQUEST || i2cCommand == CMD_EEPROM_READ_CHECKED) {
     bool checked = i2cCommand == CMD_EEPROM_READ_CHECKED;
     if (payloadLen != (checked ? 4 : 3)) return;
@@ -1667,19 +1688,36 @@ void i2cReceive(int howMany) {
     Serial.print(F("Film-end sensor mode set from Pi: "));
     Serial.println(filmEndSensorMode);
   }
-  if ((Command)i2cCommand == CMD_SCAN_REJECTED) {
+  if (i2cCommand == CMD_SCAN_REJECTED && payloadLen == 0) {
     if (isScanning) {
       // Reset scan state locally without sending CMD_STOP_SCAN back to Pi
       // (Pi never started scanning, so stop_scan() must not run)
       isScanning = false;
       piIsReady = false;
+      nextPiCmd = CMD_NONE;
       setLampMode(lampModeBeforeScan);
       Serial.println(F("Scan rejected by Pi"));
     }
   }
-  // Don't set piIsReady if we aren't scanning anymore
-  if ((Command)i2cCommand == CMD_READY && isScanning) {
+  if (i2cCommand == CMD_ACK_STOP && payloadLen == 0 && nextPiCmd == CMD_STOP_SCAN) {
+    nextPiCmd = CMD_NONE;
+  }
+  if (i2cCommand == CMD_READY_FRAME) {
+    if (!isScanning || payloadLen != 3 || singleStepInProgress || remotePending == STOP) return;
+    uint16_t sequence = payload[0] | ((uint16_t)payload[1] << 8);
+    if (nextPiCmd == CMD_START_SCAN) {
+      if (sequence != frameSequence) return;
+    } else if (nextPiCmd == CMD_SHOOT_RAW) {
+      if (sequence != (uint16_t)(frameSequence + 1)) return;
+    } else {
+      return;
+    }
+    if (payload[2] != frameCRC(i2cCommand, sequence)) return;
+    // Consume this request once, even if the Pi lost the write acknowledgement.
+    nextPiCmd = CMD_NONE;
+    frameSequence = sequence;
     piIsReady = true;
+    return;
   }
   if ((Command)i2cCommand == CMD_TELL_INITVALUES) {
     filmLoadState = readFilmEndPin();
@@ -1757,6 +1795,13 @@ void i2cRequest() {
     response[3] = (uint8_t)~CMD_REMOTE_BUTTON;
   }
 
+  if (cmdToSend == CMD_START_SCAN || cmdToSend == CMD_SHOOT_RAW || cmdToSend == CMD_STOP_SCAN) {
+    response[1] = (uint8_t)frameSequence;
+    response[2] = (uint8_t)(frameSequence >> 8);
+    response[3] = scanCheck;
+    Wire.write(response, 5);
+    return;  // A poll can fail after Wire.write(). Retain the request until acknowledged.
+  }
   Wire.write(response, 5);
 
   if (pairingCancelPending && cmdToSend == CMD_PAIRING_CANCEL) {

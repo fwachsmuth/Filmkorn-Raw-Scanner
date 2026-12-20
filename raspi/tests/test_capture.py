@@ -35,6 +35,7 @@ class Capture(unittest.TestCase):
         state.raws_path = str(self.path)
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
+            arduino=MagicMock(), arduino_i2c_address=42, _scan_idle_since=None,
             camera_running=True, shutter_speed=None, display=scanner.monitor.Monitor(),
             last_status_screen=None, ready_to_scan=False, ready_screen_polling=True,
             last_shutter_value=None,
@@ -90,17 +91,17 @@ class Capture(unittest.TestCase):
                             RAW_DIRS_PATH=str(self.path.parent) + "/"), \
                 patch.object(scanner.subprocess, "run") as run:
             with self.assertLogs(level="WARNING"):
-                state.start_scan()
+                state.start_scan([1, 0, 0])
             self.assertFalse(state.scanning)
             scanner.tell_arduino.assert_called_with(scanner.Command.SCAN_REJECTED)
             scanner.ethernet_sync_ready = True
             scanner._is_ethernet_up.return_value = False
             with self.assertLogs(level="WARNING"):
-                state.start_scan()
+                state.start_scan([1, 0, 0])
             self.assertFalse(state.scanning)
             scanner._is_ethernet_up.return_value = True
             with patch.object(state, "set_raws_path"):
-                state.start_scan()
+                state.start_scan([1, 0, 0])
             self.assertTrue(state.scanning)
             state.stop_scan()
             self.assertFalse(any("nmcli" in c.args[0] for c in run.call_args_list))
@@ -212,11 +213,80 @@ class Capture(unittest.TestCase):
         with patch.multiple(scanner, _last_frame_sensor_ts=None, _last_frame_mono_ts=None,
                             _last_shoot_raw_end_time=None):
             for number in (1, 2):
-                self.send(cmd.SHOOT_RAW)
+                self.send(cmd.SHOOT_RAW, number - 1)
                 self.assertEqual(self.path.with_name(f"{number:08d}.dng").read_bytes()[-1], 0)
         self.assertIs(scanner.display.frame, request.make_array.return_value)
         self.assertEqual(self.path.read_bytes(), flat)
         self.assertEqual(scanner.state.raw_count, 3)
+
+    def test_lost_ready_and_repeated_shot_across_sequence_wrap(self):
+        cmd = scanner.Command
+        state = scanner.state
+        self.send(cmd.SET_INITVALUES, 450)
+        state.set_raws_path = MagicMock()
+        write = scanner.arduino.write_i2c_block_data
+        write.side_effect = [OSError(121, "lost"), None, OSError(121, "lost"), None]
+        with self.assertLogs(level="WARNING"):
+            self.send(cmd.START_SCAN, 65535)
+            self.send(cmd.START_SCAN, 65535)
+        state.set_raws_path.assert_called_once()
+        scanner.sleep.assert_called_once_with(1.0)
+        scanner.sleep.reset_mock()
+        request = self.camera.capture_request.return_value
+        request.get_metadata.return_value = {"ExposureTime": scanner.shutter_speed}
+        with patch.object(scanner, "save_scan_dng") as save, self.assertLogs(level="WARNING"):
+            self.send(cmd.SHOOT_RAW, 65535)
+            self.send(cmd.SHOOT_RAW, 65535)
+            self.send(cmd.SHOOT_RAW, 1)  # Future shot.
+            self.send(cmd.SHOOT_RAW, 65534)  # Stale shot.
+        save.assert_called_once()
+        self.assertEqual(state.raw_count, 2)
+        self.assertEqual(state.frame_sequence, 0)
+        scanner.sleep.assert_not_called()
+        first = call(42, 141, [255, 255, scanner._crc8([141, 255, 255])])
+        second = call(42, 141, [0, 0, scanner._crc8([141, 0, 0])])
+        self.assertEqual(write.call_args_list, [first, first, second, second])
+
+    def test_poll_retries_damaged_scan_packets(self):
+        scanner.state.scanning = True
+        read = scanner.arduino.read_i2c_block_data
+        for cmd in (5, 8, 9):
+            valid = [cmd, 7, 42, scanner._crc8([cmd, 7, 42]), cmd ^ 255]
+            read.side_effect = [OSError(5, "lost"), valid[:2], valid[:4] + [cmd],
+                                [cmd, 6, *valid[2:]], valid]
+            with patch.object(scanner.errno, "EREMOTEIO", 121, create=True), self.assertLogs(level="WARNING"):
+                self.assertEqual(scanner.ask_arduino(), valid[:4])
+            self.assertEqual(scanner.sleep.call_args_list, [call(t) for t in (.01, .02, .04, .08)])
+            scanner.sleep.reset_mock()
+
+    def test_watchdog_and_remote_stop_during_retry(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 450)
+        scanner.state.set_raws_path = MagicMock()
+        self.send(cmd.START_SCAN, 4711)
+        write = scanner.arduino.write_i2c_block_data
+        ready = write.call_args
+        with patch.object(scanner, "_scan_idle_since", scanner.time.monotonic() - 4), self.assertLogs(level="WARNING"):
+            self.send(cmd.IDLE)
+        self.assertEqual(write.call_args_list, [ready, ready])
+        controls = scanner.display.controls
+        controls.ready = True
+        self.assertTrue(controls.press("stop", None, scanner.display.context))
+        write.side_effect = [OSError(121, "lost"), None]
+        with self.assertLogs(level="WARNING"):
+            self.send(cmd.START_SCAN, 4711)
+            self.send(cmd.START_SCAN, 4711)
+        stop = call(42, 140, [5, 250])
+        self.assertEqual(write.call_args_list, [ready, ready, stop, stop])
+        with patch.object(scanner, "set_lamp_off") as off:
+            self.send(cmd.STOP_SCAN, 4711)
+            self.send(cmd.STOP_SCAN, 4711)
+            off.assert_called_once()
+        self.assertEqual(scanner.tell_arduino.call_args_list[-2:], [call(cmd.ACK_STOP)] * 2)
+        self.send(cmd.SHOOT_RAW, 4711)
+        self.camera.capture_request.assert_not_called()
+        self.assertFalse(scanner.state.scanning)
+        self.assertFalse(scanner.state.stop_requested)
 
     def test_gate_requires_sensor_and_stable_preview(self):
         cmd = scanner.Command
@@ -352,7 +422,7 @@ class Capture(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assertFalse(scanner.state.scanning)
         scanner.tell_arduino.assert_any_call(cmd.SCAN_REJECTED)
-        self.assertNotIn(call(cmd.READY), scanner.tell_arduino.mock_calls)
+        scanner.arduino.write_i2c_block_data.assert_not_called()
 
     def meter_frame(self, signal, *, exposure=None, gain=1):
         preview = scanner.raw_preview
@@ -874,16 +944,17 @@ class Capture(unittest.TestCase):
     def test_bad_frame_stops_transport(self):
         self.send(scanner.Command.SET_EXP, 500)
         scanner.state.scanning = scanner.state.warmup_needed = True
+        scanner.state.frame_sequence = 1
         request = self.camera.capture_request.return_value
         request.get_metadata.return_value = {"ExposureTime": scanner.shutter_speed}
         request.save_dng.side_effect = lambda out, name: out.write(b"broken")
         with self.assertLogs(level="ERROR"), patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
-            scanner.shoot_raw()
+            self.send(scanner.Command.SHOOT_RAW, 1)
         self.assertFalse(self.path.exists())
         self.assertEqual(scanner.state.raw_count, 0)
         self.assertFalse(scanner.state.scanning)
         scanner.tell_arduino.assert_any_call(scanner.Command.SCAN_REJECTED)
-        self.assertNotIn(call(scanner.Command.READY), scanner.tell_arduino.mock_calls)
+        scanner.arduino.write_i2c_block_data.assert_not_called()
         scanner.show_screen.assert_called_with("dng-error")
 
 

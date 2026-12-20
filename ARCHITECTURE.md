@@ -112,23 +112,23 @@ sequenceDiagram
     participant Disk as Storage<br/>(RAM disk → host/USB)
 
     User->>Controller: Press SCAN button
-    Controller->>Pi: I2C poll → CMD_START_SCAN
+    Controller->>Controller: Enable lamp + fan
+    Controller->>Pi: I2C poll → CMD_START_SCAN(n)
     Pi->>Pi: Check storage available
     opt Empty gate ready
         Pi->>Disk: Write 00000000.dng
     end
-    Pi->>Controller: I2C → CMD_READY
-    Controller->>Controller: Enable lamp + fan
+    Pi->>Controller: I2C → CMD_READY_FRAME(n)
 
     loop For each frame
         Controller->>Controller: motorFWD1()<br/>advance film one frame
         Note over Controller: Eye sensor (IR) fires<br/>stopMotorISR() on FALLING edge
         Controller->>Controller: Stop motor<br/>nextPiCmd = CMD_SHOOT_RAW
-        Controller->>Pi: I2C poll → CMD_SHOOT_RAW
+        Controller->>Pi: I2C poll → CMD_SHOOT_RAW(n)
         Pi->>Cam: Drain stale buffered frames<br/>(transport-era frames)
         Cam->>Pi: Capture DNG (12-bit raw)
         Pi->>Disk: Write DNG to /mnt/ramdisk/
-        Pi->>Controller: I2C → CMD_READY
+        Pi->>Controller: I2C → CMD_READY_FRAME(n + 1)
     end
 
     Note over Disk: lsyncd watches /mnt/ramdisk/<br/>rsync to host or USB<br/>deletes source after transfer
@@ -136,12 +136,24 @@ sequenceDiagram
     alt Film end detected
         Controller->>Controller: Film-end sensor triggers<br/>stop scanning
         Controller->>Pi: I2C poll → CMD_STOP_SCAN
-        Pi->>Pi: Wait for RAM disk to drain<br/>then show idle screen
     else User stops
         User->>Controller: Press STOP
         Controller->>Pi: I2C poll → CMD_STOP_SCAN
     end
+    Pi->>Controller: CMD_ACK_STOP
+    Pi->>Pi: Wait for RAM disk to drain<br/>then show idle screen
 ```
+
+The controller keeps each scan request until the Pi acknowledges it. A repeated
+`SHOOT_RAW(n)` after a successful save gets the same `READY_FRAME(n + 1)` again.
+Only a matching pending request can start a step. Stop cancels that request.
+The Pi polls every 10 ms during a scan and repeats the current READY after three
+seconds of continuous IDLE as a fallback.
+
+The sequence wraps at 65536 and is independent of the DNG filename. Both sides
+check CRC-8 over the command and the two little-endian sequence bytes. Use the
+matching Pi software and firmware together. The controller ignores the old
+single-byte READY.
 
 ### Key timing detail
 

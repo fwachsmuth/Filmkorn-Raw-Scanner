@@ -44,7 +44,7 @@ class EEPROM(unittest.TestCase):
             self.assertEqual(payload[3] & 0xF0, 0xE0)
             self.reads.append(offset)
             frame = [payload[3], *payload[:2], *self.memory[offset:offset + payload[2]]]
-            self.pending = frame + [scanner._eeprom_crc8(frame)]
+            self.pending = frame + [scanner._crc8(frame)]
 
     def read(self, address, command, length):
         self.assertEqual(command, Command.EEPROM_REPLY.value)
@@ -86,7 +86,7 @@ class EEPROM(unittest.TestCase):
         self.assertEqual(self.reads, [27, 27, 27])
 
     def test_busy_polls_do_not_resubmit_the_request(self):
-        self.assertEqual(scanner._eeprom_crc8(b"123456789"), 0xF4)
+        self.assertEqual(scanner._crc8(b"123456789"), 0xF4)
         self.memory[991:] = bytes(range(28))
 
         def delayed(*args):
@@ -116,7 +116,7 @@ class EEPROM(unittest.TestCase):
                         reply[3] ^= 1
                     else:
                         reply[0 if fault == "tag" else 2] ^= 1
-                        reply[-1] = scanner._eeprom_crc8(reply[:-1])
+                        reply[-1] = scanner._crc8(reply[:-1])
                 return reply
 
             with self.subTest(fault=fault), self.assertLogs(level="WARNING"):
@@ -132,7 +132,7 @@ class EEPROM(unittest.TestCase):
             data = self.read(*args)
             if self.reads == [0, 3]:
                 data[5] = 9
-                data[-1] = scanner._eeprom_crc8(data[:-1])
+                data[-1] = scanner._crc8(data[:-1])
             self.assertFalse(self.path.exists())
             return data
 
@@ -159,7 +159,7 @@ class EEPROM(unittest.TestCase):
             data = self.read(*args)
             if self.writes == [1]:
                 data[3] ^= 1
-                data[-1] = scanner._eeprom_crc8(data[:-1])
+                data[-1] = scanner._crc8(data[:-1])
             return data
 
         self.bus.read_i2c_block_data.side_effect = corrupt_once
@@ -177,7 +177,7 @@ class EEPROM(unittest.TestCase):
         def wrong_data(*args):
             data = self.read(*args)
             data[3:-1] = [0] * (len(data) - 4)
-            data[-1] = scanner._eeprom_crc8(data[:-1])
+            data[-1] = scanner._crc8(data[:-1])
             return data
 
         self.bus.read_i2c_block_data.side_effect = wrong_data

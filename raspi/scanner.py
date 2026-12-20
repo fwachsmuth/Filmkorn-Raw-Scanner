@@ -468,9 +468,8 @@ class Command(enum.Enum):
     WIFI_EXIT = 134
 
     # Raspi to Arduino. These are handled by i2cReceive() on the Controller side.
-    READY = 128
     TELL_INITVALUES = 129 # asks for film load state and exposure pot value (both only get send when they change)
-    TELL_LOADSTATE = 130
+    ACK_STOP = 130
     AWB_EXIT = 131
     TARGET_EXIT = 132
     TARGET_REENTER = 133  # Re-enter target mode (used when returning from validation error)
@@ -497,6 +496,7 @@ class Command(enum.Enum):
     BOARD_REV      = 73   # Arduino → Pi: [letter] — board revision letter (ASCII)
     TELL_BOARD_REV = 139  # Pi → Arduino: request board revision
     REMOTE_BUTTON = 140
+    READY_FRAME = 141     # [sequence low, sequence high, CRC-8]
     TOGGLE_EXPOSURE = 74  # Arduino → Pi: long LIGHT with current pot reading
     REMOTE_ENTER = 75
     REMOTE_PREV = 76
@@ -539,6 +539,8 @@ class State:
         self.raw_count = 0
         self.continue_dir = False
         self.scanning = False
+        self.frame_sequence = None
+        self.stop_requested = False
         self.calibration = None
         self.locked_pot = None
         self.pot_movement = 0
@@ -564,16 +566,18 @@ class State:
         except OSError as exc:
             logging.error("Failed to create RAWs path %s: %s", raws_path, exc)
             show_screen("target-dir-does-not-exist")
-            tell_arduino(Command.SCAN_REJECTED)
             self.stop_scan()
             return
         self.raws_path = os.path.join(raws_path, "{:08d}.dng")
         logging.info(f"Set raws path to {raws_path}")
 
-    def start_scan(self, arg_bytes=None):
-        if self.continue_dir:
+    def start_scan(self, arg_bytes):
+        sequence = int.from_bytes(arg_bytes[:2], "little")
+        if self.scanning:
+            if sequence == self.frame_sequence:
+                logging.info("Repeated START %d, retrying READY", sequence)
+                say_ready()
             return
-
         if no_camera:
             logging.warning("start_scan: blocked - no camera connected")
             tell_arduino(Command.SCAN_REJECTED)
@@ -598,10 +602,12 @@ class State:
             _show_ethernet_warning()
             return
 
-        self.raw_count = 1  # Reserve frame zero even when there is no reference.
+        if not self.continue_dir:
+            self.raw_count = 1  # Reserve frame zero even when there is no reference.
         self.gate_empty = False
         self.flat_capture = None
         self.scanning = True
+        self.frame_sequence = sequence
         self.pot_movement = 0
         if self.fps_history is not None:
             self.fps_history.clear()
@@ -615,10 +621,11 @@ class State:
         sleep_mode = False
         self.warmup_needed = True
         set_lamp_on()
-        self.set_raws_path()
-        if not self.scanning:
-            return
-        if self.flat_dng is not None:
+        if not self.continue_dir:
+            self.set_raws_path()
+            if not self.scanning:
+                return
+        if not self.continue_dir and self.flat_dng is not None:
             try:
                 _write_dng(self.raws_path.format(0), self.flat_dng)
             except OSError:
@@ -630,13 +637,20 @@ class State:
 
     def stop_scan(self, arg_bytes=None):
         global _scan_idle_since
+        if arg_bytes is not None:
+            tell_arduino(Command.ACK_STOP)  # Acknowledge even a repeated STOP.
+            if not self.scanning and not self.continue_dir:
+                return
+        elif self.scanning:
+            tell_arduino(Command.SCAN_REJECTED)
         self.reset_gate()
         self.continue_dir = False
         self.scanning = False
+        self.frame_sequence = None
+        self.stop_requested = False
         _scan_idle_since = None
         logging.info("Scanning stopped")
         set_lamp_off()
-        tell_arduino(Command.TELL_LOADSTATE)
         try:
             if os.listdir(RAW_DIRS_PATH):
                 show_screen("waiting-for-files-to-sync")
@@ -4001,7 +4015,18 @@ def tell_arduino(command: Command) -> bool:
     logging.error("Failed to communicate with Arduino after several attempts.")
     return False
 
-# For retrieving (multi-byte) answers to explicit tells
+def _crc8(data) -> int:
+    crc = 0
+    for value in data:
+        crc ^= value
+        for _ in range(8):
+            crc = ((crc << 1) ^ (0x07 if crc & 0x80 else 0)) & 0xFF
+    return crc
+
+
+_SCAN_COMMANDS = (Command.START_SCAN.value, Command.SHOOT_RAW.value, Command.STOP_SCAN.value)
+
+
 def ask_arduino() -> Optional["list[int]"]:
     global arduino, arduino_i2c_address
     # Check if arduino is initialized
@@ -4009,30 +4034,26 @@ def ask_arduino() -> Optional["list[int]"]:
         return None
     # Keep total retry block reasonable so we don't starve the camera pipeline.
     # V4L2 dequeue timer is 1 s; blocking longer can cause "Camera frontend has timed out".
-    # 6 retries @ 70ms base = ~2 s worst case, which covers Arduino motor-drive busy periods.
     max_retries = 6
-    retry_delay = 0.07
+    retry_delay = 0.01 if state.scanning else 0.07
     for attempt in range(max_retries):
         try:
             response = arduino.read_i2c_block_data(arduino_i2c_address, 0, 5)
-            # Validate integrity: byte 4 must be the bitwise complement of byte 0.
-            # Detects I2C bit-corruption (known RPi bcm2835 clock-stretching issue).
-            if (response[0] ^ response[4]) != 0xFF:
-                logging.warning(
-                    "I2C integrity check failed (cmd=%d, check=%d, raw=%s); proceeding anyway",
-                    response[0], response[4], response,
-                )
-            return response[:4]  # strip check byte, return 4 payload bytes
+            if (len(response) == 5 and (response[0] ^ response[4]) == 0xFF
+                    and (response[0] not in _SCAN_COMMANDS or _crc8(response[:3]) == response[3])):
+                return response[:4]
+            logging.warning("Discarded damaged I2C reply %s", response)
         except OSError as e:
             # Depending on kernel/driver, a NACK can surface as EREMOTEIO or EIO.
             if e.errno not in (errno.EREMOTEIO, errno.EIO, errno.ETIMEDOUT):
                 raise e  # unexpected
-            if attempt > 0:
+            if attempt > 0 or state.scanning:
                 logging.warning(
                     f"Attempt {attempt + 1}: No I2C answer when polling Arduino. Probably busy right now (errno={e.errno})."
                 )
+        if attempt + 1 < max_retries:
             sleep(retry_delay)
-            retry_delay *= 2  # Exponential backoff: 70, 140, 280 ms …
+            retry_delay *= 2
     logging.error("Failed to read from Arduino after several attempts. Attempting I2C bus recovery.")
     try:
         arduino.close()
@@ -4048,15 +4069,6 @@ def ask_arduino() -> Optional["list[int]"]:
 # EEPROM dotfile backup helpers
 # ---------------------------------------------------------------------------
 
-def _eeprom_crc8(data: bytes) -> int:
-    crc = 0
-    for value in data:
-        crc ^= value
-        for _ in range(8):
-            crc = ((crc << 1) ^ (0x07 if crc & 0x80 else 0)) & 0xFF
-    return crc
-
-
 def _eeprom_read_chunk(offset: int, length: int) -> bytes:
     global _eeprom_tag
     # Each new request gets a different marker, including retries at the same offset.
@@ -4071,7 +4083,7 @@ def _eeprom_read_chunk(offset: int, length: int) -> bytes:
             continue
         if len(raw) != length + 4 or raw[:3] != bytes([tag, hi, lo]):
             raise OSError("unexpected EEPROM reply")
-        if _eeprom_crc8(raw[:-1]) != raw[-1]:
+        if _crc8(raw[:-1]) != raw[-1]:
             raise OSError("EEPROM checksum mismatch")
         return raw[3:-1]
     raise OSError("EEPROM still busy")
@@ -5026,7 +5038,23 @@ def save_scan_dng(request, path):
     _write_dng(path, _encode_scan_dng(request))
 
 
-def shoot_raw(arg_bytes=None):
+def shoot_raw(arg_bytes):
+    sequence = int.from_bytes(arg_bytes[:2], "little")
+    if not state.scanning:
+        if not state.continue_dir:
+            tell_arduino(Command.SCAN_REJECTED)
+            return
+        # --continue-at can resume a shot still waiting on the controller.
+        state.scanning = True
+        state.frame_sequence = sequence
+        set_lamp_on()
+    if sequence != state.frame_sequence:
+        if sequence == ((state.frame_sequence - 1) & 0xffff):
+            logging.info("Repeated SHOOT %d, frame %d already saved", sequence, state.raw_count - 1)
+            say_ready()
+        else:
+            logging.warning("Ignoring shot %d, expected %d", sequence, state.frame_sequence)
+        return
     # CMD_SHOOT_RAW is sent by the Arduino's stopMotorISR() immediately after
     # the motor stops.  By the time this function runs on the Pi, the film is
     # mechanically stopping (or just stopped).
@@ -5040,6 +5068,7 @@ def shoot_raw(arg_bytes=None):
     # and whether we have a SensorTimestamp anchor from the previous frame.
     global _last_frame_sensor_ts, _last_frame_mono_ts, _last_shoot_raw_end_time
     if no_camera or shutter_speed is None:
+        state.stop_scan()
         return
     # Snapshot of Pi's monotonic clock at the moment this command arrived.
     # Used as a proxy for "motor stopped at this wall-clock time".
@@ -5195,7 +5224,6 @@ def shoot_raw(arg_bytes=None):
             save_scan_dng(request, state.raws_path.format(state.raw_count))
         except Exception:
             logging.exception("Could not save frame %d", state.raw_count)
-            tell_arduino(Command.SCAN_REJECTED)
             state.stop_scan()
             show_screen("dng-error")
             return
@@ -5204,6 +5232,7 @@ def shoot_raw(arg_bytes=None):
         if request is not None:
             request.release()
     state.raw_count += 1
+    state.frame_sequence = (state.frame_sequence + 1) & 0xffff
     now = time.time()
     if _last_shoot_raw_end_time is not None:
         elapsed_time = now - _last_shoot_raw_end_time
@@ -5402,6 +5431,10 @@ def set_exposure(arg_bytes):
 
 def _send_remote_button(stop_only=False):
     button = display.controls.take(display.context, stop_only)
+    if state.scanning and button == monitor.BUTTONS["stop"]:
+        state.stop_requested = True
+    if stop_only and state.stop_requested:
+        button = monitor.BUTTONS["stop"]
     if button is None or sleep_mode or shutting_down or mcu_flash_in_progress:
         return False
     try:
@@ -5415,12 +5448,20 @@ def _send_remote_button(stop_only=False):
 
 
 def say_ready():
-    if _send_remote_button(stop_only=True):
+    if _send_remote_button(stop_only=True) or state.stop_requested:
         return True
-    ok = tell_arduino(Command.READY)
-    if ok:
-        logging.debug("Told Arduino we are ready for next image")
-    return ok
+    if not state.scanning:
+        return False
+    number = state.frame_sequence
+    packet = [Command.READY_FRAME.value, number & 0xff, number >> 8]
+    try:
+        arduino.write_i2c_block_data(arduino_i2c_address, packet[0], packet[1:] + [_crc8(packet)])
+        return True
+    except OSError as exc:
+        # If the write arrived, the motor is already advancing. Otherwise the
+        # controller repeats its last request on the next poll.
+        logging.warning("READY %d write failed (%s), polling again", number, exc)
+        return False
 
 
 # Now let's go
@@ -5684,16 +5725,7 @@ def loop():
     if received is None:
         state.flat_capture = None
         if state.scanning:
-            logging.warning("I2C failure during active scan; attempting to re-send READY")
-            for retry in range(3):
-                time.sleep(1.0 + retry * 2.0)  # 1 s, 3 s, 5 s → up to ~9 s total
-                if say_ready():
-                    logging.info("Re-sent READY successfully on attempt %d", retry + 1)
-                    _scan_idle_since = None  # reset watchdog on successful re-send
-                    break
-                logging.warning("Re-send READY attempt %d failed", retry + 1)
-            else:
-                logging.error("Could not re-send READY after 3 attempts; will retry next loop iteration")
+            say_ready()
         return
     # Log all non-IDLE commands for diagnostics
     if received[0] != Command.IDLE.value:
@@ -5964,7 +5996,7 @@ if __name__ == '__main__':
 
     parser.add_argument(
         '--continue-at', default=-1, type=int,
-        help="continue writing to the previous directory",
+        help="continue in the previous directory on the next scan or pending shot",
         metavar="<next image no>")
 
     args = parser.parse_args()
@@ -6029,10 +6061,6 @@ if __name__ == '__main__':
             loop()
             _send_remote_button()
             if not no_camera:
-                if state.continue_dir and state.warmup_needed and shutter_speed is not None:
-                    state.scanning = True
-                    set_lamp_on()
-                    shoot_raw()
                 if now - last_disk_check >= (1.0 if state.scanning else 3.0):
                     check_available_disk_space()
                     last_disk_check = now
