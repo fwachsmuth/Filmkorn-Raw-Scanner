@@ -42,8 +42,7 @@
   "menu.item.language": "Idioma: {name}",
   "menu.item.calibrate-motor": "Calibración del motor",
 
-  "remote.enable": "Quien tenga el enlace podrá mover la película. Usa solo una red de confianza. Pulsa Activar para crear el enlace.",
-  "remote.enable-button": "Activar",
+  "remote.disabled": "Control remoto desactivado.",
   "remote.scan": "Escanea con el móvil en la misma red. Guarda la página en favoritos. Pulsa Atrás dos veces en el escáner.",
   "remote.private": "No compartas el código.",
   "remote.options": "Opciones",

@@ -42,8 +42,7 @@
   "menu.item.language": "Lingua: {name}",
   "menu.item.calibrate-motor": "Calibrazione motore",
 
-  "remote.enable": "Chiunque abbia il link può spostare la pellicola. Usa solo una rete fidata. Premi Attiva per creare il link.",
-  "remote.enable-button": "Attiva",
+  "remote.disabled": "Telecomando disattivato.",
   "remote.scan": "Scansiona col telefono sulla stessa rete. Salva la pagina nei preferiti. Premi due volte Indietro sullo scanner.",
   "remote.private": "Tieni segreto il codice.",
   "remote.options": "Opzioni",

@@ -55,13 +55,15 @@ class RemotePanel:
     def __init__(self, display):
         self.display = display
         self.selection = 0
-        self.page = "enable"
         self.qr = None
         try:
             key = monitor._read_key(monitor.SAVED_CONTROL)
-            if key and display.server and display.server.control_auth == "Bearer " + key:
-                self.qr = _qr_image(key)
-                self.page = "code"
+            if not key:
+                key = monitor.change_control(display, True)
+            elif not display.server or display.server.control_auth != "Bearer " + key:
+                raise RuntimeError("The saved remote link is unavailable")
+            self.qr = _qr_image(key)
+            self.page = "code"
         except Exception:
             logging.exception("Could not display the remote code")
             self.page = "error"
@@ -76,12 +78,11 @@ class RemotePanel:
             self.selection = 0
         elif self.page == "options" and self.selection == 0:
             self.page = "code"
-        elif self.page != "error":
-            enable = self.page == "enable" or self.selection == 1
+        elif self.page == "options":
             try:
-                key = monitor.change_control(self.display, enable)
+                key = monitor.change_control(self.display, self.selection == 1)
                 self.qr = _qr_image(key) if key else None
-                self.page = "code" if key else "enable"
+                self.page = "code" if key else "disabled"
             except Exception:
                 logging.exception("Could not change remote access")
                 self.page = "error"
@@ -113,8 +114,6 @@ class RemotePanel:
             lines = textwrap.fill(translate("remote." + self.page), 42)
             draw.multiline_text((320, 222), lines, anchor="mm", font=body, fill="white",
                                 align="center", spacing=10)
-            if self.page == "enable":
-                labels[6] = "remote.enable-button"
         draw.line((20, 415, 620, 415), fill="#41689a")
         for slot, label in labels.items():
             draw.text((320 + (slot - 3.5) * 90, 445), translate(label), anchor="mm", font=small, fill="white")

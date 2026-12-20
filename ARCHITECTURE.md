@@ -30,11 +30,11 @@ The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, 
 
 ### Browser monitor and remote control
 
-On the scanner, hold **Stop** for two seconds to open Settings. Press **Up** once to reach **Remote Control**, then **OK**. Choose **Enable** the first time. Scan the QR code with a phone on the same network and bookmark the page. Press **Back** twice on the scanner to return to the preview or status screen. Only the physical buttons work while the QR code is open.
+On the scanner, hold **Stop** for two seconds to open Settings. Press **Up** once to reach **Remote Control**, then **OK**. Scan the QR code with a phone on the same network and bookmark the page. Press **Back** twice on the scanner to return to the preview or status screen. Only the physical buttons work while the QR code is open.
 
 Anyone with the link can move film. Keep the bookmark private and use a trusted network. HTTP carries the pictures and key in clear text. The Pi stores the key in `~/.config/filmkorn/remote.key` with owner-only permissions. It survives sleep and reboots. The code uses the Wi-Fi address when available and the Ethernet address otherwise. If the address changes, scan the code again.
 
-To revoke the link, open **Remote Control → Options** on the scanner. **Create new link** replaces the key and **Turn off remote control** removes it. Factory reset also removes the key. Remote control is off by default.
+To revoke the link, open **Remote Control → Options** on the scanner. **Create new link** replaces the key and **Turn off remote control** removes it. Factory reset also removes the key. Opening **Remote Control** on the scanner turns it on and creates a link if needed.
 
 For a separate read-only link until the next reboot, run these commands on the idle Pi.
 

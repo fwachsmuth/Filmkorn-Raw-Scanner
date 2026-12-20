@@ -42,8 +42,7 @@
   "menu.item.language": "Language: {name}",
   "menu.item.calibrate-motor": "Motor Calibration",
 
-  "remote.enable": "Anyone with the private link can move film. Use it only on a trusted network. Press Enable to create your link.",
-  "remote.enable-button": "Enable",
+  "remote.disabled": "Remote control is off.",
   "remote.scan": "Scan with your phone on the same network. Bookmark the page. Press Back twice on the scanner.",
   "remote.private": "Keep this code private.",
   "remote.options": "Options",

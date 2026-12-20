@@ -124,9 +124,8 @@ class Capture(unittest.TestCase):
             self.assertTrue(display.controls.local_only)
             self.assertFalse(display.controls.press("forward", display.controls.ticket(display.context),
                                                     display.context))
-            self.send(cmd.REMOTE_ENTER)
             change.assert_not_called()
-            self.send(cmd.REMOTE_CONFIRM)
+            self.send(cmd.REMOTE_ENTER)
             change.assert_called_once_with(display, True)
             self.assertEqual(scanner.remote_panel.page, "code")
             self.assertEqual(self.camera.set_overlay.call_args.args[0].shape, (480, 640, 4))

@@ -42,8 +42,7 @@
   "menu.item.language": "Sprache: {name}",
   "menu.item.calibrate-motor": "Motorkalibrierung",
 
-  "remote.enable": "Wer den Link hat, kann den Film bewegen. Nur in einem vertrauten Netz nutzen. Mit Ein erstellst du den Link.",
-  "remote.enable-button": "Ein",
+  "remote.disabled": "Fernsteuerung ist aus.",
   "remote.scan": "Mit dem Handy im selben Netz scannen. Seite als Lesezeichen speichern. Am Scanner zweimal Zurück drücken.",
   "remote.private": "Code geheim halten.",
   "remote.options": "Optionen",

@@ -206,6 +206,7 @@ class Server(ThreadingHTTPServer):
         self.auth = "Bearer " + key if key else None
         self.control_auth = "Bearer " + control_key if control_key and control_key != key else None
         self.page = Path(__file__).with_name("monitor.html").read_bytes()
+        self.icon = Path(__file__).with_name("decoder-icon.png").read_bytes()
         self.slots = threading.BoundedSemaphore(6)
         super().__init__(address, Handler)
         monitor.controls.enabled = bool(self.control_auth)
@@ -250,10 +251,10 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, status, content=b"", mime="text/plain"):
         self.send_response(status)
         self.send_header("Content-Type", mime)
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "max-age=86400" if mime == "image/png" else "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
-                         "style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'")
+                         "style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)
@@ -261,6 +262,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
             self.reply(200, self.server.page, "text/html; charset=utf-8")
+        elif self.path == "/apple-touch-icon.png":
+            self.reply(200, self.server.icon, "image/png")
         elif self.path != "/view":
             self.reply(404)
         elif not (self.authorized(self.server.auth) or self.authorized(self.server.control_auth)):

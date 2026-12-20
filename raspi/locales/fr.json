@@ -42,8 +42,7 @@
   "menu.item.language": "Langue\u00a0: {name}",
   "menu.item.calibrate-motor": "Calibration du moteur",
 
-  "remote.enable": "Toute personne ayant le lien peut déplacer le film. Utilisez un réseau de confiance. Appuyez sur Activer pour créer le lien.",
-  "remote.enable-button": "Activer",
+  "remote.disabled": "Télécommande désactivée.",
   "remote.scan": "Scannez avec le téléphone sur le même réseau. Ajoutez la page aux favoris. Appuyez deux fois sur Retour.",
   "remote.private": "Gardez ce code secret.",
   "remote.options": "Options",
