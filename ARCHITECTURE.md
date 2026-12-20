@@ -20,6 +20,8 @@ Exposure stays fixed during a scan. Stopping the scan or removing the film keeps
 
 Automatic exposure measurement uses the full image height. It excludes 18% on the left and 5% on the right, rounded to whole Bayer cells. The Pi averages four neighbouring samples of each Bayer phase and aims for 94% of the usable RAW range in the brightest group. It checks every site for clipping and verifies the setting on a second frame. If calibration fails or the film moves during measurement, the scanner returns to manual exposure.
 
+At 1:1, the histogram checks every RAW sample inside the outlined rectangle before scanning. A yellow triangle on the left of an RGB row means at least one sample reached the preview’s black level (256 or below). A triangle on the right means at least one sample reached 4095. The arrow shows which way to turn the exposure knob. Turn counterclockwise for longer exposure or clockwise for shorter exposure. If both ends clip, the triangles remain and the arrow disappears.
+
 The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, `1` and `2` all load as On. Changing the setting saves `3` for Off or `2` for On. Older firmware falls back to Daylight when it reads `3`.
 
 ### Controller PCB — Hardware Interface

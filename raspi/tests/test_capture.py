@@ -575,23 +575,47 @@ class Histogram(unittest.TestCase):
                         edge = np.roll(inside, step, axis) & ~inside
                         self.assertTrue((rgb[edge] == 255).all())
 
-    def test_clipped_rows_share_one_exposure_arrow(self):
+    def test_warning_sides_and_exposure_direction(self):
         counts = np.zeros((3, 128))
-        counts[:, -1] = 1  # The last bin also contains unclipped values.
-        clear = raw_histogram.draw_histogram(counts, [0, 0, 0])
-        arrow = raw_histogram.draw_histogram(counts, [0, 0, 1])[:, :32]
-        self.assertTrue((arrow[18:36] == 255).any())
-        self.assertTrue((arrow[:15] == arrow[0, 0]).all())
-        self.assertTrue((arrow[39:] == arrow[0, 0]).all())
-        for clips in ([1, 0, 0], [0, 2, 0], [1, 0, 3], [1, 1, 1]):
-            with self.subTest(clips=clips):
-                panel = raw_histogram.draw_histogram(counts, clips)
-                width = clear.shape[1]
-                np.testing.assert_array_equal(panel[:, -width:], clear)
-                np.testing.assert_array_equal(panel[:, :32], arrow)
-                warnings = np.split(panel[:, 32:-width], 3)
-                for row, count in zip(warnings, clips):
-                    self.assertEqual(bool((row != row[0, 0]).any()), bool(count))
+        counts[:, [8, -1]] = 1  # Both bins also contain unclipped values.
+        clear = [0, 0, 0]
+        base = raw_histogram.draw_histogram(counts, clear, clear)
+        self.assertEqual(base.shape[1], 170)
+        for low, high in ((clear, clear), ([1, 0, 2], clear), (clear, [0, 2, 1]),
+                          ([1, 0, 0], [0, 1, 0]), ([1, 1, 1], [1, 1, 1])):
+            with self.subTest(low=low, high=high):
+                panel = raw_histogram.draw_histogram(counts, low, high)
+                np.testing.assert_array_equal(panel[:, -170:-18], base[:, :-18])
+                margin = panel[:, :-170]
+                if any(low) != any(high):
+                    arrow = margin[:, :32]
+                    # The arrowhead points down on the side the knob turns toward.
+                    self.assertEqual(bool((arrow[26, 1] == 255).all()), any(low))
+                    self.assertEqual(bool((arrow[26, 30] == 255).all()), any(high))
+                    self.assertFalse((arrow[:15] == 255).any())
+                    self.assertFalse((arrow[39:] == 255).any())
+                    margin = margin[:, 32:]
+                self.assertEqual(margin.shape[1], 18 if any(low) else 0)
+                for side, clips in ((margin, low), (panel[:, -18:], high)):
+                    for row, count in zip(np.split(side, 3), clips):
+                        self.assertEqual(bool((row != 12).any()), bool(count))
+
+    def test_black_level_and_unsampled_sites(self):
+        config = {"size": (16, 16), "format": "SGRBG12"}
+        raw = np.zeros((16, 20), dtype="<u2")
+        left, top, right, bottom = raw_histogram.inset_bounds(*config["size"])
+        film = raw[top:bottom, left:right]
+        film[:] = 257
+        counts, low, high = raw_histogram.measure(raw.view("u1"), config)
+        self.assertEqual(low, [0, 0, 0])
+        self.assertEqual(high, [0, 0, 0])
+        film[2:4, 2:4] = [[256, 255], [0, 256]]
+        film[4, 3] = 4095
+        raw.flags.writeable = False
+        after, low, high = raw_histogram.measure(raw.view("u1"), config)
+        np.testing.assert_array_equal(after, counts)
+        self.assertEqual(low, [1, 2, 1])
+        self.assertEqual(high, [1, 0, 0])
 
     def test_inset_edges_and_bayer_order(self):
         for width, height, dx, dy in ((4056, 3040, 1020, 764), (2028, 1520, 510, 382)):
@@ -602,16 +626,19 @@ class Histogram(unittest.TestCase):
             film = raw[dy:height-dy, dx:width-dx]
             film[:] = 320
             # A fully clipped gate outside the rectangle must leave the meter clear.
-            counts, clipped = raw_histogram.measure(
+            counts, shadows, clipped = raw_histogram.measure(
                 raw.view("u1"), {"size": (width, height), "format": "SGRBG12"})
+            self.assertEqual(shadows, [0, 0, 0])
             self.assertEqual(clipped, [0, 0, 0])
             self.assertEqual(counts[:, -1].sum(), 0)
             film[0, 0] = film[-1, -1] = 4095
             film[0, -1] = 4095
+            film[-1, 0] = 256
             for fmt in ("SGRBG12", "SRGGB12", "SBGGR12", "SGBRG12"):
                 with self.subTest(width=width, fmt=fmt):
                     config = {"size": (width, height), "format": fmt}
-                    counts, clipped = raw_histogram.measure(raw.view("u1"), config)
+                    counts, shadows, clipped = raw_histogram.measure(raw.view("u1"), config)
+                    self.assertEqual(shadows, [int(c == fmt[3]) for c in "RGB"])
                     sites = fmt[1] + fmt[2] + fmt[4]
                     self.assertEqual(clipped, [sites.count(c) for c in "RGB"])
                     samples = film[::8, ::8].size
@@ -625,7 +652,8 @@ class Histogram(unittest.TestCase):
         raw[4, 5] = 4095
         raw[4, 3] = 4095  # Just outside the inset.
         config = {"size": (16, 16), "format": "SGRBG12"}
-        counts, clipped = raw_histogram.measure(raw.view("u1"), config)
+        counts, shadows, clipped = raw_histogram.measure(raw.view("u1"), config)
+        self.assertEqual(shadows, [0, 0, 0])
         self.assertEqual(clipped, [2, 2, 1])
         np.testing.assert_array_equal(counts[:, -1], [1, 1, 1])
         self.assertEqual(counts.sum(), 3)

@@ -93,39 +93,47 @@ def measure(buffer, config):
     left, top, right, bottom = inset_bounds(width, height)
     raw = buffer[top:bottom, left * 2:right * 2].view("<u2")
     counts = np.zeros((3, 128))
-    clipped = [0, 0, 0]
+    shadows = [0, 0, 0]
+    highlights = [0, 0, 0]
     # Sample whole Bayer cells for the graph, but check every site for clipping.
     peak = raw.max()
-    if peak > 4095:
+    if peak > WHITE_LEVEL:
         raise ValueError("RAW samples exceed 12 bits")
-    saturated = raw == 4095 if peak == 4095 else None
+    dark = raw <= BLACK_LEVEL if raw.min() <= BLACK_LEVEL else None
+    saturated = raw == WHITE_LEVEL if peak == WHITE_LEVEL else None
     for i, colour in enumerate(order):
         y, x = divmod(i, 2)
         channel = "RGB".index(colour)
         sample = raw[y::8, x::8]
         counts[channel] += np.bincount((sample >> 5).ravel(), minlength=128)
+        if dark is not None:
+            shadows[channel] += np.count_nonzero(dark[y::2, x::2])
         if saturated is not None:
-            clipped[channel] += np.count_nonzero(saturated[y::2, x::2])
+            highlights[channel] += np.count_nonzero(saturated[y::2, x::2])
     # Two green sites contribute to each cell. Keep both in the clip count.
     counts[1] *= 0.5
-    return counts, clipped
+    return counts, shadows, highlights
 
 
-def _draw_clip_warning(draw, y):
-    draw.polygon(((40, y - 7), (48, y + 6), (32, y + 6)), fill="#ffce49")
-    draw.rectangle((39, y - 3, 41, y + 1), fill="black")
-    draw.rectangle((39, y + 3, 41, y + 4), fill="black")
+def _draw_clip_warning(draw, x, y):
+    draw.polygon(((x, y - 7), (x + 8, y + 6), (x - 8, y + 6)), fill="#ffce49")
+    draw.rectangle((x - 1, y - 3, x + 1, y + 1), fill="black")
+    draw.rectangle((x - 1, y + 3, x + 1, y + 4), fill="black")
 
 
-def draw_histogram(counts, clipped):
-    # Expand to the left for warnings so the graphs stay put.
-    pad = 50 if any(clipped) else 0
-    image = Image.new("RGB", (pad + 152, 54), (12, 12, 12))
+def draw_histogram(counts, shadows, highlights):
+    low, high = any(shadows), any(highlights)
+    # Keep the graphs anchored on the right. Only the left margin expands.
+    arrow = low != high
+    pad = (32 if arrow else 0) + (18 if low else 0)
+    image = Image.new("RGB", (pad + 170, 54), (12, 12, 12))
     draw = ImageDraw.Draw(image)
-    if pad:
-        # Turning the knob clockwise shortens exposure for all three channels.
+    if arrow and high:
         draw.arc((4, 16, 26, 38), 55, 360, fill="white", width=3)
         draw.polygon(((20, 26), (30, 26), (25, 32)), fill="white")
+    elif arrow:
+        draw.arc((5, 16, 27, 38), 180, 485, fill="white", width=3)
+        draw.polygon(((1, 26), (11, 26), (6, 32)), fill="white")
     try:
         font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 14)
     except OSError:
@@ -135,8 +143,10 @@ def draw_histogram(counts, clipped):
     bars = np.ceil(bars * 15 / max(1, bars.max())).astype(int)
     for i, colour in enumerate(("#ff766d", "#78eb90", "#70baff")):
         y = 9 + 18 * i
-        if clipped[i]:
-            _draw_clip_warning(draw, y)
+        if shadows[i]:
+            _draw_clip_warning(draw, pad - 10, y)
+        if highlights[i]:
+            _draw_clip_warning(draw, pad + 160, y)
         draw.text((pad + 4, y), "RGB"[i], font=font, fill=colour, anchor="lm")
         draw.rectangle((pad + 20, y - 7, pad + 147, y + 7), fill="#252525")
         for x in (52, 84, 116):
@@ -160,7 +170,8 @@ def _draw_meter_outline(rgb, width, height):
         rgb[y0:y1 + 1, x0] = rgb[y0:y1 + 1, x1] = colour
 
 
-_linear = np.maximum(0, np.arange(4096, dtype=np.float32) - 256) / 3839
+_linear = (np.maximum(0, np.arange(WHITE_LEVEL + 1, dtype=np.float32) - BLACK_LEVEL)
+           / (WHITE_LEVEL - BLACK_LEVEL))
 
 
 @lru_cache(maxsize=8)
@@ -238,8 +249,7 @@ class RawPreview:
         now = time.monotonic()
         if exposure == self.last_exposure and now < self.refresh_at:
             return
-        counts, clipped = measure(buffer, request.config["raw"])
-        self.image = draw_histogram(counts, clipped)
+        self.image = draw_histogram(*measure(buffer, request.config["raw"]))
         self.last_exposure = exposure
         self.refresh_at = now + 0.33
 
