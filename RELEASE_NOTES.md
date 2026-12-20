@@ -1,3 +1,13 @@
+# Filmkorn Raw Scanner — Release Notes v1.1.1
+
+- Open **Filmkorn → macOS** or **Filmkorn → Windows** on the scan drive for Filmkorn Decoder 1.0 and the DNG Tool. The Mac folder also contains the pairing app on unpaired scanners.
+- Drives connected after startup now receive the same software and 3D models. When a firmware update includes newer installers, the scanner refreshes the drive copies, even if their timestamps differ.
+- The scanner removes the original Resolve project presets and node trees from the drive. Edited copies and personal files stay in place. Use **Workspace → Scripts → Install Filmkorn Presets** in Resolve after installing Decoder.
+- New scans use Filmkorn Technical RGB tags. The RAW histogram and clipping display stay live during preview. You can turn off preview white balance without changing the saved DNGs.
+- STOP cancels the next film advance and keeps the lamp on for the last exposure.
+
+---
+
 # Filmkorn Raw Scanner — Release Notes v1.0.0
 
 _Released April 26, 2026_

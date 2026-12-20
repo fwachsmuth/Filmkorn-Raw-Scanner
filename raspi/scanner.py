@@ -21,7 +21,6 @@ import threading
 from collections import deque
 import json
 import re
-import shutil
 import RPi.GPIO as GPIO
 import logging
 
@@ -32,6 +31,7 @@ from picamera2 import Picamera2, Preview
 from libcamera import Transform, controls
 from datetime import datetime
 from raw_histogram import RawPreview
+from usb_resources import sync_usb_resources
 
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.append(os.path.join(repo_root, "host-computer", "dng-tool", "tools"))
@@ -4441,176 +4441,6 @@ def _is_paired() -> bool:
     return os.path.isfile(uah) and os.path.isfile(hp)
 
 
-def _ignore_app_metadata_for_usb(_dir: str, names: list) -> list:
-    """Exclude macOS metadata when copying app to USB. Icon\\r is invalid on exFAT/FAT32."""
-    return [
-        n for n in names
-        if n == "Icon\r" or n.endswith("\r") or n == ".DS_Store"
-    ]
-
-
-def _usb_install_scripts_outdated(bundle_files: list) -> bool:
-    """Return True if any local source script is newer than its USB copy."""
-    for src, dstdir in bundle_files:
-        dst = os.path.join(dstdir, os.path.basename(src))
-        if not os.path.isfile(dst):
-            return True
-        if os.path.getmtime(src) > os.path.getmtime(dst):
-            return True
-    return False
-
-
-def _usb_folder_outdated(src_dir: str, dst_dir: str) -> bool:
-    """Return True if any file under src_dir is missing or newer than its USB copy."""
-    for dirpath, _dirnames, filenames in os.walk(src_dir):
-        rel = os.path.relpath(dirpath, src_dir)
-        for name in filenames:
-            src_file = os.path.join(dirpath, name)
-            dst_file = os.path.join(dst_dir, rel, name)
-            if not os.path.isfile(dst_file):
-                return True
-            if os.path.getmtime(src_file) > os.path.getmtime(dst_file):
-                return True
-    return False
-
-
-def _sync_folder_to_usb(folder_name: str) -> None:
-    """Copy or update a repo-root folder to /mnt/usb, skipping macOS metadata."""
-    src = os.path.join(repo_root, folder_name)
-    dst = os.path.join("/mnt/usb", folder_name)
-    if not os.path.isdir(src):
-        logging.warning("USB folder sync: source missing at %s, skipping", src)
-        return
-    try:
-        if not os.path.isdir(dst):
-            shutil.copytree(src, dst, ignore=_ignore_app_metadata_for_usb)
-            logging.info("USB folder sync: copied '%s' to USB", folder_name)
-        elif _usb_folder_outdated(src, dst):
-            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_ignore_app_metadata_for_usb)
-            logging.info("USB folder sync: updated '%s' on USB", folder_name)
-    except Exception as exc:
-        logging.warning("USB folder sync: failed for '%s': %s", folder_name, exc)
-
-
-_dng_usb_lock = threading.Lock()
-
-
-def _sync_dng_tool_to_usb(usb_root: str = "/mnt/usb") -> None:
-    """Refresh only the four portable apps, whether or not a host is paired."""
-    folder = "Filmkorn DNG Tool"
-    src = os.path.join(repo_root, "host-computer", "helper", "tools", folder)
-    files = [
-        "Filmkorn DNG Tool.app/Contents/CodeResources",  # Stapled Apple notarization ticket
-        "Filmkorn DNG Tool.app/Contents/Info.plist",
-        "Filmkorn DNG Tool.app/Contents/MacOS/FilmkornDNG",
-        "Filmkorn DNG Tool.app/Contents/Resources/FilmkornDNG.icns",
-        "Filmkorn DNG Tool.app/Contents/_CodeSignature/CodeResources",
-        "Filmkorn DNG Tool (Windows x64).exe",
-        "Filmkorn DNG Tool (Windows x86).exe",
-        "Filmkorn DNG Tool (Windows ARM64).exe",
-    ]
-    # Startup and the ready screen can notice the same drive at once.
-    with _dng_usb_lock:
-        if not os.path.ismount(usb_root):
-            return
-        dst = os.path.join(usb_root, folder)
-        try:
-            if os.path.islink(dst):
-                logging.warning("DNG Tool: skipping USB symlink %s", dst)
-                return
-            for name in files:
-                path = os.path.join(src, name)
-                if not os.path.isfile(path) or os.path.islink(path):
-                    logging.warning("DNG Tool: missing portable file %s, skipping update", path)
-                    return
-            # exFAT timestamps can differ from Git checkout times. Compare contents
-            # and finish transferring the new files before replacing existing ones.
-            result = subprocess.run(
-                ["rsync", "--checksum", "--delay-updates", "--files-from=-", src + "/", folder + "/"],
-                cwd=usb_root, input="\n".join(files) + "\n", text=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30,
-            )
-            if result.returncode:
-                logging.warning("DNG Tool: USB copy failed (%s): %s", result.returncode, result.stderr.strip())
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            logging.warning("DNG Tool: USB copy failed: %s", exc)
-
-
-def _ensure_install_bundle_on_usb() -> None:
-    """Keep Pair Filmkorn-Scanner (Mac).app on USB up to date.
-
-    Seeds the full bundle when unpaired and the bundle is missing.
-    Always refreshes install scripts when the USB copy is outdated, even when paired.
-    """
-    if not os.path.ismount("/mnt/usb"):
-        return
-    usb_root = "/mnt/usb"
-    host = os.path.join(repo_root, "host-computer")
-    app_name = "Pair Filmkorn-Scanner (Mac).app"
-    app_src = os.path.join(repo_root, "host-computer", "helper", app_name)
-    app_dest = os.path.join(usb_root, app_name)
-    install_res = os.path.join(app_dest, "Contents", "Resources", "install")
-    install_cmd = os.path.join(install_res, "install_remote_scanning.command")
-    helper_dest = os.path.join(install_res, "helper")
-    bundle_files = [
-        (os.path.join(host, "install_remote_scanning.sh"), install_res),
-        (os.path.join(host, "install_remote_scanning.command"), install_res),
-        (os.path.join(host, "helper", "pair.sh"), helper_dest),
-        (os.path.join(host, "helper", "set_scan_destination.sh"), helper_dest),
-        (os.path.join(host, "helper", "unpair.sh"), helper_dest),
-    ]
-    try:
-        if not os.path.isdir(app_src):
-            logging.warning(
-                "USB install bundle: app source missing at %s, skipping",
-                app_src,
-            )
-            return
-        for src, _ in bundle_files:
-            if not os.path.isfile(src):
-                logging.warning(
-                    "USB install bundle: script missing at %s, skipping",
-                    src,
-                )
-                return
-        # Only seed a brand-new bundle when unpaired; updating existing scripts is always fine.
-        need_app = not _is_paired() and not os.path.isdir(app_dest)
-        need_install = os.path.isdir(app_dest) and (
-            not os.path.isfile(install_cmd) or _usb_install_scripts_outdated(bundle_files)
-        )
-        if not need_app and not need_install:
-            return
-        if need_app:
-            shutil.copytree(
-                app_src,
-                app_dest,
-                ignore=_ignore_app_metadata_for_usb,
-            )
-            logging.info("USB install bundle: copied app to %s", app_dest)
-        if need_install:
-            os.makedirs(helper_dest, exist_ok=True)
-            for src, dstdir in bundle_files:
-                shutil.copy2(src, dstdir)
-                logging.debug("USB install bundle: copied %s -> %s", src, dstdir)
-            if os.path.isfile(install_cmd):
-                try:
-                    os.sync()
-                except OSError:
-                    pass
-                logging.info(
-                    "USB install bundle: %s %s",
-                    app_name,
-                    "copied" if need_app else "scripts updated",
-                )
-            else:
-                logging.warning(
-                    "USB install bundle: install scripts copied but %s missing",
-                    install_cmd,
-                )
-    except Exception as exc:
-        logging.warning("Failed to install bundle on USB: %s", exc)
-
-
 def _find_usb_disk_name() -> Optional[str]:
     result = subprocess.run(
         ["lsblk", "-nr", "-o", "NAME,TYPE,RM,TRAN"],
@@ -4665,7 +4495,7 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
       - 1 => HDD / local USB (exFAT) target
       - 0 => Net / remote target
     """
-    global target_mode, target_validation_error, target_validation_failures, menu_mode, storage_location
+    global target_mode, target_validation_error, target_validation_failures, menu_mode, storage_location, idle_since
     global current_screen, pending_overlay, overlay_ready, preview_started
     # Use parameter value, but update global when we change it (e.g., GPIO5 mode)
     storage_location = storage_location_param
@@ -4688,7 +4518,7 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
             if storage_location == 1 and not menu_mode:
                 show_screen("ready-to-scan-local")
         if target_conf == LSYNCD_CONF_LOCAL:
-            _sync_dng_tool_to_usb()
+            sync_usb_resources(_is_paired(), force=True)
         if target_conf == LSYNCD_CONF_NET:
             user_and_host = _read_user_and_host()
             host = user_and_host.split("@", 1)[-1] if user_and_host else None
@@ -5275,15 +5105,8 @@ def setup():
     # When storage_location==1 and USB not mounted, this blocks until user plugs USB.
     switch_lsyncd_config(storage_location)
 
-    # Local mode already copied the DNG Tool when selecting the drive.
-    # Also offer it on a drive present at startup when scanning over the network.
-    # Run after switch_lsyncd_config so we see USB once it has been waited for.
-    if os.path.ismount("/mnt/usb"):
-        _ensure_install_bundle_on_usb()
-        if storage_location != 1:
-            _sync_dng_tool_to_usb()
-        _sync_folder_to_usb("Davinci Resolve Assets")
-        _sync_folder_to_usb("3D-printable Parts")
+    if storage_location != 1:
+        sync_usb_resources(_is_paired())
     # ---- Make sure we only run once, to avoid horrible crashes ¯\_(ツ)_/¯ 
     PID_FILE_PATH = "/tmp/scanner.pid"
     # log a pid
@@ -5673,6 +5496,7 @@ if __name__ == '__main__':
 
     try:
         last_disk_check = 0.0
+        last_usb_check = 0.0
         last_resolution_check = 0.0
         while True:
             now = time.monotonic()
@@ -5717,6 +5541,9 @@ if __name__ == '__main__':
                     idle_since = None
                     time.sleep(0.1)
                     continue
+            if not state.scanning and not shutting_down and now - last_usb_check >= 2.0:
+                last_usb_check = now
+                sync_usb_resources(_is_paired())
             loop()
             if not no_camera:
                 if state.continue_dir and state.warmup_needed and shutter_speed is not None:

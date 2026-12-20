@@ -1,0 +1,111 @@
+"""Use temporary drives and the same files that go into the scanner image."""
+
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import usb_resources as usb
+
+
+class Resources(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.drive = Path(temp.name) / "usb"
+        self.drive.mkdir()
+        self.pkg = self.drive / usb.MAC / "Filmkorn Decoder Installer.pkg"
+        self.msi = self.drive / usb.WINDOWS / "Filmkorn Decoder Installer.msi"
+
+    def test_wait_for_drive_and_switch_back(self):
+        hardware = ("RPi", "RPi.GPIO", "smbus2", "picamera2", "libcamera")
+        with patch.dict(sys.modules, {name: MagicMock() for name in hardware}):
+            import scanner
+        mounted = False
+
+        def insert_drive(_seconds):
+            nonlocal mounted
+            mounted = True
+
+        refresh = MagicMock()
+        with patch.multiple(scanner, storage_location=1, idle_since=None, sleep=insert_drive,
+                            shutting_down=False, sleep_mode=False, menu_mode=False,
+                            _poll_sleep_button=MagicMock(), show_screen=MagicMock(),
+                            _atomic_symlink=MagicMock(), sync_usb_resources=refresh,
+                            _is_paired=lambda: True), patch.object(os.path, "ismount", lambda _: mounted), \
+                patch.object(scanner.subprocess, "run") as run:
+            scanner.switch_lsyncd_config(1)
+            refresh.assert_called_once_with(True, force=True)
+            self.assertTrue(run.called)
+            scanner.switch_lsyncd_config(1)
+            self.assertEqual(refresh.call_count, 2)
+
+    def test_paired_drive_and_ota(self):
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
+        self.assertFalse((self.drive / usb.MAC / usb.PAIR).exists())
+        self.assertFalse((self.drive / "Davinci Resolve Assets").exists())
+        self.assertEqual(len(list((self.drive / usb.WINDOWS).glob("*.exe"))), 3)
+        self.assertTrue((self.drive / usb.MAC / "Filmkorn DNG Tool.app/Contents/CodeResources").is_file())
+        self.assertTrue(list((self.drive / usb.PARTS).rglob("*.stl")))
+        expected = {p: p.read_bytes() for p in (self.pkg, self.msi)}
+        for path, data in expected.items():
+            self.assertGreater(len(data), 100000)
+            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            os.utime(path, (2000000000, 2000000000))
+        extra = self.msi.parent / "My installer.msi"
+        extra.write_bytes(b"keep")
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
+        for path, data in expected.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(extra.read_bytes(), b"keep")
+        with patch.object(usb.os, "replace", side_effect=AssertionError("unnecessary copy")):
+            self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
+
+    def test_unpaired_first_connection(self):
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, False))
+        app = self.drive / usb.MAC / usb.PAIR / "Contents"
+        self.assertTrue(os.access(app / "MacOS/InstallRemoteScanning", os.X_OK))
+        self.assertTrue(os.access(app / "Resources/install/install_remote_scanning.command", os.X_OK))
+        self.assertTrue((app / "Resources/install/helper/pair.sh").is_file())
+        self.assertFalse((app.parent / "Icon\r").exists())
+
+    def test_cleanup_respects_edits_and_symlinks(self):
+        folder = Path("Davinci Resolve Assets/Node Trees")
+        first = self.drive / folder
+        first.mkdir(parents=True)
+        for name in ("old", "modified", "mine"):
+            (first / name).write_text(name)
+        digest = usb._digest(first / "old")
+        (first / "link").symlink_to(first / "old")
+        usb._remove_legacy(self.drive, [(folder / name, digest) for name in ("link", "modified", "old")])
+        self.assertEqual(sorted(p.name for p in first.iterdir()), ["link", "mine", "modified"])
+        target = self.drive.parent / "outside"
+        target.mkdir()
+        (target / "old").write_text("old")
+        (self.drive / "shortcut").symlink_to(target)
+        usb._remove_legacy(self.drive, [(Path("shortcut/old"), digest)])
+        self.assertTrue((target / "old").exists())
+
+    def test_failed_upgrade_keeps_previous_file(self):
+        self.pkg.parent.mkdir(parents=True)
+        self.pkg.write_bytes(b"previous")
+        with patch.object(shutil, "copyfileobj", side_effect=OSError("full drive")):
+            with self.assertRaises(OSError):
+                usb._install(Path(__file__), self.pkg)
+        self.assertEqual(self.pkg.read_bytes(), b"previous")
+        self.assertEqual(list(self.pkg.parent.iterdir()), [self.pkg])
+
+    def test_migrate_old_tools_without_deleting_personal_files(self):
+        old = self.drive / usb.DNG
+        shutil.copytree(usb.ROOT / "host-computer/helper/tools" / usb.DNG, old)
+        (old / "personal").write_text("keep")
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
+        self.assertEqual([p.name for p in old.iterdir() if not p.name.startswith(".")], ["personal"])
+
+
+if __name__ == "__main__":
+    unittest.main()

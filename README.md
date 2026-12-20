@@ -11,6 +11,10 @@ Yes, it is. Now anyone can build a scanner that digitizes their films gently and
 
 *(Click to play on Youtube)*
 
+## Software on the scan drive
+
+Open **Filmkorn → macOS** or **Filmkorn → Windows** for the [Decoder installer](https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.0.0) and DNG Tool. The scanner refreshes both when you connect the drive. The 3D models are in **3D-printable Parts**.
+
 ## Filmkorn DNG Tool
 
 Scanned with firmware 1.0.0 or earlier? Use the [DNG Tool](host-computer/dng-tool/) to correct the color tags before importing your scans into DaVinci Resolve.
