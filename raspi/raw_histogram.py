@@ -162,12 +162,13 @@ def _draw_meter_outline(rgb, width, height):
     left, top, right, bottom = inset_bounds(width, height)
     left, right = round(left * w / width), round(right * w / width)
     top, bottom = round(top * h / height), round(bottom * h / height)
-    # Keep both strokes outside the metered pixels, visible on light and dark film.
-    for offset, colour in ((2, 0), (1, 255)):
+    # Blend black and white at 25% just outside the metered cells.
+    for offset, tint in ((2, 0), (1, 63)):
         x0, x1 = left - offset, right + offset - 1
         y0, y1 = top - offset, bottom + offset - 1
-        rgb[y0, x0:x1 + 1] = rgb[y1, x0:x1 + 1] = colour
-        rgb[y0:y1 + 1, x0] = rgb[y0:y1 + 1, x1] = colour
+        for edge in (rgb[y0, x0:x1 + 1], rgb[y1, x0:x1 + 1],
+                     rgb[y0 + 1:y1, x0], rgb[y0 + 1:y1, x1]):
+            edge[:] = edge - (edge >> 2) + tint
 
 
 _linear = (np.maximum(0, np.arange(WHITE_LEVEL + 1, dtype=np.float32) - BLACK_LEVEL)

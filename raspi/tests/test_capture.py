@@ -41,6 +41,7 @@ class Capture(unittest.TestCase):
             preview_zoom=0, raw_preview=None, current_screen=None, ssh_subprocess=None,
             awb_stored_idx=scanner.AWB_ON, awb_selected=0, awb_mode=False,
             AWB_FILE=str(self.path.parent / ".awb_mode"),
+            EXPOSURE_LOCK_FILE=str(self.path.parent / ".exposure_lock"),
             preview_started=True, overlay_ready=True, default_scaler_crop=None,
             pending_overlay=None, preview_size=(640, 480),
             _check_pairing_file_mtimes=MagicMock(), tell_arduino=MagicMock(),
@@ -380,6 +381,56 @@ class Capture(unittest.TestCase):
         self.assertNotEqual(self.controls["ExposureTime"], locked)
         self.camera.set_overlay.assert_called_with(None)
 
+    def test_confirmed_exposure_survives_restart_until_manual_reset(self):
+        cmd = scanner.Command
+        locked = self.lock_exposure()
+        scanner.state = scanner.State()
+        scanner.shutter_speed = scanner.last_shutter_value = None
+        scanner.preview_zoom = 0
+        scanner.raw_preview = None
+        self.controls.clear()
+        self.send(cmd.SET_INITVALUES, 506)
+        self.assertEqual(self.controls["ExposureTime"], locked)
+        self.assertEqual(scanner.last_shutter_value, locked)
+        self.assertEqual(scanner.state.locked_pot, 502)
+        self.assertTrue(scanner.state.gate_empty)
+        self.send(cmd.LAMP_ON)
+        self.assertEqual(scanner.raw_preview.shutter, locked)
+        self.send(cmd.TOGGLE_EXPOSURE, 504)
+        self.assertFalse(Path(scanner.EXPOSURE_LOCK_FILE).exists())
+        manual = scanner.shutter_speed
+        scanner.shutter_speed = None
+        self.send(cmd.SET_INITVALUES, 504)
+        self.assertEqual(scanner.shutter_speed, manual)
+        self.assertNotEqual(manual, locked)
+        self.assertIsNone(scanner.state.locked_pot)
+
+    def test_wake_restores_lock_before_sensor_reply_and_respects_knob_movement(self):
+        cmd = scanner.Command
+        locked = self.lock_exposure()
+        with patch.object(scanner, "sleep_mode", False), patch.object(scanner.subprocess, "run"):
+            scanner._enter_sleep_mode()
+        self.send(cmd.SET_EXP, 530)
+        self.send(cmd.SET_INITVALUES, 530)
+        self.assertTrue(scanner.state.gate_empty)
+        scanner.show_screen.assert_called_with("insert-film")
+        for pot in (530, 501, 530, 531):
+            self.send(cmd.IDLE, pot, 1)
+            self.assertEqual(scanner.shutter_speed, locked)
+        self.send(cmd.IDLE, 530, 1)
+        self.assertIsNone(scanner.state.locked_pot)
+        self.assertNotEqual(scanner.shutter_speed, locked)
+        self.assertFalse(Path(scanner.EXPOSURE_LOCK_FILE).exists())
+
+    def test_invalid_exposure_lock_uses_manual_setting(self):
+        for data in (b"12500", b"299 500", b"500001 500", b"12500 -1", b"12500 1024", b"\xff"):
+            with self.subTest(data=data), self.assertLogs(level="WARNING"):
+                Path(scanner.EXPOSURE_LOCK_FILE).write_bytes(data)
+                scanner.shutter_speed = None
+                self.send(scanner.Command.SET_INITVALUES, 0)
+                self.assertEqual(scanner.shutter_speed, 300)
+                self.assertIsNone(scanner.state.locked_pot)
+
     def test_padlock_clear_of_logo_and_hidden_in_manual(self):
         logo = ROOT / "raspi/controller-screens/logo.png"
         with Image.open(logo) as image:
@@ -425,6 +476,7 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.controls["ExposureTime"], manual)
         self.assertFalse(scanner.raw_preview.metering)
         self.assertIsNone(scanner.state.calibration)
+        self.assertFalse(Path(scanner.EXPOSURE_LOCK_FILE).exists())
 
     def test_clipping_on_confirmation_requires_another_measurement(self):
         cmd = scanner.Command
@@ -759,8 +811,8 @@ class Capture(unittest.TestCase):
             expected = main[0, 0, :3].copy()
             np.testing.assert_array_equal(expected, [255, 188, 0])
             self.assertTrue((main[120:360, 160:480, :3] == expected).all())
-            self.assertTrue((main[119, 160:480, :3] == 255).all())
-            self.assertTrue((main[360, 160:480, :3] == 255).all())
+            for row in (119, 360):
+                self.assertTrue((main[row, 160:480, :3] == [255, 204, 63]).all())
             self.assertTrue((main[422:, 420:640, :3] != expected).any())
             scanner.state.set_raws_path = MagicMock()
             self.send(scanner.Command.START_SCAN)
@@ -851,11 +903,12 @@ class Histogram(unittest.TestCase):
                 y, x = np.divmod(rows, width // 2)
                 inside = (2*x >= left) & (2*x < right) & (y >= top) & (y < bottom)
                 self.assertTrue((rgb[inside] == 127).all())
-                # The white stroke touches the first and last metered cells on every side.
+                # The faint inner stroke borders the metered cells on all four sides.
                 for axis in (0, 1):
                     for step in (-1, 1):
                         edge = np.roll(inside, step, axis) & ~inside
-                        self.assertTrue((rgb[edge] == 255).all())
+                        self.assertTrue((rgb[edge] == 159).all())
+                        self.assertTrue((rgb[np.roll(edge, step, axis)] == 96).all())
 
     def test_warning_sides_and_exposure_direction(self):
         counts = np.zeros((3, 128))

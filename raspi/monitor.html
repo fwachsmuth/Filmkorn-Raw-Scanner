@@ -50,7 +50,7 @@
   }
 </style>
 <main>
-  <header><strong>Filmkorn <span>Monitor</span></strong><output class="waiting">Connecting…</output></header>
+  <header><div><strong>Filmkorn</strong> <span>Monitor</span></div><output class="waiting">Connecting…</output></header>
   <section aria-label="Scanner display"><img id="jpeg" alt=""><img id="png" alt=""></section>
   <div id="panel" role="group" aria-label="Scanner controls" hidden>
     <button data-key="lamp" title="Lamp · Hold for auto exposure"><svg viewBox="0 0 40 40"><path fill="currentColor" d="M14 26a10 10 0 1 1 12 0l-2 6h-8z"/><path stroke="currentColor" stroke-width="2" d="M16 35h8m-6 3h4M20 5V0M11 8 8 3m-2 11-5-3m4 10H0m29-13 3-5m2 11 5-3m-4 10h5"/></svg><span>Lamp</span></button>
@@ -250,8 +250,9 @@ function updatePanel(view) {
   ticket = view.ticket;
   lastView = performance.now();
   panel.hidden = hint.hidden = !ticket;
+  document.querySelector('header strong').textContent = ticket ? 'Filmkorn Scanner' : 'Filmkorn';
   document.querySelector('header span').textContent = ticket ? 'Remote' : 'Monitor';
-  document.title = ticket ? 'Filmkorn · Remote' : 'Filmkorn · Monitor';
+  document.title = ticket ? 'Filmkorn Scanner Remote' : 'Filmkorn · Monitor';
   if (!ticket) return;
   const menu = mode === 'Menu';
   if (menu) advanceMenu();
@@ -274,7 +275,7 @@ function updatePanel(view) {
   hint.textContent = menu ? (view.localOnly ? 'Confirm this action on the scanner.' : 'Use the arrows to navigate.')
     : mode === 'Scanning' ? 'Press Stop to finish the scan.'
     : run ? 'To stop, tap the highlighted button again or press Stop.'
-    : 'Tap ◀◀ or ▶▶ to run. Hold Stop for settings or Lamp for auto exposure.';
+    : 'Hold Stop for settings or Lamp for auto exposure.';
 }
 function statusText(text, waiting) {
   statusLine.textContent = text;

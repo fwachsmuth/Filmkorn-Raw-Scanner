@@ -77,6 +77,7 @@ MCU_HEX_HASH_CACHE_ENABLED = True  # Enable/disable .mcu_hex_hash caching to ski
 
 SHUTTER_SPEED_RANGE = 300, 500_000  # 300µs to 0.5s. This defines the range of the exposure potentiometer
 EXPOSURE_VAL_FACTOR = math.log(SHUTTER_SPEED_RANGE[1] / SHUTTER_SPEED_RANGE[0]) / 1024
+EXPOSURE_LOCK_FILE = os.path.join(os.path.dirname(__file__), ".exposure_lock")
 
 storage_location = None
 current_screen = None
@@ -2754,8 +2755,11 @@ def _unpair_confirm(_args=None):
         except Exception as exc:
             logging.exception("unpair: failed to run script: %s", exc)
     
+    if state.locked_pot is not None:
+        _return_to_manual([state.locked_pot & 255, state.locked_pot >> 8])
     # Delete all preference dotfiles
     preference_files = [
+        EXPOSURE_LOCK_FILE,
         AWB_FILE,           # .awb_mode
         TARGET_FILE,        # .scan_target_mode
         MCU_HEX_HASH_FILE,  # .mcu_hex_hash
@@ -4807,9 +4811,11 @@ def set_init_values(arg_bytes):
         logging.info("board_rev: requesting revision and remote support")
         tell_arduino(Command.TELL_BOARD_REV)
 
-    if not state.scanning:
-        _film_sensor(arg_bytes[2] == 0)
-    if not set_exposure(arg_bytes):
+    if state.scanning:
+        return
+    _film_sensor(arg_bytes[2] == 0)
+    # A pot sample may already have restored the lock before this reply.
+    if state.locked_pot is None and not set_exposure(arg_bytes):
         return
     if preview_zoom:
         return
@@ -5166,8 +5172,42 @@ def _end_calibration(*, failed=False):
         state.exposure_notice_until = time.monotonic() + 3
 
 
+def _load_exposure_lock():
+    try:
+        with open(EXPOSURE_LOCK_FILE, encoding="ascii") as f:
+            speed, pot = map(int, f.read().split())
+        if not (SHUTTER_SPEED_RANGE[0] <= speed <= SHUTTER_SPEED_RANGE[1] and 0 <= pot <= 1023):
+            raise ValueError("shutter or knob position out of range")
+        return speed, pot
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        logging.warning("Ignoring saved exposure lock: %s", exc)
+        return None
+
+
+def _save_exposure_lock(speed, pot):
+    # Publish both values together, only after the camera confirms the measurement.
+    temp = EXPOSURE_LOCK_FILE + ".tmp"
+    try:
+        with open(temp, "w", encoding="ascii") as f:
+            f.write(f"{speed} {pot}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, EXPOSURE_LOCK_FILE)
+    except OSError as exc:
+        logging.warning("Could not save exposure lock: %s", exc)
+
+
 def _return_to_manual(arg_bytes):
     global raw_preview
+    if state.locked_pot is not None:
+        try:
+            os.remove(EXPOSURE_LOCK_FILE)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logging.warning("Could not clear saved exposure lock: %s", exc)
     state.locked_pot = None
     state.pot_movement = 0
     state.calibration = None
@@ -5210,6 +5250,7 @@ def _advance_calibration(pot):
     shutter_speed = preview.shutter
     state.locked_pot = pot
     state.pot_movement = 0
+    _save_exposure_lock(shutter_speed, pot)
     _end_calibration()
     update_shutter_overlay(shutter_speed)
     logging.info("Locked exposure at %d µs, pot %d", shutter_speed, pot)
@@ -5255,13 +5296,20 @@ def set_exposure(arg_bytes):
         logging.warning("Ignoring invalid exposure pot value %d", exposure_val)
         return False
 
-    speed = int(math.exp(exposure_val * EXPOSURE_VAL_FACTOR) * SHUTTER_SPEED_RANGE[0])
+    saved = _load_exposure_lock() if shutter_speed is None else None
+    if saved:
+        speed, state.locked_pot = saved
+        logging.info("Restored exposure lock at %d µs, pot %d", speed, state.locked_pot)
+    else:
+        speed = int(math.exp(exposure_val * EXPOSURE_VAL_FACTOR) * SHUTTER_SPEED_RANGE[0])
     if speed != shutter_speed:
         _discard_flat()
     shutter_speed = speed
     if preview_zoom <= 1 and not state.calibration:
         _apply_exposure()
     update_shutter_overlay(shutter_speed)
+    if saved and preview_zoom == 1 and current_screen is None:
+        _show_preview_shutter()
     logging.info("Shutter speed %d µs", shutter_speed)
     return True
 

@@ -14,6 +14,8 @@ __pycache__/
 .user_and_host
 .host_path
 .capture_latency
+.exposure_lock
+.exposure_lock.tmp
 .locale
 .motor_calibration
 .awb_mode
