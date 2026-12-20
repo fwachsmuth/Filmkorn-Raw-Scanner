@@ -14,7 +14,7 @@
 │ - configures raspi keys              │          ┌────────────────────────────────┐
 │ - ensures destination path is set    ├─────────►│ pairing/update-destination.sh  │
 └──────────────────────────────────────┘  calls   │ (via pair.sh)                  │
-                   │                              │ - creates lsyncd-to-host.conf  │
+                   │                              │ - writes .user_and_host        │
                    │ if no scan                   │ - writes .scan_destination     │
                    │ destination                  │ - validates host/path/rsync    │
                    │ defined yet                  └────────────────────────────────┘
@@ -23,7 +23,7 @@
 ┌──────────────────────────────────────┐          ┌────────────────────────────────┐
 │ helper/set_scan_destination.sh       │          │ pairing/update-destination.sh  │
 │ - updates local .scan_destination    ├─────────►│ (via set_scan_destination.sh)  │
-│ - calls update-destination           │  calls   │ - creates lsyncd-to-host.conf  │
+│ - calls update-destination           │  calls   │ - writes .user_and_host        │
 └──────────────────────────────────────┘          │ - writes .scan_destination     │
                                                   │ - validates host/path/rsync    │
                                                   └────────────────────────────────┘

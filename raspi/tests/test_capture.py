@@ -80,6 +80,30 @@ class Capture(unittest.TestCase):
         self.assertIsNotNone(scanner.state.flat_capture)
         scanner.state.flat_capture.after = 0
 
+    def test_host_scan_requires_wired_sync_and_leaves_wifi_alone(self):
+        state = scanner.state
+        with patch.multiple(scanner, storage_location=0, shutter_speed=10000,
+                            _is_paired=MagicMock(return_value=True), ethernet_sync_ready=False,
+                            _is_ethernet_up=MagicMock(return_value=True),
+                            _show_ethernet_warning=MagicMock(), say_ready=MagicMock(),
+                            RAW_DIRS_PATH=str(self.path.parent) + "/"), \
+                patch.object(scanner.subprocess, "run") as run:
+            with self.assertLogs(level="WARNING"):
+                state.start_scan()
+            self.assertFalse(state.scanning)
+            scanner.tell_arduino.assert_called_with(scanner.Command.SCAN_REJECTED)
+            scanner.ethernet_sync_ready = True
+            scanner._is_ethernet_up.return_value = False
+            with self.assertLogs(level="WARNING"):
+                state.start_scan()
+            self.assertFalse(state.scanning)
+            scanner._is_ethernet_up.return_value = True
+            with patch.object(state, "set_raws_path"):
+                state.start_scan()
+            self.assertTrue(state.scanning)
+            state.stop_scan()
+            self.assertFalse(any("nmcli" in c.args[0] for c in run.call_args_list))
+
     def test_monitor_hides_pairing_and_skips_transport_frames(self):
         overlay = np.zeros((480, 640, 4), dtype="u1")
         with patch.object(scanner, "pairing_mode", True):

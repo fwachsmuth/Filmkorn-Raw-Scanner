@@ -33,6 +33,7 @@ from datetime import datetime
 from raw_histogram import ExposureCalibration, RawPreview
 from usb_resources import sync_usb_resources
 import monitor
+import ethernet
 
 display = monitor.Monitor()
 
@@ -61,9 +62,10 @@ UC_POWER_GPIO = 16  # GPIO16 (physical pin 36) enables µC power switch on the c
 UC_POWER_BOOT_DELAY_S = 0.5  # allow the ATmega328P to boot before first I2C transaction
 
 # lsyncd config switching
+ethernet_sync_ready = False
 LSYNCD_DIR = "/home/pi/Filmkorn-Raw-Scanner/raspi"
 LSYNCD_ACTIVE_CONF = os.path.join(LSYNCD_DIR, "lsyncd.active.conf")
-LSYNCD_CONF_NET = os.path.join(LSYNCD_DIR, "lsyncd-to-host.conf")
+LSYNCD_CONF_NET = os.path.join(LSYNCD_DIR, "lsyncd-ethernet.conf")
 LSYNCD_CONF_LOCAL = os.path.join(LSYNCD_DIR, "lsyncd-local-hd.conf")
 
 DISK_SPACE_WAIT_THRESHOLD = 200_000_000  # 200 MB
@@ -578,15 +580,11 @@ class State:
             tell_arduino(Command.SCAN_REJECTED)
             return
 
-        # Check ethernet before scanning to host (storage_location == 0)
-        # WiFi must not be used for file sync
-        if storage_location == 0:
-            _wifi_radio_off()
-            if not _is_ethernet_up():
-                logging.warning("start_scan: blocked - ethernet is down for host scanning")
-                _show_ethernet_warning()
-                _wifi_radio_on()
-                return
+        if storage_location == 0 and (not _is_ethernet_up() or not ethernet_sync_ready):
+            logging.warning("start_scan: Ethernet sync is unavailable")
+            tell_arduino(Command.SCAN_REJECTED)
+            _show_ethernet_warning()
+            return
 
         self.raw_count = 1  # Reserve frame zero even when there is no reference.
         self.gate_empty = False
@@ -625,8 +623,6 @@ class State:
         self.scanning = False
         _scan_idle_since = None
         logging.info("Scanning stopped")
-        if storage_location == 0:
-            _wifi_radio_on()
         set_lamp_off()
         tell_arduino(Command.TELL_LOADSTATE)
         try:
@@ -1912,8 +1908,6 @@ def _enter_target_mode():
     global target_mode, target_selected, target_stored_idx
     logging.info("target: entering target selection menu")
     target_mode = True
-    # Turn WiFi off so host connectivity uses eth0 only (avoids asymmetric routing)
-    _wifi_radio_off()
     # Load and cache the stored setting once when entering menu
     target_stored_idx = _load_target_setting()
     target_selected = target_stored_idx
@@ -1953,8 +1947,8 @@ def _validate_host_target() -> list:
     user_and_host = _read_user_and_host()
     scan_destination = _read_scan_destination()
     
-    if not user_and_host:
-        logging.warning("target: no host configured for validation")
+    if not user_and_host or not scan_destination:
+        logging.warning("target: missing host or scan destination")
         failures.append("config")
         return failures
     
@@ -1963,10 +1957,14 @@ def _validate_host_target() -> list:
         failures.append("config")
         return failures
     
-    # Test 1: Ping (via eth0 only - sync must use ethernet, not WiFi)
+    try:
+        address = ethernet.resolve(host)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        logging.warning("target: Ethernet lookup failed for %s: %s", host, error)
+        return ["ping"]
     logging.info("target: validating ping to %s via eth0", host)
     ping_result = subprocess.run(
-        ["ping", "-c", "1", "-W", "2", "-I", "eth0", host],
+        ["ping", "-c", "1", "-W", "2", "-I", "eth0", address],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -1976,39 +1974,12 @@ def _validate_host_target() -> list:
         return failures  # No point testing further if ping fails
     logging.info("target: ping to %s via eth0 OK", host)
     
-    # Test 2: SSH + Write (combined)
-    if scan_destination:
-        logging.info("target: validating write to %s:%s", user_and_host, scan_destination)
-        probe_path = os.path.join(scan_destination, ".filmkorn_write_test")
-        quoted_probe = shlex.quote(probe_path)
-        remote_cmd = f"touch {quoted_probe} && rm -f {quoted_probe}"
-        result = subprocess.run(
-            [
-                "ssh",
-                "-i",
-                "/home/pi/.ssh/id_filmkorn-scanner_ed25519",
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=5",
-                "-o", "BindInterface=eth0",
-                user_and_host,
-                remote_cmd,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        if result.returncode != 0:
-            stderr = result.stderr.strip()
-            logging.warning("target: ssh/write test failed: %s", stderr)
-            # Try to distinguish between SSH connection failure and write failure
-            # If we can't connect via SSH, mark as "ssh" failure
-            # If we can connect but can't write, mark as "write" failure
-            if "Connection" in stderr or "Could not resolve" in stderr or "Permission denied" in stderr:
-                failures.append("ssh")
-            else:
-                failures.append("write")
-    
-    return failures
+    logging.info("target: validating write to %s:%s", user_and_host, scan_destination)
+    result = _probe_remote_path(user_and_host, scan_destination)
+    if result.returncode:
+        logging.warning("target: ssh/write test failed: %s", result.stderr.strip())
+        return ["ssh" if result.returncode == 255 else "write"]
+    return []
 
 def _show_target_validation_error():
     """Show error screen with specific failed tests."""
@@ -2087,7 +2058,6 @@ def _target_confirm(_args=None):
     target_mode = False
     target_validation_error = False
     target_validation_failures = []
-    _wifi_radio_on()
     try:
         tell_arduino(Command.TARGET_EXIT)
     except Exception as exc:
@@ -2140,7 +2110,6 @@ def _target_cancel(_args=None):
     target_mode = False
     target_validation_error = False
     target_validation_failures = []
-    _wifi_radio_on()
     try:
         tell_arduino(Command.TARGET_EXIT)
     except Exception as exc:
@@ -3149,20 +3118,8 @@ def _is_ethernet_up() -> bool:
         return False
 
 
-def _wifi_radio_off():
-    """Turn WiFi radio off (avoids asymmetric routing when using eth0 for host sync)."""
-    try:
-        subprocess.run(
-            ["nmcli", "radio", "wifi", "off"],
-            capture_output=True, text=True, timeout=5, check=False
-        )
-        logging.info("wifi: radio turned off")
-    except Exception as e:
-        logging.warning("wifi: failed to turn radio off: %s", e)
-
-
 def _wifi_radio_on():
-    """Turn WiFi radio on (e.g. after host target/scan or at scanner start)."""
+    """Enable Wi-Fi at startup."""
     try:
         subprocess.run(
             ["nmcli", "radio", "wifi", "on"],
@@ -4652,32 +4609,18 @@ def _find_usb_disk_name() -> Optional[str]:
             return name
     return None
 
-def _can_write_remote_path(user_and_host: str, scan_destination: str) -> bool:
-    probe_path = os.path.join(scan_destination, ".filmkorn_write_test")
-    quoted_probe = shlex.quote(probe_path)
-    remote_cmd = f"touch {quoted_probe} && rm -f {quoted_probe}"
-    result = subprocess.run(
+def _probe_remote_path(user_and_host: str, scan_destination: str):
+    directory = shlex.quote(scan_destination)
+    remote_cmd = f'probe=$(mktemp {directory}/.filmkorn.XXXXXXXX) && rm -f "$probe"'
+    return subprocess.run(
         [
-            "ssh",
-            "-i",
-            "/home/pi/.ssh/id_filmkorn-scanner_ed25519",
-            "-o", "BindInterface=eth0",
-            user_and_host,
-            remote_cmd,
+            "ssh", "-i", "/home/pi/.ssh/id_filmkorn-scanner_ed25519",
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+            *ethernet.SSH_OPTIONS, user_and_host, remote_cmd,
         ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        capture_output=True, text=True,
     )
-    logging.info(
-        "lsyncd: remote write probe to %s:%s -> %s",
-        user_and_host,
-        probe_path,
-        result.returncode,
-    )
-    if result.stderr:
-        logging.info("lsyncd: remote write probe stderr: %s", result.stderr.strip())
-    return result.returncode == 0
+
 
 def switch_lsyncd_config(storage_location_param: int) -> None:
     """
@@ -4688,6 +4631,8 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
     """
     global target_mode, target_validation_error, target_validation_failures, menu_mode, storage_location, idle_since
     global current_screen, pending_overlay, overlay_ready, preview_started
+    global ethernet_sync_ready
+    ethernet_sync_ready = False
     # Use parameter value, but update global when we change it (e.g., GPIO5 mode)
     storage_location = storage_location_param
     target_conf = LSYNCD_CONF_LOCAL if storage_location == 1 else LSYNCD_CONF_NET
@@ -4724,13 +4669,10 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
                 # Check if we're in preference mode (not GPIO5 mode)
                 target_setting = _load_target_setting()
                 is_preference_mode = (target_setting != 2)  # 2 = GPIO5 mode
-                
-                # Turn WiFi off so validation uses eth0 only (avoids asymmetric routing)
-                _wifi_radio_off()
 
                 # Run validation tests (same as menu)
                 failures = _validate_host_target()
-                
+
                 if failures:
                     # Host validation failed
                     if is_preference_mode:
@@ -4754,8 +4696,6 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
                         _show_target_validation_error()
                         return  # Don't proceed with lsyncd config
                     else:
-                        # GPIO5 mode: show simple error message; restore WiFi
-                        _wifi_radio_on()
                         logging.warning("lsyncd: host validation failed in GPIO5 mode")
                         error_lines = [
                             _("gpio5.error.title"),
@@ -4789,15 +4729,16 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
                                 return
                             sleep(1)
                         return  # Don't proceed with lsyncd config
-                
-                # Validation passed, turn WiFi back on and proceed with normal lsyncd config
-                _wifi_radio_on()
+
                 logging.info("lsyncd: host validation passed, proceeding with config")
+            else:
+                logging.info("lsyncd: no host paired")
+                return
         _atomic_symlink(target_conf, LSYNCD_ACTIVE_CONF)
         logging.info(f"lsyncd: set active config -> {target_conf}")
         # Requires sudoers rule for pi to restart lsyncd without password.
-        # subprocess.run(["sudo", "systemctl", "daemon-reload"], check=False)
-        subprocess.run(["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"], check=False) # TODO: try reload instead
+        subprocess.run(["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"], check=True)
+        ethernet_sync_ready = target_conf == LSYNCD_CONF_NET
         # Show the appropriate ready screen after config switch completes (only if not in menu mode)
         if not shutting_down and not menu_mode:
             if storage_location == 1:
