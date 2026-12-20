@@ -59,7 +59,7 @@ async function refresh() {
       headers['X-' + kind] = view[kind + 'Id'];
     }
     statusText(view.mode, false);
-    delay = view.mode === 'Preview' ? 200 : 400;
+    delay = view.mode === 'Scanning' ? 160 : view.mode === 'Preview' ? 200 : 400;
   } catch {
     statusText('Disconnected · Retrying…', true);
   } finally { setTimeout(refresh, delay); }

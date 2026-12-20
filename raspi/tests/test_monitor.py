@@ -53,19 +53,35 @@ class MonitorTest(unittest.TestCase):
         request.make_array.assert_not_called()
         with patch.object(monitor.time, "monotonic", return_value=10) as clock:
             self.display.snapshot({})
-            self.display.screen(mode="Scanning")
             self.display.capture(request)
-            clock.return_value = 10.4
+            clock.return_value = 10.1
             self.display.capture(request)
             request.make_array.assert_called_once_with("main")
-            clock.return_value = 10.5
-            self.display.capture(request)
-            self.assertEqual(request.make_array.call_count, 2)
+            self.display.screen(mode="Scanning")
+            for timestamp in (10.1, 10.54, 10.99):
+                clock.return_value = timestamp
+                self.display.capture(request)
+            self.assertEqual(request.make_array.call_count, 4)
             clock.return_value = 12
             self.display.capture(request)
-            self.assertEqual(request.make_array.call_count, 2)
+            self.assertEqual(request.make_array.call_count, 4)
             self.display.screen(mode="Asleep")
             self.assertIsNone(self.display.frame)
+
+    def test_scan_reuses_identical_badges(self):
+        overlay = np.zeros((48, 64, 4), dtype=np.uint8)
+        self.display.screen(overlay, "Scanning")
+        versions = {"png": json.loads(self.display.snapshot({}))["pngId"]}
+        self.display.screen(overlay.copy(), "Scanning")
+        with patch.object(monitor, "_image") as encode:
+            self.assertNotIn("png", json.loads(self.display.snapshot(versions)))
+            encode.assert_not_called()
+        changed = overlay.copy()
+        changed[0, 0, :] = 255
+        self.display.screen(changed, "Scanning")
+        self.assertIn("png", json.loads(self.display.snapshot(versions)))
+        self.display.screen(None, "Scanning")
+        self.assertIsNone(json.loads(self.display.snapshot(versions))["png"])
 
     def test_monitor_failure_does_not_stop_capture(self):
         self.display.screen()

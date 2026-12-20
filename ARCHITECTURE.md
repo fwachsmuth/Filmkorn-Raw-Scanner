@@ -38,7 +38,7 @@ sudo systemctl restart filmkorn-scanner
 echo "http://filmkorn-scanner.local:8777/#$(cat /run/filmkorn-monitor.key)"
 ```
 
-The browser layers the existing menus and badges over a 640 × 480 preview. Pairing codes stay on HDMI. While a viewer is connected, the Pi copies up to five previews per second. During a scan it takes at most two per second, each from a request whose DNG was saved. HTTP threads encode the latest images and skip unchanged layers.
+The browser layers the existing menus and badges over a 640 × 480 preview. Pairing codes stay on HDMI. While a viewer is connected, the Pi copies up to five previews per second during setup. During a scan it offers the preview from each saved film frame. Slow viewers skip to the latest frame. HTTP threads encode the images and reuse unchanged badges.
 
 ### Controller PCB — Hardware Interface
 

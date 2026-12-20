@@ -11,6 +11,7 @@ import secrets
 import threading
 import time
 
+import numpy as np
 from PIL import Image
 
 
@@ -51,7 +52,10 @@ class Monitor:
         now = time.monotonic()
         if now >= self.until or now < self.next_frame or self.mode not in ("Preview", "Scanning"):
             return
-        self.next_frame = now + (0.5 if self.mode == "Scanning" else 0.2)
+        # During scans the DNG writer already selects one stationary frame per shot.
+        # A second timer here would drop alternate frames just above 2 fps.
+        if self.mode == "Preview":
+            self.next_frame = now + 0.2
         try:
             # make_array copies the display buffer before Picamera2 reuses it.
             self.frame = request.make_array("main")
@@ -67,7 +71,11 @@ class Monitor:
             result = {"mode": mode}
             for kind, pixels in (("jpeg", self.frame), ("png", self.overlay)):
                 previous, version, data = self._cached.get(kind, (None, "-", None))
-                if previous is not pixels:
+                # The scanner redraws the same shutter and rounded fps badges on each shot.
+                if (kind == "png" and mode == "Scanning" and previous is not pixels
+                        and np.array_equal(previous, pixels)):
+                    self._cached[kind] = (pixels, version, data)
+                elif previous is not pixels:
                     version = secrets.token_hex(8)
                     data = _image(pixels, kind)
                     self._cached[kind] = (pixels, version, data)
