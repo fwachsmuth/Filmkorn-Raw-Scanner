@@ -65,6 +65,38 @@ class Resources(unittest.TestCase):
         with patch.object(usb.os, "replace", side_effect=AssertionError("unnecessary copy")):
             self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
 
+    def test_tools_and_guide(self):
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, False))
+        tools = self.drive / "Filmkorn Tools"
+        self.assertEqual(self.pkg.parent, tools / "macOS")
+        self.assertEqual(self.msi.parent, tools / "Windows")
+        source = usb.ROOT / "host-computer/helper/tools/Filmkorn Decoder/Read Me.html"
+        guide = tools / "Read Me.html"
+        self.assertFalse(guide.is_symlink())
+        self.assertEqual(guide.read_bytes(), source.read_bytes())
+        guide.write_text("outdated")
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
+        self.assertEqual(guide.read_bytes(), source.read_bytes())
+
+    def test_migrate_paired_drive(self):
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, False))
+        legacy = self.drive / "Filmkorn"
+        (self.drive / usb.TOOLS).rename(legacy)
+        (legacy / "Read Me.html").unlink()
+        with patch.object(usb, "_install", side_effect=OSError("full drive")), self.assertLogs(level="WARNING"):
+            self.assertFalse(usb._sync(usb.ROOT, self.drive, True))
+        old = legacy / "Windows" / self.msi.name
+        self.assertTrue(old.is_file())
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
+        self.assertFalse(legacy.exists())
+        self.assertTrue((self.drive / usb.MAC / usb.PAIR).is_dir())
+        old.parent.mkdir(parents=True)
+        old.write_text("edited")
+        (legacy / "notes").write_text("keep")
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
+        self.assertEqual(old.read_text(), "edited")
+        self.assertEqual((legacy / "notes").read_text(), "keep")
+
     def test_unpaired_first_connection(self):
         self.assertTrue(usb._sync(usb.ROOT, self.drive, False))
         app = self.drive / usb.MAC / usb.PAIR / "Contents"

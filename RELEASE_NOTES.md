@@ -1,3 +1,9 @@
+# Next scanner release
+
+Open **Filmkorn Tools** on the scan drive for the [Filmkorn Decoder 1.0.1 installers](https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.0.1) and the English and German **Read Me.html**. The scanner moves its tools from the old **Filmkorn** folder and leaves your own files there.
+
+---
+
 # Filmkorn Raw Scanner — Release Notes v1.1.1
 
 - Open **Filmkorn → macOS** or **Filmkorn → Windows** on the scan drive for Filmkorn Decoder 1.0 and the DNG Tool. The Mac folder also contains the pairing app on unpaired scanners.

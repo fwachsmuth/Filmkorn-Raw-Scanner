@@ -12,9 +12,20 @@ import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 USB = Path("/mnt/usb")
-MAC = Path("Filmkorn/macOS")
-WINDOWS = Path("Filmkorn/Windows")
+TOOLS = Path("Filmkorn Tools")
+LEGACY = Path("Filmkorn")
+MAC = TOOLS / "macOS"
+WINDOWS = TOOLS / "Windows"
 PAIR = Path("Pair Filmkorn-Scanner (Mac).app")
+PAIR_HELPERS = LEGACY / "macOS" / PAIR / "Contents/Resources/install/helper"
+# Scanner 1.1.1 shipped these files before the drive folder changed names.
+LEGACY_FILES = {
+    LEGACY / "macOS/Filmkorn Decoder Installer.pkg": "7e24648c0f90d84c0c854c40e315ffac252245d1edbea32e4d622730c3e779bb",
+    LEGACY / "Windows/Filmkorn Decoder Installer.msi": "e23caa6e826ff5200b2c351eb1252e04f71bbfc3fe64474bfeb86965dfc4f22a",
+    PAIR_HELPERS / "pair.sh": "c8937506601519ab2e8e50c22ca81cdd45a6778804ce9b5ca2960499aa8e2294",
+    PAIR_HELPERS / "set_scan_destination.sh": "2e082ed185701abcca5d4bbb3ca4b9f467ef58a50a035f2d59c747e193c753ab",
+    PAIR_HELPERS / "unpair.sh": "dd1affc8deab9fafbe2bf0f15690c970f0ae150dc5399c2503304e3f8abcc0a1",
+}
 DNG = Path("Filmkorn DNG Tool")
 PARTS = Path("3D-printable Parts")
 _lock = threading.Lock()
@@ -26,6 +37,7 @@ def _resources(repo, drive, paired):
     host = repo / "host-computer"
     helper = host / "helper"
     tools = helper / "tools"
+    yield tools / "Filmkorn Decoder/Read Me.html", TOOLS / "Read Me.html"
     for folder, suffix in ((MAC, "pkg"), (WINDOWS, "msi")):
         name = "Filmkorn Decoder Installer." + suffix
         yield tools / "Filmkorn Decoder" / name, folder / name
@@ -38,7 +50,7 @@ def _resources(repo, drive, paired):
         yield tools / DNG / name, MAC / name
 
     # Keep an existing pairing app usable on a paired scanner too.
-    if not paired or (drive / MAC / PAIR).is_dir() or (drive / PAIR).is_dir():
+    if not paired or any((drive / parent / PAIR).is_dir() for parent in (MAC, LEGACY / "macOS", Path("."))):
         for item in ("Info.plist", "MacOS/InstallRemoteScanning", "PkgInfo", "Resources/AppIcon.icns"):
             name = PAIR / "Contents" / item
             yield helper / name, MAC / name
@@ -116,11 +128,16 @@ def _remove_legacy(drive, entries):
 
 
 def _sync(repo, drive, paired):
-    retired = []
+    retired = list(LEGACY_FILES.items())
     ok = True
     for source, relative in _resources(repo, drive, paired):
         try:
             _install(source, _destination(drive, relative))
+            if relative.is_relative_to(MAC) or relative.is_relative_to(WINDOWS):
+                old = LEGACY / relative.relative_to(TOOLS)
+                digest = _digest(source)
+                if LEGACY_FILES.get(old) != digest:
+                    retired.append((old, digest))
             if relative.is_relative_to(MAC / PAIR):
                 retired.append((relative.relative_to(MAC), _digest(source)))
             elif source.is_relative_to(repo / "host-computer/helper/tools" / DNG):

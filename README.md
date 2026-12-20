@@ -13,7 +13,7 @@ Yes, it is. Now anyone can build a scanner that digitizes their films gently and
 
 ## Software on the scan drive
 
-Open **Filmkorn → macOS** or **Filmkorn → Windows** for the [Decoder installer](https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.0.0) and DNG Tool. The scanner refreshes both when you connect the drive. The 3D models are in **3D-printable Parts**.
+Open **Filmkorn Tools → Read Me.html** for the guide in English or German. Choose **macOS** or **Windows** in the same folder for the [Decoder installer](https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.0.1) and DNG Tool. The scanner refreshes both when you connect the drive. The 3D models are in **3D-printable Parts**.
 
 ## Filmkorn DNG Tool
 
