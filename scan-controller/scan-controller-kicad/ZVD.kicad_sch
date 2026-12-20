@@ -5,7 +5,7 @@
 	(uuid "ed9eb406-1b96-41cd-a18c-4449a4a5077c")
 	(paper "A4")
 	(lib_symbols
-		(symbol "Device:Q_Dual_PNP_PNP_C1B1B2C2E2E1"
+		(symbol "Transistor_BJT:Q_Dual_PNP_PNP_C1B1B2C2E2E1"
 			(pin_names
 				(offset 0)
 				(hide yes)
@@ -40,7 +40,7 @@
 					(hide yes)
 				)
 			)
-			(property "Datasheet" "https://www.diodes.com/assets/Datasheets/ds30437.pdf"
+			(property "Datasheet" "~"
 				(at 0 0 0)
 				(effects
 					(font
@@ -66,16 +66,7 @@
 					)
 				)
 			)
-			(property "ki_keywords" "transistor PNP"
-				(at 0 0 0)
-				(effects
-					(font
-						(size 1.27 1.27)
-					)
-					(hide yes)
-				)
-			)
-			(property "ki_fp_filters" "SC?70* SC?88* SOT?363* SOT?23*"
+			(property "ki_keywords" "BJT"
 				(at 0 0 0)
 				(effects
 					(font
@@ -87,7 +78,7 @@
 			(symbol "Q_Dual_PNP_PNP_C1B1B2C2E2E1_0_1"
 				(polyline
 					(pts
-						(xy 0.635 1.905) (xy 0.635 -1.905) (xy 0.635 -1.905)
+						(xy 0.635 1.905) (xy 0.635 -1.905)
 					)
 					(stroke
 						(width 0.508)
@@ -123,7 +114,7 @@
 				)
 				(polyline
 					(pts
-						(xy 0.635 -0.635) (xy 2.54 -2.54) (xy 2.54 -2.54)
+						(xy 0.635 -0.635) (xy 2.54 -2.54)
 					)
 					(stroke
 						(width 0)
@@ -146,7 +137,7 @@
 				)
 				(polyline
 					(pts
-						(xy 2.286 -1.778) (xy 1.778 -2.286) (xy 1.27 -1.27) (xy 2.286 -1.778) (xy 2.286 -1.778)
+						(xy 2.286 -1.778) (xy 1.778 -2.286) (xy 1.27 -1.27) (xy 2.286 -1.778)
 					)
 					(stroke
 						(width 0)
@@ -271,7 +262,7 @@
 			)
 			(embedded_fonts no)
 		)
-		(symbol "Device:Q_PMOS_GSD"
+		(symbol "Transistor_FET:Q_PMOS_GSD"
 			(pin_names
 				(offset 0)
 				(hide yes)
@@ -280,7 +271,7 @@
 			(in_bom yes)
 			(on_board yes)
 			(property "Reference" "Q"
-				(at 5.08 1.27 0)
+				(at 5.08 1.905 0)
 				(effects
 					(font
 						(size 1.27 1.27)
@@ -289,7 +280,7 @@
 				)
 			)
 			(property "Value" "Q_PMOS_GSD"
-				(at 5.08 -1.27 0)
+				(at 5.08 0 0)
 				(effects
 					(font
 						(size 1.27 1.27)
@@ -477,7 +468,7 @@
 				)
 				(polyline
 					(pts
-						(xy 2.794 -0.508) (xy 2.921 -0.381) (xy 3.683 -0.381) (xy 3.81 -0.254)
+						(xy 2.921 -0.381) (xy 3.683 -0.381)
 					)
 					(stroke
 						(width 0)
@@ -1176,7 +1167,7 @@
 		)
 	)
 	(symbol
-		(lib_id "Device:Q_Dual_PNP_PNP_C1B1B2C2E2E1")
+		(lib_id "Transistor_BJT:Q_Dual_PNP_PNP_C1B1B2C2E2E1")
 		(at 144.78 83.82 0)
 		(mirror x)
 		(unit 2)
@@ -1276,7 +1267,7 @@
 		)
 	)
 	(symbol
-		(lib_id "Device:Q_Dual_PNP_PNP_C1B1B2C2E2E1")
+		(lib_id "Transistor_BJT:Q_Dual_PNP_PNP_C1B1B2C2E2E1")
 		(at 129.54 83.82 180)
 		(unit 1)
 		(exclude_from_sim no)
@@ -1529,7 +1520,7 @@
 		)
 	)
 	(symbol
-		(lib_id "Device:Q_PMOS_GSD")
+		(lib_id "Transistor_FET:Q_PMOS_GSD")
 		(at 137.16 80.01 90)
 		(unit 1)
 		(exclude_from_sim no)
