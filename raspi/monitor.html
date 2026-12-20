@@ -31,7 +31,7 @@
   button:disabled { opacity: .35; cursor: default }
   button:focus-visible { outline: 2px solid white; outline-offset: -3px }
   @media (hover: hover) { button:hover:enabled { background: #28573f } }
-  button.down:enabled { background: #c8ebce; color: #163728 }
+  button.down:enabled, button[aria-pressed=true]:enabled { background: #c8ebce; color: #163728 }
   button[data-key=scan] svg { color: #ff7468 }
   #hint { text-align: center; margin: 10px 0 0; font-size: clamp(12px, 1.8vw, 14px); color: #b6c8bc }
   #hint.alert { color: #ffbd82 }
@@ -43,11 +43,11 @@
   <div id="panel" role="group" aria-label="Scanner controls" hidden>
     <button data-key="lamp" title="Lamp · Hold for auto exposure"><svg viewBox="0 0 40 40"><path fill="currentColor" d="M14 26a10 10 0 1 1 12 0l-2 6h-8z"/><path stroke="currentColor" stroke-width="2" d="M16 35h8m-6 3h4M20 5V0M11 8 8 3m-2 11-5-3m4 10H0m29-13 3-5m2 11 5-3m-4 10h5"/></svg><span>Lamp</span></button>
     <button data-key="zoom" title="Cycle through 1×, 3× and 6×"><svg viewBox="0 0 40 40"><g fill="none" stroke="currentColor"><circle cx="16" cy="16" r="12" stroke-width="3"/><path d="M25 25 37 37" stroke-width="5"/><path d="M9 16a7 7 0 0 1 7-7" stroke-width="1.5"/></g></svg><span>Zoom</span></button>
-    <button data-key="reverse" title="Hold to run backward"><svg viewBox="0 0 40 40"><path d="M2 20 19 9v22zm18 0L37 9v22z"/></svg><span>Rewind</span></button>
+    <button data-key="reverse" title="Rewind · Tap again to stop"><svg viewBox="0 0 40 40"><path d="M2 20 19 9v22zm18 0L37 9v22z"/></svg><span>Rewind</span></button>
     <button data-key="back" title="One frame backward"><svg viewBox="0 0 40 40"><path d="M8 7h3v26H8zm3 13L32 8v24z"/></svg><span>−1</span></button>
     <button data-key="stop" title="Stop · Hold for settings"><svg viewBox="0 0 40 40"><rect x="9" y="9" width="22" height="22" rx="1"/></svg><span>Stop</span></button>
     <button data-key="step" title="One frame forward"><svg viewBox="0 0 40 40"><path d="M29 7h3v26h-3zm0 13L8 8v24z"/></svg><span>+1</span></button>
-    <button data-key="forward" title="Hold to run forward"><svg viewBox="0 0 40 40"><path d="M38 20 21 9v22zm-18 0L3 9v22z"/></svg><span>Forward</span></button>
+    <button data-key="forward" title="Forward · Tap again to stop"><svg viewBox="0 0 40 40"><path d="M38 20 21 9v22zm-18 0L3 9v22z"/></svg><span>Forward</span></button>
     <button data-key="scan" title="Start scanning"><svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="13"/></svg><span>Scan</span></button>
   </div>
   <p id="hint" hidden></p>
@@ -66,63 +66,98 @@ const buttons = [...panel.querySelectorAll('button')];
 const names = buttons.map(b => b.textContent);
 const titles = buttons.map(b => b.title);
 const menuLabels = ['', '', 'Back', 'Up', 'Stop', 'Down', 'OK', ''];
-let ticket, mode, held, warningUntil = 0, lastView = 0;
+let ticket, mode, held, run, warningUntil = 0, lastView = 0;
 
 function warn(message) {
   hint.textContent = message;
   hint.classList.add('alert');
   warningUntil = performance.now() + 2000;
 }
-async function press(name) {
+async function press(name, motion) {
   const urgent = name === 'stop' || name === 'release';
   if (!urgent && (!ticket || performance.now() - lastView > 900)) {
     if (name !== 'keep') warn('Waiting for the scanner…');
-    return;
+    return false;
   }
   const action = {Authorization: headers.Authorization, 'X-Button': name, 'X-Ticket': ticket || ''};
+  if (motion) action['X-Run'] = motion.id;
   ticket = null;
   try {
     const response = await fetch('/press', {method:'POST', headers:action, keepalive:urgent});
-    if (!response.ok && name !== 'keep') warn('Button unavailable. Check the scanner display.');
+    if (response.ok) return true;
+    if (!motion || motion === run) warn('Button unavailable. Check the scanner display.');
   } catch {
     warn('Connection lost. Check the scanner.');
   }
+  return false;
+}
+function endRun(stop = false) {
+  if (!run) return;
+  const motion = run;
+  run = null;
+  clearInterval(motion.timer);
+  motion.button.setAttribute('aria-pressed', 'false');
+  if (!stop) press('release', motion);
+}
+function startRun(button) {
+  if (!ticket || performance.now() - lastView > 900) {
+    warn('Waiting for the scanner…');
+    return;
+  }
+  const motion = run = {button, id: ticket};
+  button.setAttribute('aria-pressed', 'true');
+  // Send the direction only once. A heartbeat cannot restart a stopped motor.
+  async function send(name) {
+    if (!await press(name, motion) && run === motion) endRun();
+  }
+  send(button.dataset.key);
+  motion.timer = setInterval(() => {
+    if (performance.now() - lastView > 900) endRun();
+    else if (ticket) send('keep');
+  }, 300);
 }
 function release(cancel = false) {
   if (!held) return;
-  const {button, timer, run, name, fired} = held;
+  const {button, timer, toggle, name, fired} = held;
   held = null;
-  if (run) clearInterval(timer);
-  else clearTimeout(timer);
+  clearTimeout(timer);
   button.classList.remove('down');
-  if (run) press('release');
-  else if (!cancel && !fired && name !== 'stop') press(name);
+  if (cancel || fired || name === 'stop') return;
+  if (toggle) startRun(button);
+  else press(name);
 }
 function begin(button) {
   const name = button.dataset.key;
   if (button.disabled || (held && name !== 'stop')) return;
   release(true);
-  button.classList.add('down');
-  const run = mode !== 'Menu' && (name === 'reverse' || name === 'forward');
-  const hold = held = {button, run, name};
-  if (run) {
-    press(name);
-    hold.timer = setInterval(() => press('keep'), 300);
-  } else {
-    if (name === 'stop') press('stop');
-    if ((name === 'lamp' || name === 'stop') && ['Preview', 'Status'].includes(mode)) {
-      hold.timer = setTimeout(() => {
-        hold.fired = true;
-        press(name === 'lamp' ? 'exposure' : 'settings');
-      }, 2000);
-    }
+  if (run && name !== 'stop') {
+    if (button === run.button) endRun();
+    return;
   }
+  button.classList.add('down');
+  const toggle = mode !== 'Menu' && (name === 'reverse' || name === 'forward');
+  const hold = held = {button, toggle, name};
+  if (name === 'stop') {
+    endRun(true);
+    press('stop');
+  }
+  if ((name === 'lamp' || name === 'stop') && ['Preview', 'Status'].includes(mode)) {
+    hold.timer = setTimeout(() => {
+      hold.fired = true;
+      press(name === 'lamp' ? 'exposure' : 'settings');
+    }, 2000);
+  }
+}
+function cancelControls() {
+  release(true);
+  endRun();
 }
 for (const button of buttons) {
   button.setAttribute('aria-label', button.title);
   button.addEventListener('contextmenu', event => event.preventDefault());
   button.onpointerdown = event => {
-    if (event.button !== 0 || (!event.isPrimary && button.dataset.key !== 'stop')) return;
+    if (event.button !== 0) return;
+    if (!event.isPrimary && button.dataset.key !== 'stop' && run?.button !== button) return;
     button.setPointerCapture(event.pointerId);
     begin(button);
   };
@@ -142,17 +177,18 @@ for (const button of buttons) {
   };
   button.onblur = () => { if (held?.button === button) release(true); };
 }
-window.addEventListener('blur', () => release(true));
-window.addEventListener('pagehide', () => release(true));
-document.addEventListener('visibilitychange', () => { if (document.hidden) release(true); });
+window.addEventListener('blur', cancelControls);
+window.addEventListener('pagehide', cancelControls);
+document.addEventListener('visibilitychange', () => { if (document.hidden) cancelControls(); });
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !panel.hidden && !event.repeat) {
     release(true);
+    endRun(true);
     press('stop');
   }
 });
 function updatePanel(view) {
-  if (mode !== view.mode || !view.ticket) release(true);
+  if (mode !== view.mode || !view.ticket) cancelControls();
   mode = view.mode;
   ticket = view.ticket;
   lastView = performance.now();
@@ -168,14 +204,19 @@ function updatePanel(view) {
     if (text.textContent !== label) text.textContent = label;
     b.title = menu ? label || names[i] : titles[i];
     b.setAttribute('aria-label', b.title);
-    b.disabled = menu ? !label || (view.localOnly && name === 'forward')
+    if (!menu && (name === 'reverse' || name === 'forward')) {
+      b.setAttribute('aria-pressed', String(run?.button === b));
+    } else b.removeAttribute('aria-pressed');
+    b.disabled = run ? b !== run.button && name !== 'stop'
+               : menu ? !label || (view.localOnly && name === 'forward')
                       : !['Preview','Status'].includes(mode) && name !== 'stop';
   });
   if (performance.now() < warningUntil) return;
   hint.classList.remove('alert');
   hint.textContent = menu ? (view.localOnly ? 'Confirm this action on the scanner.' : 'Use the arrows to navigate.')
     : mode === 'Scanning' ? 'Press Stop to finish the scan.'
-    : 'Hold Stop for settings, Lamp for auto exposure or ◀◀ / ▶▶ to run.';
+    : run ? 'To stop, tap the highlighted button again or press Stop.'
+    : 'Tap ◀◀ or ▶▶ to run. Hold Stop for settings or Lamp for auto exposure.';
 }
 function statusText(text, waiting) {
   statusLine.textContent = text;
@@ -208,7 +249,7 @@ async function refresh() {
     statusText(view.mode, false);
     delay = (view.ticket || view.mode === 'Scanning') ? 160 : view.mode === 'Preview' ? 200 : 400;
   } catch {
-    release(true);
+    cancelControls();
     ticket = null;
     statusText('Disconnected · Retrying…', true);
   } finally { setTimeout(refresh, delay); }

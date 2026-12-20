@@ -50,7 +50,7 @@ echo "http://filmkorn-scanner.local:8777/#$(cat /run/filmkorn-control.key)"
 
 The eight buttons follow the order on the PCB. Hold **Stop** for two seconds to open settings. Hold **Lamp** for two seconds at 1× with the lamp on to measure exposure. In settings, the arrow buttons become Back, Up, Down and OK. Start motor calibration, pairing, firmware updates and factory reset at the scanner.
 
-Hold **Rewind** or **Forward** to run. Release to stop. If the browser loses contact, the controller stops a remote continuous run one second after the last heartbeat. **Scan** continues if the browser disconnects. Use **Stop** or Escape to end it. The physical Stop button works independently of the network.
+Tap **Rewind** or **Forward** once to run. Tap the same button again, press **Stop** or use Escape to stop. Stop before changing direction. The highlight shows which button you toggled. The controller stops a remote run if the tab loses focus or it goes one second without a heartbeat. **Scan** continues if the browser disconnects. Use **Stop** or Escape to end it. The physical Stop button works independently of the network.
 
 ### Controller PCB — Hardware Interface
 

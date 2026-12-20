@@ -65,8 +65,10 @@ class MonitorTest(unittest.TestCase):
         buttons.ready = True
         idle = ("Status", 1)
         ticket = buttons.ticket(idle)
-        self.assertTrue(buttons.press("forward", buttons.ticket(idle), idle))
+        run = buttons.ticket(idle)
+        self.assertTrue(buttons.press("forward", run, idle, run))
         self.assertTrue(buttons.press("stop", None, idle))
+        self.assertTrue(buttons.press("release", None, idle, run))
         self.assertEqual(buttons.take(idle, stop_only=True), 5)
         self.assertFalse(buttons.press("scan", ticket, idle))
         self.assertIsNone(buttons.take(idle))
@@ -77,6 +79,45 @@ class MonitorTest(unittest.TestCase):
             self.assertTrue(buttons.press("scan", buttons.ticket(idle), idle))
             clock.return_value = 13
             self.assertIsNone(buttons.take(idle))
+
+    def test_only_the_starting_tab_can_renew_or_release_a_run(self):
+        controls = self.display.controls
+        controls.ready = True
+        idle = ("Preview", 1)
+        with patch.object(monitor.time, "monotonic", return_value=10) as clock:
+            first = controls.ticket(idle)
+            self.assertTrue(controls.press("reverse", first, idle, first))
+            self.assertEqual(controls.take(idle), 3)
+            other = controls.ticket(idle)
+            self.assertFalse(controls.press("forward", other, idle, other))
+            self.assertFalse(controls.press("keep", controls.ticket(idle), idle, other))
+            for now in (10.4, 10.8, 11.2):
+                clock.return_value = now
+                self.assertTrue(controls.press("keep", controls.ticket(idle), idle, first))
+                self.assertEqual(controls.take(idle), 11)
+            self.assertTrue(controls.press("release", None, idle, first))
+            self.assertEqual(controls.take(idle), 12)
+            second = controls.ticket(idle)
+            self.assertTrue(controls.press("forward", second, idle, second))
+            self.assertTrue(controls.press("release", None, idle, first))
+            self.assertEqual(controls.take(idle), 7)
+            self.assertFalse(controls.press("keep", controls.ticket(idle), idle, first))
+            clock.return_value += 1.1
+            self.assertFalse(controls.press("keep", controls.ticket(idle), idle, second))
+            self.assertIsNone(controls.take(idle))
+
+    def test_quick_toggle_off_cancels_even_a_delayed_start(self):
+        controls = self.display.controls
+        controls.ready = True
+        idle = ("Status", 1)
+        run = controls.ticket(idle)
+        self.assertTrue(controls.press("release", None, idle, run))
+        self.assertFalse(controls.press("reverse", run, idle, run))
+        self.assertIsNone(controls.take(idle))
+        run = controls.ticket(idle)
+        self.assertTrue(controls.press("forward", run, idle, run))
+        self.assertTrue(controls.press("release", None, idle, run))
+        self.assertEqual(controls.take(idle), 12)
 
     def test_menu_actions_do_not_turn_into_transport_requests(self):
         buttons = self.display.controls

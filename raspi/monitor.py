@@ -35,6 +35,8 @@ class Controls:
         self._lock = threading.Lock()
         self._tickets = {}
         self._pending = None
+        self._run = None
+        self._renewed = 0
 
     def ticket(self, context):
         with self._lock:
@@ -44,7 +46,7 @@ class Controls:
             self._tickets[ticket] = (time.monotonic(), context)
             return ticket
 
-    def press(self, name, ticket, context):
+    def press(self, name, ticket, context, run=None):
         if not self.ready or name not in BUTTONS:
             return False
         code = BUTTONS[name]
@@ -52,11 +54,14 @@ class Controls:
             now = time.monotonic()
             mode = context[0]
             if name in ("stop", "release"):
+                if name == "release" and (not run or run != self._run):
+                    # A quick second tap can reach us before the start request.
+                    self._tickets.pop(run, None)
+                    return True
+                self._run = None
                 self._tickets.clear()
                 if name == "stop" and mode == "Menu":
                     code |= MENU_BIT
-                if name == "release" and self._pending and self._pending[0] == BUTTONS["stop"]:
-                    return True
             else:
                 issued, previous = self._tickets.pop(ticket, (0, None))
                 if previous != context or now - issued > 1 or self._pending:
@@ -69,6 +74,16 @@ class Controls:
                     code |= MENU_BIT
                 elif mode not in ("Preview", "Status"):
                     return False
+                elif name in ("reverse", "forward"):
+                    # Only the tab that started this run may keep it alive.
+                    if run != ticket or (self._run and now - self._renewed < 1):
+                        return False
+                    self._run = ticket
+                    self._renewed = now
+                elif name == "keep":
+                    if not run or run != self._run or now - self._renewed >= 1:
+                        return False
+                    self._renewed = now
             self._pending = (code, now, context)
             return True
 
@@ -203,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         monitor = self.server.monitor
         ok = monitor.controls.press(self.headers.get("X-Button"), self.headers.get("X-Ticket"),
-                                    monitor.context)
+                                    monitor.context, self.headers.get("X-Run"))
         self.reply(202 if ok else 409)
 
     def reply(self, status, content=b"", mime="text/plain"):
