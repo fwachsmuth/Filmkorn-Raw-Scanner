@@ -209,8 +209,8 @@ enum MenuItem {
 uint8_t motorMinDuty = 100;     // lower bound for pot mapping; updated by calibration
 uint8_t fps18MotorPower = 0;
 uint8_t singleStepMotorPower = 0;
-int16_t exposurePot = 0;
-int16_t lastSentExposurePot = -100;  // last value sent to Pi (init far away to trigger first send)
+volatile int16_t exposurePot = 0;
+volatile int16_t lastSentExposurePot = -100;  // Force the first update.
 uint8_t filmLoadState;
 
 bool lastFilmEndState;
@@ -651,7 +651,7 @@ void loop() {
   } else {
     // don't readExposurePot if a button has been pressed
     if (!isScanning) {
-      readExposurePot(); // reads with some hysteresis to avoid flickering
+      readExposurePot();
       readFilmEndSensor();  // only check film end when not scanning
     }
   }
@@ -662,16 +662,24 @@ void loop() {
 }
 
 void readExposurePot() {
+  // Let the ADC settle after sampling the motor pots.
   dummyread = analogRead(EXPOSURE_POT);
   dummyread = analogRead(EXPOSURE_POT);
-  int16_t newExposurePot = analogRead(EXPOSURE_POT);
-  // Compare against last SENT value to avoid drift-triggered updates
-  if (abs(lastSentExposurePot - newExposurePot) >= 8) {
-    exposurePot = newExposurePot;
-    lastSentExposurePot = newExposurePot;
-    Serial.print(F("New Exposure Setting: "));
-    Serial.println(exposurePot);
-    nextPiCmd = CMD_SET_EXP;
+  const bool fine = lampMode && zoomMode == Z1_1;
+  const int16_t threshold = fine ? 3 : 8;
+  int16_t value = analogRead(EXPOSURE_POT);
+  if (fine) {
+    for (uint8_t i = 1; i < 4; ++i)
+      value += analogRead(EXPOSURE_POT);
+    value = (value + 2) / 4;
+  }
+
+  // Only replace exposure updates. Other commands take priority until the Pi polls.
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    if (nextPiCmd == CMD_NONE || nextPiCmd == CMD_SET_EXP) {
+      exposurePot = value;
+      nextPiCmd = abs(lastSentExposurePot - value) >= threshold ? CMD_SET_EXP : CMD_NONE;
+    }
   }
 }
 
@@ -1546,17 +1554,13 @@ void i2cRequest() {
     pairingCancelPending = false;
   }
 
-  // Special case when the exposure pot was changed
-  if (cmdToSend == CMD_SET_EXP) {
-    Serial.println(F("Sending new Exposure Time value."));
+  // Measure movement from the value the Pi received, including the initial reading.
+  if (cmdToSend == CMD_SET_EXP || cmdToSend == CMD_SET_INITVALUES) {
+    lastSentExposurePot = exposurePot;
     response[1] = (uint8_t)(exposurePot & 0xFF);        // low byte
     response[2] = (uint8_t)((exposurePot >> 8) & 0xFF);  // high byte
   }
-
-  // Special case to get initial (current) values of film load switch and exposue pot
   if (cmdToSend == CMD_SET_INITVALUES) {
-    response[1] = (uint8_t)(exposurePot & 0xFF);        // low byte
-    response[2] = (uint8_t)((exposurePot >> 8) & 0xFF);  // high byte
     response[3] = filmLoadState;
   }
   if (cmdToSend == CMD_MOTOR_CALIB_RESULT) {
