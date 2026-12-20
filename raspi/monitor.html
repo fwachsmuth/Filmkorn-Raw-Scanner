@@ -137,16 +137,17 @@ function clearNavigation() {
 function advanceMenu() {
   if (mode !== 'Menu' || !ticket) return;
   const now = performance.now();
-  if (pendingMove && pendingMove.revision === menuRevision) {
-    if (now - pendingMove.time > 900) {
-      clearNavigation();
-      warn('Menu hasn’t updated. Check the scanner display.');
-    }
+  // Several taps can take two seconds to draw on the Pi. Drop them if
+  // the menu stalls for more than 900 ms between individual selections.
+  if (pendingMove && now - pendingMove.time > 900) {
+    clearNavigation();
+    warn('Menu was slow to update. Check the selection.');
     return;
   }
+  if (pendingMove && pendingMove.revision === menuRevision) return;
   pendingMove = null;
   if (!menuMoves.length) return;
-  if (now - menuMoves[0].time > 900) {
+  if (now - menuMoves[0].time > 2000) {
     clearNavigation();
     warn('Menu taps expired. Check the selection.');
     return;
