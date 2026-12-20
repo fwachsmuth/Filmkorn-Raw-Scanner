@@ -26,6 +26,12 @@ At 1:1, the histogram checks every RAW sample inside the outlined rectangle befo
 
 Changing the exposure or resolution clears the reference. The scanner can take another while the gate is empty. When you start a scan, the Pi saves the reference as `00000000.dng` and clears it from RAM. The first film frame is always `00000001.dng`, even if you skipped the reference. With the film sensor disabled, scans start at frame 1 without a reference.
 
+### EEPROM backup
+
+The Pi checks controller firmware before restoring settings. It requests up to 28 bytes at a time with command 80 and polls register 81. A busy reply (`0xF0`) leaves pending scanner commands queued. Each completed reply contains the request tag (`0xE0`–`0xEF`), two offset bytes (high byte first), the data and a CRC-8 over the preceding bytes (polynomial `0x07`, initial value zero). Older Pi software can still read raw data with commands 56 and 58.
+
+The Pi retries a failed chunk up to twice. If the backup still fails validation, it reads the whole image once more before giving up. It leaves the files and backup untouched if both reads fail.
+
 The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, `1` and `2` all load as On. Changing the setting saves `3` for Off or `2` for On. Older firmware falls back to Daylight when it reads `3`.
 
 ### Browser monitor and remote control

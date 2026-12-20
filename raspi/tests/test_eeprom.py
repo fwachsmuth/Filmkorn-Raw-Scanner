@@ -40,12 +40,15 @@ class EEPROM(unittest.TestCase):
             self.writes.append(offset)
             self.memory[offset:offset + len(payload) - 2] = bytes(payload[2:])
         else:
-            self.assertEqual(command, Command.EEPROM_READ_REQUEST.value)
+            self.assertEqual(command, Command.EEPROM_READ_CHECKED.value)
+            self.assertEqual(payload[3] & 0xF0, 0xE0)
             self.reads.append(offset)
-            self.pending = list(self.memory[offset:offset + payload[2]])
+            frame = [payload[3], *payload[:2], *self.memory[offset:offset + payload[2]]]
+            self.pending = frame + [scanner._eeprom_crc8(frame)]
 
     def read(self, address, command, length):
-        self.assertEqual(command, Command.EEPROM_DATA.value)
+        self.assertEqual(command, Command.EEPROM_REPLY.value)
+        self.assertLessEqual(length, 32)
         data, self.pending = self.pending, None
         self.assertEqual(len(data), length)
         return data
@@ -69,10 +72,85 @@ class EEPROM(unittest.TestCase):
         self.assertEqual(self.memory[240:300], bytes(range(60)))
 
     def test_read_reissues_request_after_short_reply_and_io_error(self):
-        self.bus.read_i2c_block_data.side_effect = [[1], OSError(5, "I/O"), [1, 2, 3]]
+        def faulty_read(*args):
+            if len(self.reads) == 1:
+                return [1]
+            if len(self.reads) == 2:
+                raise OSError(5, "I/O")
+            return self.read(*args)
+
+        self.memory[27:30] = b"\x01\x02\x03"
+        self.bus.read_i2c_block_data.side_effect = faulty_read
         with self.assertLogs(level="WARNING"):
             self.assertEqual(scanner._eeprom_read_bytes(27, 3), b"\x01\x02\x03")
         self.assertEqual(self.reads, [27, 27, 27])
+
+    def test_busy_polls_do_not_resubmit_the_request(self):
+        self.assertEqual(scanner._eeprom_crc8(b"123456789"), 0xF4)
+        self.memory[991:] = bytes(range(28))
+
+        def delayed(*args):
+            if self.bus.read_i2c_block_data.call_count < 4:
+                return [0xF0] + [0xFF] * 31
+            return self.read(*args)
+
+        self.bus.read_i2c_block_data.side_effect = delayed
+        self.assertEqual(scanner._eeprom_read_bytes(991, 28), bytes(range(28)))
+        self.assertEqual(self.reads, [991])
+
+    def test_permanent_busy_is_bounded(self):
+        self.bus.read_i2c_block_data.side_effect = lambda *args: [0xF0]
+        with self.assertLogs(level="ERROR"):
+            self.assertIsNone(scanner._eeprom_read_bytes(0, 3))
+        self.assertEqual(self.reads, [0] * scanner.EEPROM_ATTEMPTS)
+        self.assertEqual(self.bus.read_i2c_block_data.call_count, 16 * scanner.EEPROM_ATTEMPTS)
+
+    def test_scanner_command_stale_tag_wrong_address_and_bad_crc_are_rejected(self):
+        for fault in ("command", "tag", "address", "crc"):
+            def damage(*args):
+                reply = self.read(*args)
+                if len(self.reads) == 1:
+                    if fault == "command":
+                        return [10, 23, 2, 1, 245] + [0xFF] * 27
+                    if fault == "crc":
+                        reply[3] ^= 1
+                    else:
+                        reply[0 if fault == "tag" else 2] ^= 1
+                        reply[-1] = scanner._eeprom_crc8(reply[:-1])
+                return reply
+
+            with self.subTest(fault=fault), self.assertLogs(level="WARNING"):
+                self.reads.clear()
+                self.bus.read_i2c_block_data.side_effect = damage
+                self.assertEqual(scanner._eeprom_read_bytes(31, 28), b"\xff" * 28)
+                self.assertEqual(self.reads, [31, 31])
+
+    def test_invalid_image_restarts_at_header_before_restoring(self):
+        self.memory[:7] = b"\xc7\x04\x00\x05\x00\x01x"
+
+        def malformed(*args):
+            data = self.read(*args)
+            if self.reads == [0, 3]:
+                data[5] = 9
+                data[-1] = scanner._eeprom_crc8(data[:-1])
+            self.assertFalse(self.path.exists())
+            return data
+
+        self.bus.read_i2c_block_data.side_effect = malformed
+        with self.assertLogs(level="WARNING"):
+            scanner._eeprom_backup_all()
+        self.assertEqual(self.reads, [0, 3, 0, 3])
+        self.assertEqual(self.path.read_bytes(), b"x")
+        self.bus.write_byte.assert_not_called()
+        self.assertEqual(self.writes, [])
+
+    def test_old_controller_response_never_authorizes_a_write(self):
+        self.bus.read_i2c_block_data.side_effect = lambda a, c, n: [0] * n
+        with self.assertLogs(level="ERROR"):
+            scanner._eeprom_backup_all()
+        self.assertFalse(self.path.exists())
+        self.bus.write_byte.assert_not_called()
+        self.assertEqual(self.writes, [])
 
     def test_repair_mismatch_before_marking_backup_valid(self):
         self.path.write_bytes(b"a" * 30)
@@ -80,7 +158,8 @@ class EEPROM(unittest.TestCase):
         def corrupt_once(*args):
             data = self.read(*args)
             if self.writes == [1]:
-                data[-1] ^= 1
+                data[3] ^= 1
+                data[-1] = scanner._eeprom_crc8(data[:-1])
             return data
 
         self.bus.read_i2c_block_data.side_effect = corrupt_once
@@ -94,7 +173,14 @@ class EEPROM(unittest.TestCase):
 
     def test_persistent_mismatch_leaves_image_invalid(self):
         self.path.write_bytes(b"private-setting")
-        self.bus.read_i2c_block_data.side_effect = lambda a, c, n: [0] * n
+
+        def wrong_data(*args):
+            data = self.read(*args)
+            data[3:-1] = [0] * (len(data) - 4)
+            data[-1] = scanner._eeprom_crc8(data[:-1])
+            return data
+
+        self.bus.read_i2c_block_data.side_effect = wrong_data
         with self.assertLogs(level="INFO") as logs:
             scanner._eeprom_backup_all()
         self.assertEqual(self.writes, [1, 1, 1])

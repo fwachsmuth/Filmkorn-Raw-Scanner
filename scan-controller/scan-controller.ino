@@ -126,6 +126,8 @@ enum Command
   CMD_EEPROM_READ_REQUEST = 56,  // Pi → Arduino: [offset_hi, offset_lo, length]
   CMD_EEPROM_WIPE = 57,          // Pi → Arduino: wipe backup magic byte
   CMD_EEPROM_DATA = 58,          // Arduino → Pi: buffered read data (follows CMD_EEPROM_READ_REQUEST)
+  CMD_EEPROM_READ_CHECKED = 80,  // [offset_hi, offset_lo, length, tag]
+  CMD_EEPROM_REPLY = 81,         // [tag, offset_hi, offset_lo, data..., CRC-8] or BUSY
 
   // Motor calibration (bidirectional)
   CMD_CALIB_MOTOR_START = 61,    // Arduino → Pi: calibration starting (Pi shows status screen, exits menu)
@@ -270,12 +272,12 @@ uint32_t lightPressedAt = 0;
 
 volatile bool piIsReady = false;
 
-// EEPROM backup: read buffer filled in loop() after CMD_EEPROM_READ_REQUEST, served by i2cRequest()
+// A zero tag selects the old Pi's raw read protocol. New tags are 0xE0..0xEF.
+const uint8_t EEPROM_BUSY = 0xF0;
 uint8_t eepromReadBuf[32];
-uint8_t eepromReadLen = 0;
-volatile bool eepromDataAvailable = false;     // set by loop() when eepromReadBuf is filled
-volatile bool eepromServeNextRequest = false;  // set by i2cReceive when Pi sends CMD_EEPROM_DATA reg byte
-// Deferred read request: set by ISR, consumed by loop() to avoid slow EEPROM reads inside ISR
+volatile uint8_t eepromReadLen = 0;  // Publish only after the whole reply is ready.
+volatile uint8_t eepromReplyRegister = 0;
+volatile uint8_t eepromReadTag = 0;
 volatile bool eepromReadPending = false;
 volatile uint16_t eepromReadPendingOffset = 0;
 volatile uint8_t eepromReadPendingLen = 0;
@@ -423,6 +425,44 @@ void openSettings() {
   Serial.println(F("Menu: enter (long press STOP)"));
 }
 
+uint8_t eepromCRC8(const uint8_t *data, uint8_t length) {
+  uint8_t crc = 0;
+  for (uint8_t i = 0; i < length; ++i) {
+    crc ^= data[i];
+    for (uint8_t bit = 0; bit < 8; ++bit)
+      crc = (crc & 0x80) ? (crc << 1) ^ 0x07 : crc << 1;
+  }
+  return crc;
+}
+
+void prepareEEPROMReply() {
+  uint16_t offset;
+  uint8_t length, tag;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    offset = eepromReadPendingOffset;
+    length = eepromReadPendingLen;
+    tag = eepromReadTag;
+    eepromReadPending = false;
+  }
+  uint8_t n = 0;
+  if (tag) {
+    eepromReadBuf[n++] = tag;
+    eepromReadBuf[n++] = offset >> 8;
+    eepromReadBuf[n++] = offset & 0xFF;
+  }
+  for (uint8_t i = 0; i < length; ++i)
+    eepromReadBuf[n++] = EEPROM.read(EEPROM_BACKUP_BASE_ADDR + offset + i);
+  if (tag) {
+    eepromReadBuf[n] = eepromCRC8(eepromReadBuf, n);
+    ++n;
+  }
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    // A retry can arrive while we fill the buffer.
+    if (!eepromReadPending && !eepromWritePending)
+      eepromReadLen = n;
+  }
+}
+
 void loop() {
   if (remoteRun && (uint32_t)(millis() - remoteRenewed) >= 1000 * TIMER0_PRESCALER_SCALE)
     stopMotor();
@@ -430,19 +470,6 @@ void loop() {
     currentButton = pollButtons();
     prevButton = currentButton;
     return;
-  }
-
-  // Handle deferred EEPROM read request from i2cReceive ISR.
-  // EEPROM.read() takes ~3.4 ms/byte so must not run inside the ISR.
-  if (eepromReadPending) {
-    eepromReadPending = false;
-    uint16_t offset = eepromReadPendingOffset;
-    uint8_t length = eepromReadPendingLen;
-    for (uint8_t i = 0; i < length; i++) {
-      eepromReadBuf[i] = EEPROM.read(EEPROM_BACKUP_BASE_ADDR + offset + i);
-    }
-    eepromReadLen = length;
-    eepromDataAvailable = true;
   }
 
   // Handle deferred EEPROM write request from i2cReceive ISR.
@@ -458,6 +485,10 @@ void loop() {
       Serial.println(F("EEPROM backup: wiped"));
     }
   }
+
+  // Finish a queued write before preparing its readback.
+  if (eepromReadPending && !eepromWritePending)
+    prepareEEPROMReply();
 
   // Handle deferred target re-enter from i2cReceive ISR
   if (targetReenterPending) {
@@ -1504,6 +1535,26 @@ void i2cReceive(int howMany) {
   while (Wire.available()) Wire.read();
 
   // --- EEPROM backup commands (multi-byte payloads) ---
+  eepromReplyRegister = 0;
+  if (i2cCommand == CMD_EEPROM_DATA || i2cCommand == CMD_EEPROM_REPLY) {
+    eepromReplyRegister = i2cCommand;
+    return;
+  }
+  eepromReadLen = 0;
+  if (i2cCommand == CMD_EEPROM_READ_REQUEST || i2cCommand == CMD_EEPROM_READ_CHECKED) {
+    bool checked = i2cCommand == CMD_EEPROM_READ_CHECKED;
+    if (payloadLen != (checked ? 4 : 3)) return;
+    uint16_t offset = ((uint16_t)payload[0] << 8) | payload[1];
+    uint8_t length = payload[2];
+    if (!length || length > (checked ? 28 : 32) ||
+        offset > 1024 - EEPROM_BACKUP_BASE_ADDR - length) return;
+    if (checked && (payload[3] & 0xF0) != 0xE0) return;
+    eepromReadPendingOffset = offset;
+    eepromReadPendingLen = length;
+    eepromReadTag = checked ? payload[3] : 0;
+    eepromReadPending = true;
+    return;
+  }
   if ((Command)i2cCommand == CMD_EEPROM_WRITE_CHUNK && payloadLen >= 2) {
     // Don't write EEPROM here — EEPROM.update() takes ~3.4 ms/byte and would block the ISR.
     // Record the request and let loop() do the actual writes.
@@ -1517,37 +1568,12 @@ void i2cReceive(int howMany) {
     eepromWriteLen = dataLen;
     eepromWritePending = true;
   }
-  if ((Command)i2cCommand == CMD_EEPROM_READ_REQUEST && payloadLen >= 3) {
-    uint16_t offset = ((uint16_t)payload[0] << 8) | payload[1];
-    uint8_t length = payload[2];
-    if (length > sizeof(eepromReadBuf)) length = sizeof(eepromReadBuf);
-    // Don't read EEPROM here — EEPROM.read() takes ~3.4 ms/byte and would block the ISR.
-    // Record the request and let loop() do the actual reads, then set eepromReadReady.
-    eepromReadPendingOffset = offset;
-    eepromReadPendingLen = length;
-    eepromReadPending = true;
-  }
   if ((Command)i2cCommand == CMD_EEPROM_WIPE) {
     // Defer to loop() — even a single EEPROM.update() takes ~3.4 ms
     eepromWriteBuf[0] = 0x00;
     eepromWriteOffset = 0;
     eepromWriteLen = 1;
     eepromWritePending = true;
-  }
-  if ((Command)i2cCommand == CMD_EEPROM_DATA) {
-    // Pi is about to read EEPROM data via i2cRequest — flag it to serve the buffer
-    eepromServeNextRequest = true;
-  }
-
-  // Any non-EEPROM command clears stale EEPROM read flags.  This prevents a
-  // failed or abandoned EEPROM read from leaking buffered data into a later
-  // normal ask_arduino() poll (which sends reg byte 0 = CMD_NONE).
-  if ((Command)i2cCommand != CMD_EEPROM_WRITE_CHUNK &&
-      (Command)i2cCommand != CMD_EEPROM_READ_REQUEST &&
-      (Command)i2cCommand != CMD_EEPROM_WIPE &&
-      (Command)i2cCommand != CMD_EEPROM_DATA) {
-    eepromServeNextRequest = false;
-    eepromDataAvailable = false;
   }
 
   // Single-byte commands (existing behaviour unchanged)
@@ -1673,11 +1699,17 @@ void i2cReceive(int howMany) {
 
 void i2cRequest() {
   // This gets called when the Pi uses ask_arduino() in its loop to ask what to do next.
-  // If an EEPROM read was requested, serve the buffered data instead of the normal command.
-  if (eepromServeNextRequest && eepromDataAvailable) {
-    Wire.write(eepromReadBuf, eepromReadLen);
-    eepromServeNextRequest = false;
-    eepromDataAvailable = false;
+  // Even an early EEPROM poll must leave the next scanner command queued.
+  if (eepromReplyRegister) {
+    bool checked = eepromReplyRegister == CMD_EEPROM_REPLY;
+    eepromReplyRegister = 0;
+    if (eepromReadLen && checked == (eepromReadTag != 0)) {
+      Wire.write(eepromReadBuf, eepromReadLen);
+      eepromReadLen = 0;
+    } else {
+      uint8_t busy = EEPROM_BUSY;
+      Wire.write(&busy, 1);
+    }
     return;
   }
   Command cmdToSend = nextPiCmd;
