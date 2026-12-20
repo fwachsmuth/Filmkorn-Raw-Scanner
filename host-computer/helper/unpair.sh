@@ -52,23 +52,25 @@ if ! $yes_mode; then
   fi
 fi
 
+proxy=$(python3 "$SCRIPT_DIR/wired_scanner.py")
+wired=(-o ControlPath=none -o "$proxy")
+
+delete_dest=n
 if ! $yes_mode && [ -f "$SCAN_DESTINATION_FILE" ]; then
   read -r -p "Also delete the saved scan destination (.scan_destination)? [y/N] " delete_dest
-  if [[ "${delete_dest:-}" =~ ^[Yy]$ ]]; then
-    rm -f "$SCAN_DESTINATION_FILE" || true
-  fi
 fi
 
 info "Asking Raspi to unpair..."
-ssh-keygen -R filmkorn-scanner.local >/dev/null 2>&1 || true
-ssh-keyscan -H -t ed25519 filmkorn-scanner.local 2>/dev/null | grep -v '^#' >> ~/.ssh/known_hosts || true
-unpair_ok=true
-if ! ssh -t -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
+if ! ssh "${wired[@]}" -t -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
   pi@filmkorn-scanner.local \
   "cd Filmkorn-Raw-Scanner/raspi/pairing; FORCE_COLOR=1 ./unpair-from-client.sh"
 then
   warn "The Raspi failed to unpair."
-  unpair_ok=false
+  exit 1
+fi
+
+if [[ "${delete_dest:-}" =~ ^[Yy]$ ]]; then
+  rm -f "$SCAN_DESTINATION_FILE" || true
 fi
 
 info "  Removing Raspi from this computer's known_hosts..."
@@ -96,8 +98,4 @@ cat ~/.ssh/config || true
 echo ""
 echo "------------------------------------------------"
 
-if $unpair_ok; then
-  info "Unpairing completed on the Raspi."
-else
-  warn "Unpairing did not succeed on the Raspi. Please retry once the scanner is reachable."
-fi
+info "Unpairing completed on the Raspi."

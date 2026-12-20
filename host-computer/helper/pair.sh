@@ -28,58 +28,6 @@ local_hostname() {
   scutil --get LocalHostName 2>/dev/null || hostname -s
 }
 
-check_scanner_reachable() {
-  if ! ping -c 1 -W 1 filmkorn-scanner.local >/dev/null 2>&1; then
-    warn "Scanner could not be reached. Please connect your Scanner to Ethernet and turn it on, then try again."
-    if [[ "$(uname -s)" == "Darwin" ]]; then
-      local sharing_iface=""
-      if command -v ifconfig >/dev/null 2>&1; then
-        sharing_iface="$(ifconfig | awk '
-          /^[a-z0-9]/ {gsub(":", "", $1); iface=$1}
-          $1=="inet" && $2 ~ /^192\.168\.2\./ {print iface; exit}
-        ')"
-      fi
-      if [[ -n "$sharing_iface" ]]; then
-        warn "Detected Internet Sharing interface: ${sharing_iface} (192.168.2.x)."
-        warn "Attempting to add a route to 192.168.2.0/24..."
-        if sudo route -n add -net 192.168.2.0/24 -interface "$sharing_iface" >/dev/null 2>&1; then
-          if ping -c 1 -W 1 filmkorn-scanner.local >/dev/null 2>&1; then
-            return
-          fi
-        fi
-        warn "Route attempt did not restore reachability."
-      else
-        warn "If you use Internet Sharing, toggling it off/on can rebuild the bridge route."
-        warn "Or add a route manually: sudo route -n add -net 192.168.2.0/24 -interface bridge100"
-      fi
-    fi
-    exit 1
-  fi
-}
-
-wait_for_scanner_ssh() {
-  local -r max_wait=15
-  local waited=0
-  if ! command -v nc >/dev/null 2>&1; then
-    return 0
-  fi
-  while ! nc -z filmkorn-scanner.local 22 >/dev/null 2>&1; do
-    if [ "$waited" -ge "$max_wait" ]; then
-      warn "Scanner SSH did not become ready after ${max_wait}s."
-      read -r -p "Press Enter to keep waiting, or type 'q' to stop: " keep_waiting
-      if [[ "${keep_waiting:-}" =~ ^[Qq]$ ]]; then
-        return 1
-      fi
-      waited=0
-      continue
-    fi
-    warn "Waiting for scanner SSH... (${max_wait}s countdown: $((max_wait - waited))s)"
-    sleep 1
-    waited=$((waited + 1))
-  done
-  return 0
-}
-
 check_local_ssh_reachable() {
   if ! command -v nc >/dev/null 2>&1; then
     warn "nc (netcat) not found; skipping local SSH reachability check."
@@ -135,11 +83,9 @@ if ! command -v ssh-keygen >/dev/null 2>&1; then
 fi
 
 check_local_ssh_reachable
-check_scanner_reachable
-if ! wait_for_scanner_ssh; then
-  warn "Scanner SSH wait canceled by user."
-  exit 0
-fi
+SCRIPT_DIR="${host_dir}/helper"
+proxy=$(python3 "$SCRIPT_DIR/wired_scanner.py")
+wired=(-o ControlPath=none -o "$proxy")
 
 # Generate and deploy a keypair to control the scanning Raspi
 if ! $paired_exists; then
@@ -207,50 +153,39 @@ with open(path, "w", encoding="utf-8") as f:
 PY
 
 if ! $paired_exists; then
-  # Todo: Create a temporary password on the Raspi for initial pairing instead of using the default one. 
-  # Display it on the screen after a certain key combination was pressed on the scanner.
   warn "Please enter the password shown on the scanner screen."
   echo ""
   echo "To reveal the password:"
   echo "- Hold the ${BOLD}STOP button${RESET} until the Settings menu appears"
   echo "- Select ${BOLD}Start Pairing${RESET} to reveal the password"
-    ssh-keygen -R filmkorn-scanner.local 2>/dev/null || true
-  ssh-keyscan -H filmkorn-scanner.local 2>/dev/null | grep -v '^#' >> ~/.ssh/known_hosts || warn "Could not prefetch host key for filmkorn-scanner.local"
-  ssh_copy_tmp="$(mktemp)"
-  if ! ssh-copy-id \
-    -o StrictHostKeyChecking=accept-new \
-    -o PubkeyAuthentication=no \
-    -o PreferredAuthentications=password,keyboard-interactive \
-    -i ~/.ssh/id_filmkorn-scanner_ed25519.pub \
-    pi@filmkorn-scanner.local >/dev/null \
-    2>"$ssh_copy_tmp"
+  if ! ssh "${wired[@]}" -o StrictHostKeyChecking=accept-new -o PubkeyAuthentication=no \
+    -o PreferredAuthentications=password,keyboard-interactive pi@filmkorn-scanner.local \
+    'bash ~/Filmkorn-Raw-Scanner/raspi/pairing/authorize-host.sh' < ~/.ssh/id_filmkorn-scanner_ed25519.pub
   then
-    grep -v '^/usr/bin/ssh-copy-id: INFO:' "$ssh_copy_tmp" >&2 || true
-    rm -f "$ssh_copy_tmp"
-    warn "Failed to install SSH key on the scanner. Check the password and network connection."
+    warn "Failed to install SSH key on the scanner. Check the password and Ethernet connection."
     exit 1
   fi
-  grep -v '^/usr/bin/ssh-copy-id: INFO:' "$ssh_copy_tmp" >&2 || true
-  rm -f "$ssh_copy_tmp"
   copied_key=true
 fi
 
 if ! $paired_exists; then
   # On the Raspi, generate and deploy a keypair to send files to this computer
   info "Generating SSH keypair on the Raspi..."
-  ssh -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
+  ssh "${wired[@]}" -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
     pi@filmkorn-scanner.local \
     "rm -f ~/.ssh/id_filmkorn-scanner_ed25519 ~/.ssh/id_filmkorn-scanner_ed25519.pub && ssh-keygen -t ed25519 -q -f ~/.ssh/id_filmkorn-scanner_ed25519 -C pi@filmkorn-scanner -N ''"
   echo ""
   echo "When prompted, please enter the password ${BOLD}of this Mac${RESET} to allow receiving scanned film frames going forward."
-  ssh -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
-    pi@filmkorn-scanner.local -t \
-    "ssh-keyscan -H $(local_hostname).local >> ~/.ssh/known_hosts 2>/dev/null || true; ssh-copy-id -i ~/.ssh/id_filmkorn-scanner_ed25519.pub -o StrictHostKeyChecking=accept-new $(whoami)@$(local_hostname).local > /dev/null 2> /dev/null"
+  ssh "${wired[@]}" -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
+    -t pi@filmkorn-scanner.local \
+    "FILMKORN_PAIR_HOST=$(local_hostname).local ssh-copy-id -i ~/.ssh/id_filmkorn-scanner_ed25519.pub \
+      -o ControlPath=none -o ProxyUseFdpass=yes -o ProxyCommand=/home/pi/Filmkorn-Raw-Scanner/raspi/ethernet.py \
+      -o StrictHostKeyChecking=accept-new $(whoami)@$(local_hostname).local"
 fi
 
 if [ -f "$scan_destination_file" ]; then
   info "Configuring where on the Mac the scans should be stored..."
-  ssh -t -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
+  ssh "${wired[@]}" -t -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
     pi@filmkorn-scanner.local \
     "FORCE_COLOR=1 ./Filmkorn-Raw-Scanner/raspi/pairing/update-destination.sh -h $(whoami)@$(local_hostname).local -p \"$(cat "$scan_destination_file")\""
 else
@@ -262,10 +197,10 @@ echo ""
 info "Pairing successfully completed!"
 echo ""
 if $paired_exists || ${copied_key:-false}; then
-  if ssh -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
+  if ssh "${wired[@]}" -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
     pi@filmkorn-scanner.local "true" >/dev/null 2>&1; then
     info "Disabling password authentication on the Raspi..."
-    ssh -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
+    ssh "${wired[@]}" -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
       pi@filmkorn-scanner.local \
       "sudo mkdir -p /etc/ssh/sshd_config.d && echo 'PasswordAuthentication no' | sudo tee /etc/ssh/sshd_config.d/filmkorn-password.conf >/dev/null && (sudo systemctl reload ssh || sudo systemctl restart ssh)"
   else

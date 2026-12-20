@@ -102,12 +102,13 @@ if [ ! -w "$rawpath" ]; then
   exit 1
 fi
 
-info "Setting Scan Destination to ${rawpath}"
-echo "${rawpath}" > "$SCAN_DESTINATION_FILE"
+proxy=$(python3 "$SCRIPT_DIR/wired_scanner.py")
+wired=(-o ControlPath=none -o "$proxy")
 
 info "Propagating destination to the Raspi..."
-ssh -t -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
+ssh "${wired[@]}" -t -o IdentitiesOnly=yes -i ~/.ssh/id_filmkorn-scanner_ed25519 \
   pi@filmkorn-scanner.local \
   "FORCE_COLOR=1 ./Filmkorn-Raw-Scanner/raspi/pairing/update-destination.sh -h $(whoami)@$(local_hostname).local -p \"${rawpath}\""
 
+echo "${rawpath}" > "$SCAN_DESTINATION_FILE"
 info "Destination updated."

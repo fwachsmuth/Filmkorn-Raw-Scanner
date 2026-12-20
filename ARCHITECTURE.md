@@ -70,6 +70,7 @@ The firmware acts as an I2C slave. The Pi polls it; the controller queues one co
 The host Mac is entirely optional. When paired over Ethernet:
 
 - Receives DNG files from the Raspi in real time via **lsyncd + rsync** (rsync 3.x, SSH over eth0 only).
+- The Pi advertises `filmkorn-scanner.local` on Ethernet. The Mac pairing helper accepts that name only on an active Ethernet port or a wired Internet Sharing bridge. It binds SSH to that interface. The Pi checks the incoming address and return route before installing the Mac’s key.
 - Wi-Fi stays available for the monitor. For a paired Mac, `ethernet.py` resolves the Mac’s `.local` name on eth0 and hands SSH an IPv4 socket bound to that interface. If the cable fails, transfers wait for Ethernet. The Pi uses the same connection method when checking the destination.
 - Source files on the RAM disk are deleted after a successful transfer (`--remove-source-files`), keeping RAM usage flat.
 - Hosts the **pairing scripts** (`host-computer/`) that establish SSH trust, configure file sync paths, and install the Remote Login prerequisite.

@@ -43,6 +43,8 @@ if [ -f "$POLKIT_RULE_SRC" ]; then
     install -m 0644 "$POLKIT_RULE_SRC" "$POLKIT_RULE_DST"
 fi
 
+bash "${REPO_ROOT}/raspi/pairing/wired-discovery.sh"
+
 # --- NetworkManager Configuration ---
 
 # Ensure NetworkManager is managing wlan0 (required for WiFi setup to work)

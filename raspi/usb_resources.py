@@ -43,7 +43,7 @@ def _resources(repo, drive, paired):
             name = PAIR / "Contents" / item
             yield helper / name, MAC / name
         for item in ("install_remote_scanning.command", "install_remote_scanning.sh",
-                     "helper/pair.sh", "helper/set_scan_destination.sh", "helper/unpair.sh"):
+                     "helper/wired_scanner.py", "helper/pair.sh", "helper/set_scan_destination.sh", "helper/unpair.sh"):
             yield host / item, MAC / PAIR / "Contents/Resources/install" / item
 
     for source in (repo / PARTS).rglob("*"):

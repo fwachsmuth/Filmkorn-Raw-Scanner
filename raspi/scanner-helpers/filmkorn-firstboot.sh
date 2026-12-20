@@ -20,6 +20,8 @@ else
   echo "firstboot: raspi-config not found; skipping expand"
 fi
 
+bash /home/pi/Filmkorn-Raw-Scanner/raspi/pairing/wired-discovery.sh
+
 echo "firstboot: ensuring ssh host keys"
 ssh-keygen -A || true
 systemctl enable --now ssh || true
