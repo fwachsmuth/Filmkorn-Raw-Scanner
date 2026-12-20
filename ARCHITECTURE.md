@@ -28,6 +28,18 @@ Changing the exposure or resolution clears the reference. The scanner can take a
 
 The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, `1` and `2` all load as On. Changing the setting saves `3` for Off or `2` for On. Older firmware falls back to Daylight when it reads `3`.
 
+### Read-only monitor
+
+The monitor is off by default. To try it on a trusted LAN, run these commands on the idle Pi. The private link grants access to the display until the next reboot. HTTP carries the pictures and key in clear text.
+
+```sh
+openssl rand -hex 32 | sudo install -o pi -m 600 /dev/stdin /run/filmkorn-monitor.key
+sudo systemctl restart filmkorn-scanner
+echo "http://filmkorn-scanner.local:8777/#$(cat /run/filmkorn-monitor.key)"
+```
+
+The browser layers the existing menus and badges over a 640 × 480 preview. Pairing codes stay on HDMI. While a viewer is connected, the Pi copies up to five previews per second. During a scan it takes at most two per second, each from a request whose DNG was saved. HTTP threads encode the latest images and skip unchanged layers.
+
 ### Controller PCB — Hardware Interface
 
 The PCB is built around an **ATmega328P** (Pretty much an Arduino Pro Mini at 3.3V and 8 MHz). It owns everything physical:

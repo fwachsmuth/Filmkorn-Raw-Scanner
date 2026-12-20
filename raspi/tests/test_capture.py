@@ -35,7 +35,7 @@ class Capture(unittest.TestCase):
         state.raws_path = str(self.path)
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
-            camera_running=True, shutter_speed=None,
+            camera_running=True, shutter_speed=None, display=scanner.monitor.Monitor(),
             last_status_screen=None, ready_to_scan=False, ready_screen_polling=True,
             last_shutter_value=None,
             preview_zoom=0, raw_preview=None, current_screen=None, ssh_subprocess=None,
@@ -80,6 +80,23 @@ class Capture(unittest.TestCase):
         self.assertIsNotNone(scanner.state.flat_capture)
         scanner.state.flat_capture.after = 0
 
+    def test_monitor_hides_pairing_and_skips_transport_frames(self):
+        overlay = np.zeros((480, 640, 4), dtype="u1")
+        with patch.object(scanner, "pairing_mode", True):
+            scanner._set_overlay(overlay)
+        self.camera.set_overlay.assert_called_with(overlay)
+        self.assertIsNone(scanner.display.overlay)
+        scanner.state.scanning = True
+        scanner.clear_overlay()
+        scanner.display.snapshot({})
+        request = MagicMock()
+        scanner._monitor_frame(request)
+        request.make_array.assert_not_called()
+        scanner.state.scanning = False
+        scanner.clear_overlay()
+        scanner._monitor_frame(request)
+        request.make_array.assert_called_once_with("main")
+
     def test_empty_gate_then_film_sequence(self):
         cmd = scanner.Command
         self.send(cmd.SET_INITVALUES, 400)
@@ -111,11 +128,13 @@ class Capture(unittest.TestCase):
         request = self.camera.capture_request.return_value
         request.save_dng.side_effect = lambda out, name: out.write(film)
         request.get_metadata.return_value = {"ExposureTime": scanner.shutter_speed}
+        scanner.display.snapshot({})
         with patch.multiple(scanner, _last_frame_sensor_ts=None, _last_frame_mono_ts=None,
                             _last_shoot_raw_end_time=None):
             for number in (1, 2):
                 self.send(cmd.SHOOT_RAW)
                 self.assertEqual(self.path.with_name(f"{number:08d}.dng").read_bytes()[-1], 0)
+        self.assertIs(scanner.display.frame, request.make_array.return_value)
         self.assertEqual(self.path.read_bytes(), flat)
         self.assertEqual(scanner.state.raw_count, 3)
 

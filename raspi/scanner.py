@@ -32,6 +32,9 @@ from libcamera import Transform, controls
 from datetime import datetime
 from raw_histogram import ExposureCalibration, RawPreview
 from usb_resources import sync_usb_resources
+import monitor
+
+display = monitor.Monitor()
 
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.append(os.path.join(repo_root, "host-computer", "dng-tool", "tools"))
@@ -3082,6 +3085,16 @@ def _menu_select():
     # Language submenu entry is handled via Command.LOCALE_ENTER from Arduino.
     # All other submenu transitions are also driven by Arduino commands.
 
+def _set_overlay(overlay):
+    camera.set_overlay(overlay)
+    if pairing_mode:
+        display.screen(mode="Pair on the scanner")
+    elif current_screen:
+        display.screen(overlay, "Menu" if menu_mode else "Status")
+    else:
+        display.screen(overlay, "Scanning" if state.scanning else "Preview")
+
+
 def _apply_overlay_if_ready():
     global pending_overlay, overlay_supported, overlay_retry_count, overlay_retry_timer
     if no_camera:
@@ -3095,7 +3108,7 @@ def _apply_overlay_if_ready():
     ):
         return
     try:
-        camera.set_overlay(pending_overlay)
+        _set_overlay(pending_overlay)
     except RuntimeError as exc:
         if "Overlays not supported" in str(exc):
             overlay_retry_count += 1
@@ -3120,7 +3133,7 @@ def clear_overlay():
     pending_overlay = None
     current_screen = None
     if overlay_ready:
-        camera.set_overlay(None)
+        _set_overlay(None)
 
 
 def _is_ethernet_up() -> bool:
@@ -3454,6 +3467,7 @@ def _enter_sleep_mode():
         camera_running = False
     preview_started = False
     sleep_mode = True
+    display.screen(mode="Asleep")
     subprocess.run(
         ["sudo", "systemctl", "start", "filmkorn-sleep.service"],
         check=False,
@@ -3649,7 +3663,7 @@ def _reconfigure_camera(raw_size):
     overlay_ready = True
     overlay_supported = True
     if overlay_snapshot is not None:
-        camera.set_overlay(overlay_snapshot)
+        _set_overlay(overlay_snapshot)
     if current_screen:
         show_screen(current_screen)
     elif preview_zoom > 1:
@@ -3860,6 +3874,11 @@ def _poll_flat():
         state.flat_capture = None
         logging.info("Empty gate ready at %d µs", shutter_speed)
         _show_preview_shutter(confirm=bool(state.exposure_notice_until))
+
+
+def _monitor_frame(request):
+    if not state.scanning and not sleep_mode and not current_screen:
+        display.capture(request)
 
 
 def _preview_frame(request):
@@ -5139,6 +5158,7 @@ def shoot_raw(arg_bytes=None):
             state.stop_scan()
             show_screen("dng-error")
             return
+        display.capture(request)
     finally:
         if request is not None:
             request.release()
@@ -5388,6 +5408,7 @@ def setup():
 
     # Instanziate things
     state = State()
+    monitor.start(display)
     global no_camera
     try:
         if not Picamera2.global_camera_info():
@@ -5397,6 +5418,7 @@ def setup():
         tuning = Picamera2.load_tuning_file('imx477_scientific.json')
         camera = Picamera2(tuning=tuning)
         camera.pre_callback = _preview_frame
+        camera.post_callback = _monitor_frame
         global raw_format
         for candidate in camera.sensor_modes:
             if candidate.get("bit_depth") == SENSOR_BIT_DEPTH:
@@ -5421,6 +5443,7 @@ def setup():
         no_camera = True
         camera = None
         current_screen = "no-camera-connected"
+        display.screen(mode="No camera connected")
         _show_tty_warning("No Camera Connected")
 
     # Check USB filesystem if in local storage mode

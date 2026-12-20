@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Filmkorn · Monitor</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; min-height: 100svh; display: grid; place-items: center;
+         background: #101413; color: #eef4ed; font: 16px system-ui, sans-serif }
+  main { width: min(94vw, 110svh, 960px) }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: .6rem;
+           margin-bottom: 12px; font-size: clamp(13px, 2vw, 17px) }
+  strong { letter-spacing: .03em }
+  span { color: #a4b4aa; font-weight: 400 }
+  output { color: #a8e3bc; text-align: right }
+  output::before { content: '●'; margin-right: .4em; font-size: .75em }
+  .waiting { color: #ebbf83 }
+  section { position: relative; aspect-ratio: 4/3; background: black;
+            box-shadow: 0 0 0 1px #303935; overflow: hidden; border-radius: 4px }
+  img { position: absolute; inset: 0; width: 100%; height: 100% }
+  img:not([src]) { display: none }
+</style>
+<main>
+  <header><strong>Filmkorn <span>Monitor</span></strong><output class="waiting">Connecting…</output></header>
+  <section aria-label="Scanner display"><img id="jpeg" alt=""><img id="png" alt=""></section>
+</main>
+<script>
+const statusLine = document.querySelector('output');
+if (location.hash) {
+  sessionStorage.keyForMonitor = location.hash.slice(1);
+  history.replaceState(null, '', '/');
+}
+const key = sessionStorage.keyForMonitor;
+const headers = {Authorization: 'Bearer ' + key};
+function statusText(text, waiting) {
+  statusLine.textContent = text;
+  statusLine.classList.toggle('waiting', waiting);
+}
+async function refresh() {
+  let delay = 1000;
+  try {
+    if (document.hidden) return;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    let view;
+    try {
+      const response = await fetch('/view', {headers, signal:controller.signal});
+      if (response.status === 401) {
+        statusText('Open your private monitor link', true);
+        return;
+      }
+      if (!response.ok) throw Error();
+      view = await response.json();
+    } finally { clearTimeout(timeout); }
+    for (const kind of ['jpeg', 'png']) {
+      const image = document.getElementById(kind);
+      if (view[kind]) image.src = view[kind];
+      if (view[kind] === null) image.removeAttribute('src');
+      headers['X-' + kind] = view[kind + 'Id'];
+    }
+    statusText(view.mode, false);
+    delay = view.mode === 'Preview' ? 200 : 400;
+  } catch {
+    statusText('Disconnected · Retrying…', true);
+  } finally { setTimeout(refresh, delay); }
+}
+if (key) refresh();
+else statusText('Open your private monitor link', true);
+</script>
+</html>
