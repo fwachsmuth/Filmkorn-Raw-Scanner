@@ -105,6 +105,39 @@ class Capture(unittest.TestCase):
             state.stop_scan()
             self.assertFalse(any("nmcli" in c.args[0] for c in run.call_args_list))
 
+    def test_private_menu_follows_controller_and_never_mirrors_the_code(self):
+        cmd = scanner.Command
+        display = scanner.display
+        display.controls.ready = True
+        with patch.multiple(scanner, menu_mode=False, menu_selected=0, menu_scroll_offset=0,
+                            MENU_ITEMS=scanner.BASE_MENU_ITEMS, remote_panel=None,
+                            _build_menu_overlay=MagicMock(return_value=np.zeros((8, 8, 4), dtype="u1"))), \
+                patch.object(scanner.monitor, "SAVED_CONTROL", self.path.parent / "remote.key"), \
+                patch.object(scanner.monitor, "change_control", return_value="ab" * 32) as change, \
+                patch("remote_panel._host", return_value="scanner.local"):
+            self.send(cmd.MENU_ENTER, 0)
+            self.send(cmd.MENU_PREV)
+            self.assertEqual(scanner.MENU_ITEMS[scanner.menu_selected], "menu.item.factory-reset")
+            self.send(cmd.MENU_ENTER, 12)
+            self.send(cmd.MENU_PREV)
+            self.assertEqual(scanner.MENU_ITEMS[scanner.menu_selected], "menu.item.remote")
+            self.assertTrue(display.controls.local_only)
+            self.assertFalse(display.controls.press("forward", display.controls.ticket(display.context),
+                                                    display.context))
+            self.send(cmd.REMOTE_ENTER)
+            change.assert_not_called()
+            self.send(cmd.REMOTE_CONFIRM)
+            change.assert_called_once_with(display, True)
+            self.assertEqual(scanner.remote_panel.page, "code")
+            self.assertEqual(self.camera.set_overlay.call_args.args[0].shape, (480, 640, 4))
+            self.assertIsNone(scanner.pending_overlay)
+            self.assertEqual(display.mode, scanner.monitor.PRIVATE_SCREEN)
+            self.assertIsNone(display.overlay)
+            self.send(cmd.REMOTE_CANCEL)
+            self.assertIsNone(scanner.remote_panel)
+            self.assertEqual(display.mode, "Menu")
+            self.assertEqual(display.overlay.shape, (8, 8, 4))
+
     def test_remote_requires_controller_support_and_stops_before_ready(self):
         controls = scanner.display.controls
         controls.enabled = True

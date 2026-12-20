@@ -30,7 +30,13 @@ The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, 
 
 ### Browser monitor and remote control
 
-The monitor is off by default. To try it on a trusted LAN, run these commands on the idle Pi. The private link grants access to the display until the next reboot. HTTP carries the pictures and key in clear text.
+On the scanner, hold **Stop** for two seconds to open Settings. Press **Up** once to reach **Remote Control**, then **OK**. Choose **Enable** the first time. Scan the QR code with a phone on the same network and bookmark the page. Press **Back** twice on the scanner to return to the preview or status screen. Only the physical buttons work while the QR code is open.
+
+Anyone with the link can move film. Keep the bookmark private and use a trusted network. HTTP carries the pictures and key in clear text. The Pi stores the key in `~/.config/filmkorn/remote.key` with owner-only permissions. It survives sleep and reboots. The code uses the Wi-Fi address when available and the Ethernet address otherwise. If the address changes, scan the code again.
+
+To revoke the link, open **Remote Control → Options** on the scanner. **Create new link** replaces the key and **Turn off remote control** removes it. Factory reset also removes the key. Remote control is off by default.
+
+For a separate read-only link until the next reboot, run these commands on the idle Pi.
 
 ```sh
 openssl rand -hex 32 | sudo install -o pi -m 600 /dev/stdin /run/filmkorn-monitor.key
@@ -39,14 +45,6 @@ echo "http://filmkorn-scanner.local:8777/#$(cat /run/filmkorn-monitor.key)"
 ```
 
 The browser layers the existing menus and badges over a 640 × 480 preview. Pairing codes stay on HDMI. While a viewer is connected, the Pi copies up to five previews per second during setup. During a scan it offers the preview from each saved film frame. Slow viewers skip to the latest frame. HTTP threads encode the images and reuse unchanged badges.
-
-For remote control, create a second key alongside the monitor key. Anyone with this second link can move film. Keep it private and use it only on a trusted network. Run these commands on the idle Pi.
-
-```sh
-openssl rand -hex 32 | sudo install -o pi -m 600 /dev/stdin /run/filmkorn-control.key
-sudo systemctl restart filmkorn-scanner
-echo "http://filmkorn-scanner.local:8777/#$(cat /run/filmkorn-control.key)"
-```
 
 The eight buttons follow the order on the PCB. Hold **Stop** for two seconds to open settings. Hold **Lamp** for two seconds at 1× with the lamp on to measure exposure. In settings, the arrow buttons become Back, Up, Down and OK. Start motor calibration, pairing, firmware updates and factory reset at the scanner.
 

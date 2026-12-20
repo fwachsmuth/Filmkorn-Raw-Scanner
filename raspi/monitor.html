@@ -18,6 +18,7 @@
   .waiting { color: #ebbf83 }
   section { position: relative; aspect-ratio: 4/3; background: black;
             box-shadow: 0 0 0 1px #2b3a51; overflow: hidden; border-radius: 4px }
+  section p { position: absolute; inset: 0; align-content: center; padding: 8%; text-align: center }
   img { position: absolute; inset: 0; width: 100%; height: 100% }
   img:not([src]) { display: none }
   main:has(#panel:not([hidden])) { width: min(96vw, max(320px, calc(128svh - 200px)), 960px) }
@@ -51,7 +52,9 @@
 </style>
 <main>
   <header><div><strong>Filmkorn</strong> <span>Monitor</span></div><output class="waiting">Connecting…</output></header>
-  <section aria-label="Scanner display"><img id="jpeg" alt=""><img id="png" alt=""></section>
+  <section aria-label="Scanner display"><img id="jpeg" alt=""><img id="png" alt="">
+    <p hidden>Press Back twice on the scanner to start using the remote.</p>
+  </section>
   <div id="panel" role="group" aria-label="Scanner controls" hidden>
     <button data-key="lamp" title="Lamp · Hold for auto exposure"><svg viewBox="0 0 40 40"><path fill="currentColor" d="M14 26a10 10 0 1 1 12 0l-2 6h-8z"/><path stroke="currentColor" stroke-width="2" d="M16 35h8m-6 3h4M20 5V0M11 8 8 3m-2 11-5-3m4 10H0m29-13 3-5m2 11 5-3m-4 10h5"/></svg><span>Lamp</span></button>
     <button data-key="zoom" title="Cycle through 1×, 3× and 6×"><svg viewBox="0 0 40 40"><g fill="none" stroke="currentColor"><circle cx="16" cy="16" r="12" stroke-width="3"/><path d="M25 25 37 37" stroke-width="5"/><path d="M9 16a7 7 0 0 1 7-7" stroke-width="1.5"/></g></svg><span>Zoom</span></button>
@@ -66,11 +69,14 @@
 </main>
 <script>
 const statusLine = document.querySelector('output');
-if (location.hash) {
+// A bookmark made from the scanner's QR code must work in a new tab.
+const privateLink = location.hash.startsWith('#remote=');
+if (location.hash && !privateLink) {
   sessionStorage.keyForMonitor = location.hash.slice(1);
   history.replaceState(null, '', '/');
 }
-const key = sessionStorage.keyForMonitor;
+const key = privateLink ? location.hash.slice('#remote='.length) : sessionStorage.keyForMonitor;
+window.addEventListener('hashchange', () => location.reload());
 const headers = {Authorization: 'Bearer ' + key};
 const panel = document.querySelector('#panel');
 const hint = document.querySelector('#hint');
@@ -250,9 +256,11 @@ function updatePanel(view) {
   ticket = view.ticket;
   lastView = performance.now();
   panel.hidden = hint.hidden = !ticket;
-  document.querySelector('header strong').textContent = ticket ? 'Filmkorn Scanner' : 'Filmkorn';
-  document.querySelector('header span').textContent = ticket ? 'Remote' : 'Monitor';
-  document.title = ticket ? 'Filmkorn Scanner Remote' : 'Filmkorn · Monitor';
+  const remote = privateLink || ticket;
+  document.querySelector('section p').hidden = mode !== 'Remote setup';
+  document.querySelector('header strong').textContent = remote ? 'Filmkorn Scanner' : 'Filmkorn';
+  document.querySelector('header span').textContent = remote ? 'Remote' : 'Monitor';
+  document.title = remote ? 'Filmkorn Scanner Remote' : 'Filmkorn · Monitor';
   if (!ticket) return;
   const menu = mode === 'Menu';
   if (menu) advanceMenu();
@@ -292,7 +300,8 @@ async function refresh() {
       const response = await fetch('/view', {headers, signal:controller.signal});
       if (response.status === 401) {
         updatePanel({});
-        statusText('Open your private monitor link', true);
+        for (const kind of ['jpeg', 'png']) document.getElementById(kind).removeAttribute('src');
+        statusText(privateLink ? 'Scan the current QR code on the scanner' : 'Open your private monitor link', true);
         return;
       }
       if (!response.ok) throw Error();

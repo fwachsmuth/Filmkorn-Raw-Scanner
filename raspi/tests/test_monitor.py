@@ -1,10 +1,11 @@
-"""Check the read-only monitor with a loopback client and no camera."""
+"""Exercise the monitor and private controls on loopback without a camera."""
 
 import base64
 import http.client
 import json
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
@@ -13,11 +14,123 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import monitor
+import remote_panel
+from remote_panel import RemotePanel
+
+
+class RemoteAccessTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        files = patch.multiple(monitor, KEY_FILE=folder / "viewer", CONTROL_FILE=folder / "trial",
+                               SAVED_CONTROL=folder / "config" / "remote.key", ADDRESS=("127.0.0.1", 0))
+        files.start()
+        self.addCleanup(files.stop)
+        name = patch.object(remote_panel, "_host", return_value="scanner.local")
+        name.start()
+        self.addCleanup(name.stop)
+        self.display = monitor.Monitor()
+        self.addCleanup(self.close_server)
+
+    def close_server(self):
+        if self.display.server:
+            self.display.server.shutdown()
+            self.display.server.server_close()
+            self.display.server = None
+
+    def request(self, key, status, button=None):
+        client = http.client.HTTPConnection(*self.display.server.server_address, timeout=2)
+        try:
+            headers = {"Authorization": "Bearer " + key}
+            if button:
+                client.request("POST", "/press", headers={**headers, "X-Button": button})
+            else:
+                client.request("GET", "/view", headers=headers)
+            response = client.getresponse()
+            self.assertEqual(response.status, status)
+            return response.read()
+        finally:
+            client.close()
+
+    def test_enable_restart_replace_and_disable(self):
+        monitor.start(self.display)
+        self.assertIsNone(self.display.server)
+        panel = RemotePanel(self.display)
+        self.assertEqual(panel.page, "enable")
+        self.assertFalse(monitor.SAVED_CONTROL.exists())
+        self.display.screen(mode=monitor.PRIVATE_SCREEN)
+        panel.confirm()
+        self.assertEqual(panel.page, "code")
+        key = monitor.SAVED_CONTROL.read_text()
+        self.assertEqual(monitor.SAVED_CONTROL.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(key), 64)
+        private = json.loads(self.request(key, 200))
+        self.assertNotIn("ticket", private)
+        self.assertIsNone(private["png"])
+        self.assertIsNone(private["jpeg"])
+        self.request(key, 409, "stop")
+        self.close_server()
+        self.display = monitor.Monitor()
+        monitor.start(self.display)
+        self.display.controls.ready = True
+        self.display.screen(mode="Status")
+        self.assertIn("ticket", json.loads(self.request(key, 200)))
+        panel = RemotePanel(self.display)
+        self.assertEqual(panel.page, "code")
+        self.request(key, 202, "stop")
+        panel.confirm()
+        panel.move(1)
+        panel.confirm()
+        self.assertEqual(panel.page, "code")
+        self.assertIsNone(self.display.controls.take(self.display.context))
+        self.request(key, 401)
+        self.request(key, 403, "stop")
+        new_key = monitor.SAVED_CONTROL.read_text()
+        self.request(new_key, 200)
+        panel.confirm()
+        panel.move(-1)
+        panel.confirm()
+        self.assertEqual(panel.page, "enable")
+        self.assertFalse(monitor.SAVED_CONTROL.exists())
+        self.assertIsNone(self.display.server)
+        monitor.start(self.display)
+        self.assertIsNone(self.display.server)
+
+    def test_trial_links_cannot_return_after_revocation(self):
+        viewer, trial = "a" * 64, "b" * 64
+        monitor.KEY_FILE.write_text(viewer)
+        monitor.CONTROL_FILE.write_text(trial)
+        monitor.start(self.display)
+        self.request(trial, 200)
+        key = monitor.change_control(self.display, True)
+        self.request(trial, 401)
+        self.request(viewer, 403, "stop")
+        monitor.change_control(self.display, False)
+        self.request(key, 401)
+        self.close_server()
+        monitor.start(self.display)
+        self.request(viewer, 200)
+        self.request(trial, 401)
+        monitor.change_control(self.display, True)
+        monitor.change_control(self.display, False, factory_reset=True)
+        self.assertFalse(monitor.SAVED_CONTROL.exists())
+        monitor.start(self.display)
+        self.assertIsNone(self.display.server)
 
 
 class MonitorTest(unittest.TestCase):
     def setUp(self):
         self.display = monitor.Monitor()
+
+    def test_remote_prefers_wifi_address_then_ethernet(self):
+        with patch.object(remote_panel.subprocess, "run") as run:
+            links = [{"ifname": "eth0", "addr_info": [{"local": "192.168.2.3"}]},
+                     {"ifname": "wlan0", "addr_info": [{"local": "192.168.1.8"}]}]
+            run.return_value.stdout = json.dumps(links)
+            self.assertEqual(remote_panel._host(), "192.168.1.8")
+            run.return_value.stdout = json.dumps(links[:1])
+            self.assertEqual(remote_panel._host(), "192.168.2.3")
 
     def test_authentication_and_screen_changes(self):
         server = monitor.Server(("127.0.0.1", 0), self.display, "test", "control")

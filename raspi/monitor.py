@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import tempfile
 import threading
 import time
 
@@ -17,6 +18,9 @@ from PIL import Image
 
 KEY_FILE = Path("/run/filmkorn-monitor.key")
 CONTROL_FILE = Path("/run/filmkorn-control.key")
+SAVED_CONTROL = Path.home() / ".config" / "filmkorn" / "remote.key"
+ADDRESS = ("0.0.0.0", 8777)
+PRIVATE_SCREEN = "Remote setup"
 
 # ControlButton values in scan-controller.ino. The menu bit prevents a late
 # navigation press from moving film after someone exits settings at the panel.
@@ -37,6 +41,11 @@ class Controls:
         self._pending = None
         self._run = None
         self._renewed = 0
+
+    def reset(self):
+        with self._lock:
+            self._tickets.clear()
+            self._pending = self._run = None
 
     def ticket(self, context):
         with self._lock:
@@ -127,6 +136,7 @@ class Monitor:
         self._lock = threading.Lock()
         self._cached = {}
         self.controls = Controls()
+        self.server = None
         self.context = (self.mode, 0, 0)
         self._menu_page = None
 
@@ -168,7 +178,7 @@ class Monitor:
             context = self.context
             mode, revision, page = context
             result = {"mode": mode}
-            if control and self.controls.ready:
+            if control and self.controls.ready and mode != PRIVATE_SCREEN:
                 result["ticket"] = self.controls.ticket(context)
                 result["localOnly"] = self.controls.local_only
                 if mode == "Menu":
@@ -192,12 +202,14 @@ class Monitor:
 class Server(ThreadingHTTPServer):
     def __init__(self, address, monitor, key, control_key=None):
         self.monitor = monitor
-        self.auth = "Bearer " + key
+        self.access = threading.Lock()
+        self.auth = "Bearer " + key if key else None
         self.control_auth = "Bearer " + control_key if control_key and control_key != key else None
-        monitor.controls.enabled = bool(self.control_auth)
         self.page = Path(__file__).with_name("monitor.html").read_bytes()
         self.slots = threading.BoundedSemaphore(6)
         super().__init__(address, Handler)
+        monitor.controls.enabled = bool(self.control_auth)
+        monitor.server = self
 
     def process_request(self, request, address):
         if not self.slots.acquire(False):
@@ -223,13 +235,17 @@ class Handler(BaseHTTPRequestHandler):
             self.headers.get("Authorization", "").encode(), expected.encode())
 
     def do_POST(self):
-        if self.path != "/press" or not self.authorized(self.server.control_auth):
-            self.reply(403)
-            return
         monitor = self.server.monitor
-        ok = monitor.controls.press(self.headers.get("X-Button"), self.headers.get("X-Ticket"),
-                                    monitor.context, self.headers.get("X-Run"))
-        self.reply(202 if ok else 409)
+        with self.server.access:
+            if self.path != "/press" or not self.authorized(self.server.control_auth):
+                status = 403
+            elif monitor.context[0] == PRIVATE_SCREEN:
+                status = 409
+            else:
+                ok = monitor.controls.press(self.headers.get("X-Button"), self.headers.get("X-Ticket"),
+                                            monitor.context, self.headers.get("X-Run"))
+                status = 202 if ok else 409
+        self.reply(status)
 
     def reply(self, status, content=b"", mime="text/plain"):
         self.send_response(status)
@@ -255,24 +271,82 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, self.server.monitor.snapshot(versions, control), "application/json")
 
 
+def _read_key(path):
+    if not path.exists():
+        return None
+    key = path.read_text(encoding="ascii", errors="replace").strip()
+    if len(key) == 64 and all(c in "0123456789abcdef" for c in key):
+        return key
+    if key:
+        logging.warning("Ignoring invalid key in %s", path)
+    return None
+
+
+def _listen(monitor, viewer, control):
+    server = Server(ADDRESS, monitor, viewer, control)
+
+    def serve():
+        os.nice(10)  # Only the HTTP thread and its children on Linux.
+        server.serve_forever(poll_interval=0.1)
+
+    threading.Thread(target=serve, name="monitor", daemon=True).start()
+    logging.info("Monitor listening on port %d", server.server_port)
+    return server
+
+
 def start(monitor):
-    if not KEY_FILE.exists():
-        return
     try:
-        key = KEY_FILE.read_text().strip()
-        if len(key) != 64 or not all(c in "0123456789abcdef" for c in key):
-            raise ValueError("Invalid monitor key")
-        control = CONTROL_FILE.read_text().strip() if CONTROL_FILE.exists() else None
-        if control and (len(control) != 64 or not all(c in "0123456789abcdef" for c in control)):
-            logging.warning("Invalid control key. Monitor is read-only.")
-            control = None
-        server = Server(("0.0.0.0", 8777), monitor, key, control)
-
-        def serve():
-            os.nice(10)  # On Linux this affects only this thread and its children.
-            server.serve_forever()
-
-        threading.Thread(target=serve, name="monitor", daemon=True).start()
-        logging.info("Monitor listening on port 8777")
+        viewer = _read_key(KEY_FILE)
+        control = _read_key(SAVED_CONTROL)
+        if viewer and not SAVED_CONTROL.exists():
+            control = _read_key(CONTROL_FILE)  # Temporary trial link, valid only this boot.
+        if viewer or control:
+            _listen(monitor, viewer, control)
     except Exception:
         logging.exception("Could not start the monitor")
+
+
+def _save_control(key, factory_reset):
+    # The /run files may belong to a directory only root can write. Invalidate
+    # the trial key in place so it cannot return on the next service restart.
+    if CONTROL_FILE.exists():
+        CONTROL_FILE.write_bytes(b"")
+    if factory_reset and KEY_FILE.exists():
+        KEY_FILE.write_bytes(b"")
+    if not key:
+        SAVED_CONTROL.unlink(missing_ok=True)
+        return
+    SAVED_CONTROL.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=SAVED_CONTROL.parent) as temp:
+        path = Path(temp) / "key"
+        with path.open("xb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(key.encode("ascii"))
+            f.flush()
+            os.fsync(f.fileno())
+        path.replace(SAVED_CONTROL)
+
+
+def change_control(monitor, enable, *, factory_reset=False):
+    """Only the physical panel can enable, rotate or revoke the private link."""
+    key = secrets.token_hex(32) if enable else None
+    server = monitor.server
+    if not server:
+        if not key:
+            _save_control(None, factory_reset)
+            return
+        server = _listen(monitor, None, None)
+    try:
+        with server.access:
+            _save_control(key, factory_reset)
+            if factory_reset:
+                server.auth = None
+            server.control_auth = "Bearer " + key if key else None
+            monitor.controls.enabled = monitor.controls.ready = bool(key)
+            monitor.controls.reset()
+    finally:
+        if not server.auth and not server.control_auth:
+            server.shutdown()
+            server.server_close()
+            monitor.server = None
+    return key

@@ -162,6 +162,11 @@ enum Command
   // Board revision (bidirectional)
   CMD_BOARD_REV        = 73,   // Arduino → Pi: [letter] — board revision letter (ASCII)
   CMD_TOGGLE_EXPOSURE  = 74,   // Arduino → Pi: long LIGHT, with current pot reading
+  CMD_REMOTE_ENTER     = 75,
+  CMD_REMOTE_PREV      = 76,
+  CMD_REMOTE_NEXT      = 77,
+  CMD_REMOTE_CONFIRM   = 78,
+  CMD_REMOTE_CANCEL    = 79,
   CMD_TELL_BOARD_REV   = 139,  // Pi → Arduino: request board revision
   CMD_REMOTE_BUTTON    = 140
 };
@@ -190,7 +195,8 @@ enum MenuState {
   MENU_LOGS,      // Debug log submenu
   MENU_UNPAIR,    // Factory reset submenu
   MENU_LOCALE,    // Language selection submenu
-  MENU_FILMEND    // Film-end sensor submenu
+  MENU_FILMEND,   // Film-end sensor submenu
+  MENU_REMOTE     // Private link, physical panel only
 };
 
 enum MenuItem {
@@ -205,7 +211,8 @@ enum MenuItem {
   MENU_ITEM_UPDATE = 8,
   MENU_ITEM_LOGS = 9,
   MENU_ITEM_UNPAIR = 10,
-  MENU_ITEM_COUNT = 11
+  MENU_ITEM_REMOTE = 11,
+  MENU_ITEM_COUNT = 12
 };
 
 
@@ -760,7 +767,25 @@ void readFilmEndSensor() {
 
 void handleMenuSystem() {
   currentButton = pollButtons();
-  
+
+  if (menuState == MENU_REMOTE) {
+    if (currentButton != prevButton && nextPiCmd == CMD_NONE) {
+      switch (currentButton) {
+        case REV1:   nextPiCmd = CMD_REMOTE_PREV; break;
+        case FWD1:   nextPiCmd = CMD_REMOTE_NEXT; break;
+        case RUNFWD: nextPiCmd = CMD_REMOTE_CONFIRM; break;
+        case RUNREV:
+        case STOP:
+          menuState = MENU_MAIN;
+          nextPiCmd = CMD_REMOTE_CANCEL;
+          break;
+        default: break;
+      }
+    }
+    prevButton = currentButton;
+    return;
+  }
+
   if (menuState == MENU_MAIN) {
     // Main menu navigation
     if (currentButton != prevButton) {
@@ -828,6 +853,10 @@ void handleMenuSystem() {
             case MENU_ITEM_UNPAIR:
               menuState = MENU_UNPAIR;
               nextPiCmd = CMD_UNPAIR_ENTER;
+              break;
+            case MENU_ITEM_REMOTE:
+              menuState = MENU_REMOTE;
+              nextPiCmd = CMD_REMOTE_ENTER;
               break;
             case MENU_ITEM_LANGUAGE:
               menuState = MENU_LOCALE;
@@ -1358,7 +1387,7 @@ ControlButton remoteButton(bool panelFree) {
     received = remoteReceived;
     remotePending = 0;
   }
-  if (!code) return NONE;
+  if (!code || menuState == MENU_REMOTE) return NONE;
   if (code == REMOTE_RELEASE) {
     if (remoteRun) stopMotor();
     return NONE;
@@ -1378,7 +1407,7 @@ ControlButton remoteButton(bool panelFree) {
     if (key == RUNFWD && (menuState == MENU_UPDATE || menuState == MENU_UNPAIR ||
         (menuState == MENU_MAIN && (menuSelected == MENU_ITEM_CALIB_MOTOR ||
           menuSelected == MENU_ITEM_UNPAIR || menuSelected == MENU_ITEM_UPDATE ||
-          menuSelected == MENU_ITEM_PAIRING)))) return NONE;
+          menuSelected == MENU_ITEM_PAIRING || menuSelected == MENU_ITEM_REMOTE)))) return NONE;
     return key;
   }
   if (motorState != STOPPED || singleStepInProgress) return NONE;
@@ -1583,7 +1612,7 @@ void i2cReceive(int howMany) {
   }
   if ((Command)i2cCommand == CMD_MENU_EXIT) {
     // If we're in a submenu, go back to main menu; otherwise exit completely
-    if (menuState != MENU_IDLE && menuState != MENU_MAIN) {
+    if (menuState != MENU_IDLE && menuState != MENU_MAIN && menuState != MENU_REMOTE) {
       menuState = MENU_MAIN;
       // Clear submenu modes
       updateMode = false;
@@ -1686,6 +1715,9 @@ void i2cRequest() {
   }
   if (cmdToSend == CMD_MOTOR_CALIB_RESULT) {
     response[1] = motorMinDuty;
+  }
+  if (cmdToSend == CMD_MENU_ENTER) {
+    response[1] = MENU_ITEM_COUNT;
   }
   if (cmdToSend == CMD_BOARD_REV) {
     response[1] = (uint8_t)boardRevision;

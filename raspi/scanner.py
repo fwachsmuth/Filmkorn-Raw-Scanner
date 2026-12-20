@@ -33,6 +33,7 @@ from datetime import datetime
 from raw_histogram import ExposureCalibration, RawPreview
 from usb_resources import sync_usb_resources
 import monitor
+from remote_panel import RemotePanel
 import ethernet
 
 display = monitor.Monitor()
@@ -162,6 +163,7 @@ AWB_FILE = os.path.join(os.path.dirname(__file__), ".awb_mode")
 menu_mode = False
 menu_selected = 0
 menu_scroll_offset = 0
+remote_panel = None
 # Scan target selection
 target_mode = False
 target_selected = 0
@@ -186,7 +188,7 @@ wifi_selected = 0
 wifi_scroll_offset = 0
 wifi_portal_process = None  # Subprocess running the captive portal
 WIFI_NETWORKS_FILE = os.path.join(os.path.dirname(__file__), ".wifi_networks")
-MENU_ITEMS = [
+BASE_MENU_ITEMS = [
     "menu.item.language",
     "menu.item.calibrate-motor",
     "menu.item.capture-latency",
@@ -199,6 +201,7 @@ MENU_ITEMS = [
     "menu.item.create-debug-log",
     "menu.item.factory-reset",
 ]
+MENU_ITEMS = BASE_MENU_ITEMS
 
 # --- Localization ---
 LOCALE_OPTIONS = [
@@ -493,6 +496,11 @@ class Command(enum.Enum):
     TELL_BOARD_REV = 139  # Pi → Arduino: request board revision
     REMOTE_BUTTON = 140
     TOGGLE_EXPOSURE = 74  # Arduino → Pi: long LIGHT with current pot reading
+    REMOTE_ENTER = 75
+    REMOTE_PREV = 76
+    REMOTE_NEXT = 77
+    REMOTE_CONFIRM = 78
+    REMOTE_CANCEL = 79
 
 def process_is_running(contents: str) -> bool:
     try:
@@ -2736,6 +2744,13 @@ def _unpair_confirm(_args=None):
         unpair_in_progress = False
         _unpair_cancel()
         return
+    try:
+        monitor.change_control(display, False, factory_reset=True)
+    except OSError:
+        logging.exception("Factory reset stopped because remote access could not be revoked")
+        unpair_in_progress = False
+        _unpair_cancel()
+        return
     unpair_script = os.path.join(os.path.dirname(__file__), "pairing", "unpair-from-client.sh")
     if not os.path.exists(unpair_script):
         logging.error("unpair: script not found at %s", unpair_script)
@@ -2869,15 +2884,21 @@ def _show_menu_screen():
     if pending_overlay is not None:
         threading.Timer(0.2, _apply_overlay_if_ready).start()
 
-def _enter_menu_mode():
-    global menu_mode, menu_selected
+def _enter_menu_mode(item_count):
+    global menu_mode, menu_selected, MENU_ITEMS, remote_panel
+    # Older controllers return zero and wrap after Factory Reset.
+    MENU_ITEMS = BASE_MENU_ITEMS
+    if item_count == len(BASE_MENU_ITEMS) + 1:
+        MENU_ITEMS = BASE_MENU_ITEMS + ["menu.item.remote"]
+    remote_panel = None
     logging.info("menu: entering menu mode")
     menu_mode = True
     menu_selected = 0
     _show_menu_screen()
 
 def _exit_menu_mode():
-    global menu_mode
+    global menu_mode, remote_panel
+    remote_panel = None
     logging.info("menu: exiting menu mode")
     menu_mode = False
     try:
@@ -3059,13 +3080,39 @@ def _menu_select():
     # Language submenu entry is handled via Command.LOCALE_ENTER from Arduino.
     # All other submenu transitions are also driven by Arduino commands.
 
+def _remote_menu(command):
+    global remote_panel, current_screen, pending_overlay
+    if not menu_mode or state.scanning:
+        return
+    if command == Command.REMOTE_CANCEL:
+        remote_panel = None
+        _show_menu_screen()
+        return
+    if command == Command.REMOTE_ENTER:
+        current_screen = "remote"
+        pending_overlay = None
+        display.screen(mode=monitor.PRIVATE_SCREEN)
+        display.controls.reset()
+        remote_panel = RemotePanel(display)
+    elif remote_panel is None:
+        return
+    elif command == Command.REMOTE_CONFIRM:
+        remote_panel.confirm()
+    else:
+        remote_panel.move(1 if command == Command.REMOTE_NEXT else -1)
+    # Keep private pixels out of pending_overlay, the HTTP mirror and its cache.
+    camera.set_overlay(remote_panel.render(_))
+
+
 def _set_overlay(overlay):
+    if remote_panel is not None:
+        return
     camera.set_overlay(overlay)
     display.controls.local_only = (
         current_screen in ("update", "update_confirm", "unpair_confirm") or
         (current_screen == "menu" and MENU_ITEMS[menu_selected] in (
             "menu.item.calibrate-motor", "menu.item.start-pairing",
-            "menu.item.firmware-update", "menu.item.factory-reset"))
+            "menu.item.firmware-update", "menu.item.factory-reset", "menu.item.remote"))
     )
     if pairing_mode:
         display.screen(mode="Pair on the scanner")
@@ -3404,6 +3451,11 @@ def _show_tty_warning(text: str):
 def _enter_sleep_mode():
     global sleep_mode, preview_started, camera_running, pairing_mode, current_screen, pairing_exit_pending
     global preview_zoom, raw_preview, shutter_speed
+    global remote_panel, menu_mode
+    if remote_panel is not None:
+        remote_panel = None
+        current_screen = None
+        menu_mode = False
     shutter_speed = None
     state.reset_gate()
     state.calibration = None
@@ -5645,7 +5697,11 @@ def loop():
             return
         # Menu system commands
         if command == Command.MENU_ENTER:
-            _enter_menu_mode()
+            _enter_menu_mode(received[1])
+            return
+        if command in (Command.REMOTE_ENTER, Command.REMOTE_PREV, Command.REMOTE_NEXT,
+                       Command.REMOTE_CONFIRM, Command.REMOTE_CANCEL):
+            _remote_menu(command)
             return
         if command == Command.MENU_EXIT:
             _exit_menu_mode()
