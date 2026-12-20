@@ -26,17 +26,19 @@ class Capture(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "00000000.dng"
         self.camera = MagicMock()
+        self.camera.camera_properties = {"ScalerCropMaximum": (0, 0, 4056, 3040)}
         self.controls = {}
         self.camera.set_controls.side_effect = self.controls.update
         state = scanner.State()
         state.raws_path = str(self.path)
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
-            camera_running=True, sensor_size=(4056, 3040), shutter_speed=None,
+            camera_running=True, shutter_speed=None,
             preview_zoom=0, raw_preview=None, current_screen=None, ssh_subprocess=None,
             awb_stored_idx=scanner.AWB_ON, awb_selected=0, awb_mode=False,
             AWB_FILE=str(self.path.parent / ".awb_mode"),
             preview_started=True, overlay_ready=True, default_scaler_crop=None,
+            pending_overlay=None, preview_size=(640, 480),
             _check_pairing_file_mtimes=MagicMock(), tell_arduino=MagicMock(),
             show_screen=MagicMock(), sleep=MagicMock(), check_available_disk_space=MagicMock(),
         )
@@ -62,17 +64,74 @@ class Capture(unittest.TestCase):
             self.send(zoom)
             self.send(cmd.SET_EXP, 400)
             self.assertTrue(self.controls["AeEnable"])
+            self.assertEqual(self.controls["AeMeteringMode"], scanner.controls.AeMeteringModeEnum.Spot)
+            self.assertEqual(self.controls["ExposureValue"], -1.0)
             self.assertEqual(self.controls["ExposureTime"], 0)
             self.assertEqual(self.controls["AnalogueGain"], 0)
             self.assertIsNone(scanner.raw_preview)
         self.send(cmd.Z1_1)
         self.assertFalse(self.controls["AeEnable"])
+        self.assertEqual(self.controls["ExposureValue"], 0.0)
+        self.assertEqual(self.controls["AeMeteringMode"], scanner.controls.AeMeteringModeEnum.CentreWeighted)
         self.assertEqual(self.controls["ExposureTime"], scanner.shutter_speed)
         self.assertLess(self.controls["ExposureTime"], slow)
         self.assertEqual(self.controls["AnalogueGain"], 1)
         self.assertEqual(self.controls["ScalerCrop"], (0, 0, 4056, 3040))
         self.send(cmd.LAMP_OFF)
         self.assertIsNone(scanner.raw_preview)
+
+    def test_zoom_badge_only_in_focus_views(self):
+        self.send(scanner.Command.SET_EXP, 600)
+        badges = []
+        for zoom in (3, 6):
+            scanner._show_preview(zoom)
+            overlay = self.camera.set_overlay.call_args.args[0]
+            self.assertEqual(overlay.shape, (480, 640, 4))
+            self.assertTrue(overlay[:48, :120, 3].any())
+            self.assertFalse(overlay[48:, :, 3].any())
+            self.assertFalse(overlay[:, 120:, 3].any())
+            badges.append(overlay)
+        self.assertFalse(np.array_equal(*badges))
+        scanner._show_preview(1)
+        self.camera.set_overlay.assert_called_with(None)
+
+    def test_histogram_tracks_frames_while_turning_exposure_knob(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_EXP, 600)
+        self.send(cmd.LAMP_ON)
+        request = MagicMock()
+        request.config = {"raw": {"size": (32, 24), "format": "SGRBG12"}}
+        raw = np.full((24, 32), 4095, dtype="<u2")
+
+        def frame(exposure):
+            preview = scanner.raw_preview
+            meta = {"ExposureTime": exposure, "AnalogueGain": 1.0}
+            preview._refresh_histogram(request, raw.view("u1"), meta)
+            self.assertIsNotNone(preview.image)
+            return preview.image
+
+        with patch.object(raw_histogram, "time") as clock:
+            clock.monotonic.return_value = 1.0
+            initial = scanner.shutter_speed
+            bright = frame(initial)
+            self.send(cmd.SET_EXP, 500)
+            intermediate = scanner.shutter_speed
+            self.assertIs(frame(initial), bright)
+            self.send(cmd.SET_EXP, 400)
+            # The camera is still one setting behind the knob.
+            raw.fill(2048)
+            middle = frame(intermediate)
+            self.assertLess(middle.shape[1], bright.shape[1])
+            raw.fill(512)
+            final = frame(scanner.shutter_speed)
+            self.assertFalse(np.array_equal(final, middle))
+            self.assertIs(frame(scanner.shutter_speed), final)
+            clock.monotonic.return_value = 1.4
+            self.assertIsNot(frame(scanner.shutter_speed), final)
+
+        self.send(cmd.Z3_1)
+        self.send(cmd.Z1_1)
+        self.assertIsNone(scanner.raw_preview.image)
 
     def test_late_initial_exposure(self):
         self.send(scanner.Command.LAMP_ON)
@@ -87,29 +146,65 @@ class Capture(unittest.TestCase):
             self.send(scanner.Command.SET_EXP, 1024)
         self.assertEqual(scanner.shutter_speed, shutter)
 
+    def test_focus_stays_centred_on_original_crop(self):
+        self.send(scanner.Command.SET_EXP, 450)
+        for base in ((0, 0, 4056, 3040), (12, 24, 4032, 3000),
+                     (2, 0, 4052, 3040), (2, 0, 4053, 3040)):
+            scanner.default_scaler_crop = base
+            left, top, width, height = base
+            for zoom in (3, 6, 3, 1):
+                with self.subTest(base=base, zoom=zoom):
+                    scanner._show_preview(zoom)
+                    x, y, w, h = self.controls["ScalerCrop"]
+                    if zoom == 1:
+                        self.assertEqual((x, y, w, h), base)
+                    else:
+                        self.assertAlmostEqual(w, width / zoom, delta=2)
+                        self.assertAlmostEqual(h, height / zoom, delta=2)
+                        self.assertTrue(all(v % 2 == 0 for v in (x, y, w, h)))
+                    self.assertAlmostEqual(x + w / 2, left + width / 2, delta=0.5)
+                    self.assertAlmostEqual(y + h / 2, top + height / 2, delta=0.5)
+
     def test_resolution_switch(self):
         self.send(scanner.Command.SET_EXP, 450)
         self.send(scanner.Command.LAMP_ON)
         self.camera.camera_configuration.return_value = {"sensor": {"output_size": (2028, 1520)}}
-        self.camera.capture_metadata.return_value = {"ScalerCrop": (0, 0, 4056, 3040)}
-        for zoom in (1, 3):
+        self.camera.capture_metadata.return_value = {}
+        for zoom in (1, 3, 6):
             scanner._show_preview(zoom)
+            badge = self.camera.set_overlay.call_args.args[0]
+            self.camera.set_overlay.reset_mock()
             self.controls.clear()
             scanner._reconfigure_camera((2028, 1520))
+            if zoom > 1:
+                np.testing.assert_array_equal(self.camera.set_overlay.call_args.args[0], badge)
             self.assertEqual(self.controls["AeEnable"], zoom > 1)
-            self.assertEqual(self.controls["ScalerCrop"][2], 4056 // zoom)
+            metering = scanner.controls.AeMeteringModeEnum
+            self.assertEqual(self.controls["AeMeteringMode"], metering.Spot if zoom > 1 else metering.CentreWeighted)
+            self.assertEqual(self.controls["ExposureValue"], -1.0 if zoom > 1 else 0.0)
+            self.assertEqual(self.controls["Saturation"], 0.0 if zoom > 1 else 1.0)
+            x, y, w, h = self.controls["ScalerCrop"]
+            self.assertAlmostEqual(w, 4056 / zoom, delta=2)
+            self.assertAlmostEqual(h, 3040 / zoom, delta=2)
+            self.assertAlmostEqual(x + w / 2, 2028, delta=0.5)
+            self.assertAlmostEqual(y + h / 2, 1520, delta=0.5)
             self.assertEqual(scanner.raw_preview is None, zoom > 1)
 
     def test_scan_from_focus(self):
         scanner.awb_stored_idx = scanner.AWB_OFF
         self.send(scanner.Command.Z3_1)
         self.assertFalse(self.controls["AwbEnable"])
+        self.assertEqual(self.controls["Saturation"], 0.0)
         self.assertEqual(self.controls["ColourGains"], (1.0, 1.0))
         self.send(scanner.Command.SET_EXP, 600)
         scanner.state.set_raws_path = MagicMock()
         self.send(scanner.Command.START_SCAN)
         self.assertIsNotNone(scanner.raw_preview)
+        self.camera.set_overlay.assert_called_with(None)
+        self.assertEqual(self.controls["Saturation"], 1.0)
         self.assertFalse(self.controls["AeEnable"])
+        self.assertEqual(self.controls["ExposureValue"], 0.0)
+        self.assertEqual(self.controls["AeMeteringMode"], scanner.controls.AeMeteringModeEnum.CentreWeighted)
         self.assertEqual(self.controls["ExposureTime"], scanner.shutter_speed)
         self.assertEqual(self.controls["AnalogueGain"], 1)
         self.assertTrue(self.controls["AwbEnable"])
@@ -187,7 +282,9 @@ class Capture(unittest.TestCase):
                     scanner._show_preview(zoom)
                     self.assertEqual(self.controls["AwbEnable"], mode == scanner.AWB_ON)
                     self.assertTrue(self.controls["AeEnable"])
+                    self.assertEqual(self.controls["Saturation"], 0.0)
                 scanner._show_preview(1)
+                self.assertEqual(self.controls["Saturation"], 1.0)
                 scanner._preview_frame(request)
                 np.testing.assert_array_equal(main[0, 0, :3], expected)
                 meter = scanner.raw_preview.image.copy()
@@ -222,7 +319,10 @@ class Capture(unittest.TestCase):
             self.assertIsNotNone(scanner.raw_preview.image)
             expected = main[0, 0, :3].copy()
             np.testing.assert_array_equal(expected, [255, 188, 0])
-            self.assertTrue((main[400:, 420:640, :3] != expected).any())
+            self.assertTrue((main[120:360, 160:480, :3] == expected).all())
+            self.assertTrue((main[119, 160:480, :3] == 255).all())
+            self.assertTrue((main[360, 160:480, :3] == 255).all())
+            self.assertTrue((main[422:, 420:640, :3] != expected).any())
             scanner.state.set_raws_path = MagicMock()
             self.send(scanner.Command.START_SCAN)
             main[:, :640, :3] = [255, 0, 255]
@@ -265,14 +365,53 @@ class Capture(unittest.TestCase):
 
 
 class Histogram(unittest.TestCase):
+    def test_outline_follows_sampled_bayer_cells(self):
+        for width, height in ((4056, 3040), (2028, 1520)):
+            with self.subTest(width=width):
+                rgb = np.full((480, 640, 3), 127, dtype="u1")
+                raw_histogram._draw_meter_outline(rgb, width, height)
+                left, top, right, bottom = raw_histogram.inset_bounds(width, height)
+                rows, _ = raw_histogram._sample_rows(width, height, width // 2, 640, 480)
+                y, x = np.divmod(rows, width // 2)
+                inside = (2*x >= left) & (2*x < right) & (y >= top) & (y < bottom)
+                self.assertTrue((rgb[inside] == 127).all())
+                # The white stroke touches the first and last metered cells on every side.
+                for axis in (0, 1):
+                    for step in (-1, 1):
+                        edge = np.roll(inside, step, axis) & ~inside
+                        self.assertTrue((rgb[edge] == 255).all())
+
+    def test_clipped_rows_share_one_exposure_arrow(self):
+        counts = np.zeros((3, 128))
+        counts[:, -1] = 1  # The last bin also contains unclipped values.
+        clear = raw_histogram.draw_histogram(counts, [0, 0, 0])
+        arrow = raw_histogram.draw_histogram(counts, [0, 0, 1])[:, :32]
+        self.assertTrue((arrow[18:36] == 255).any())
+        self.assertTrue((arrow[:15] == arrow[0, 0]).all())
+        self.assertTrue((arrow[39:] == arrow[0, 0]).all())
+        for clips in ([1, 0, 0], [0, 2, 0], [1, 0, 3], [1, 1, 1]):
+            with self.subTest(clips=clips):
+                panel = raw_histogram.draw_histogram(counts, clips)
+                width = clear.shape[1]
+                np.testing.assert_array_equal(panel[:, -width:], clear)
+                np.testing.assert_array_equal(panel[:, :32], arrow)
+                warnings = np.split(panel[:, 32:-width], 3)
+                for row, count in zip(warnings, clips):
+                    self.assertEqual(bool((row != row[0, 0]).any()), bool(count))
+
     def test_inset_edges_and_bayer_order(self):
-        for width, height, dx, dy in ((4056, 3040, 508, 380), (2028, 1520, 254, 190)):
+        for width, height, dx, dy in ((4056, 3040, 1020, 764), (2028, 1520, 510, 382)):
             left, top, right, bottom = raw_histogram.inset_bounds(width, height)
             self.assertEqual((left, top, width - right, height - bottom), (dx, dy, dx, dy))
             self.assertEqual(3 * (right - left), 4 * (bottom - top))
             raw = np.full((height, width + 8), 4095, dtype="<u2")
             film = raw[dy:height-dy, dx:width-dx]
             film[:] = 320
+            # A fully clipped gate outside the rectangle must leave the meter clear.
+            counts, clipped = raw_histogram.measure(
+                raw.view("u1"), {"size": (width, height), "format": "SGRBG12"})
+            self.assertEqual(clipped, [0, 0, 0])
+            self.assertEqual(counts[:, -1].sum(), 0)
             film[0, 0] = film[-1, -1] = 4095
             film[0, -1] = 4095
             for fmt in ("SGRBG12", "SRGGB12", "SBGGR12", "SGBRG12"):
@@ -288,14 +427,14 @@ class Histogram(unittest.TestCase):
     def test_counts_include_unsampled_sites_and_ignore_padding(self):
         raw = np.full((16, 20), 4095, dtype="<u2")
         raw[:, :16] = 4094
-        raw[4:6, 6:8] = 4095
-        raw[2, 3] = 4095
-        raw[2, 1] = 4095  # Just outside the inset.
+        raw[6:8, 6:8] = 4095
+        raw[4, 5] = 4095
+        raw[4, 3] = 4095  # Just outside the inset.
         config = {"size": (16, 16), "format": "SGRBG12"}
         counts, clipped = raw_histogram.measure(raw.view("u1"), config)
         self.assertEqual(clipped, [2, 2, 1])
-        np.testing.assert_array_equal(counts[:, -1], [4, 4, 4])
-        self.assertEqual(counts.sum(), 12)
+        np.testing.assert_array_equal(counts[:, -1], [1, 1, 1])
+        self.assertEqual(counts.sum(), 3)
 
     def test_preview_samples_whole_cells_and_skips_padding(self):
         for fmt in ("SGRBG12", "SRGGB12", "SBGGR12", "SGBRG12"):

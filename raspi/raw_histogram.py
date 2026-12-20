@@ -11,10 +11,11 @@ from picamera2 import MappedArray
 
 def inset_bounds(width, height):
     """Return left, top, right and bottom for the RAW exposure meter."""
-    # Keep one eighth clear on each side, rounded up to whole Bayer cells.
-    # Centre a 4:3 rectangle on the same Bayer phase in both scanner modes.
-    dx = 2 * ((width + 15) // 16)
-    meter_height = (width - 2 * dx) * 3 // 4
+    # Meter the central half of each axis. Round down to 16×12 blocks to keep
+    # the 4:3 rectangle centred on whole Bayer cells in both scanner modes.
+    meter_width = max(8, (width // 32) * 16)
+    meter_height = meter_width * 3 // 4
+    dx = 2 * ((width - meter_width) // 4)
     dy = 2 * ((height - meter_height) // 4)
     return dx, dy, width - dx, height - dy
 
@@ -51,31 +52,53 @@ def measure(buffer, config):
     return counts, clipped
 
 
-def draw_histogram(counts, clipped, exposure):
-    image = Image.new("RGB", (230, 96), (12, 12, 12))
+def _draw_clip_warning(draw, y):
+    draw.polygon(((40, y - 7), (48, y + 6), (32, y + 6)), fill="#ffce49")
+    draw.rectangle((39, y - 3, 41, y + 1), fill="black")
+    draw.rectangle((39, y + 3, 41, y + 4), fill="black")
+
+
+def draw_histogram(counts, clipped):
+    # Expand to the left for warnings so the graphs stay put.
+    pad = 50 if any(clipped) else 0
+    image = Image.new("RGB", (pad + 152, 54), (12, 12, 12))
     draw = ImageDraw.Draw(image)
+    if pad:
+        # Turning the knob clockwise shortens exposure for all three channels.
+        draw.arc((4, 16, 26, 38), 55, 360, fill="white", width=3)
+        draw.polygon(((20, 26), (30, 26), (25, 32)), fill="white")
     try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 15)
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 14)
     except OSError:
         font = ImageFont.load_default()
-    draw.text((6, 2), f"RAW inset  {exposure / 1000:.2f} ms", font=font, fill="white")
-    draw.text((184, 2), "CLIP", font=font, fill="white")
     # Log heights keep small highlights visible alongside the film border.
     bars = np.log1p(counts)
-    bars = np.ceil(bars * 20 / max(1, bars.max())).astype(int)
+    bars = np.ceil(bars * 15 / max(1, bars.max())).astype(int)
     for i, colour in enumerate(("#ff766d", "#78eb90", "#70baff")):
-        bottom = 43 + 24 * i
-        draw.text((5, bottom - 10), "RGB"[i], font=font, fill=colour, anchor="lm")
-        draw.rectangle((20, bottom - 20, 147, bottom), fill="#252525")
-        for x in (52, 84, 116):
-            draw.line((x, bottom - 20, x, bottom), fill="#484848")
-        for x, h in enumerate(bars[i], 20):
-            if h:
-                draw.line((x, bottom - int(h) + 1, x, bottom), fill=colour)
+        y = 9 + 18 * i
         if clipped[i]:
-            draw.rectangle((151, bottom - 20, 225, bottom), fill="#a32820")
-        draw.text((223, bottom - 10), str(clipped[i]), font=font, fill="white", anchor="rm")
+            _draw_clip_warning(draw, y)
+        draw.text((pad + 4, y), "RGB"[i], font=font, fill=colour, anchor="lm")
+        draw.rectangle((pad + 20, y - 7, pad + 147, y + 7), fill="#252525")
+        for x in (52, 84, 116):
+            draw.line((pad + x, y - 7, pad + x, y + 7), fill="#484848")
+        for x, h in enumerate(bars[i], pad + 20):
+            if h:
+                draw.line((x, y + 8 - int(h), x, y + 7), fill=colour)
     return np.asarray(image)
+
+
+def _draw_meter_outline(rgb, width, height):
+    h, w = rgb.shape[:2]
+    left, top, right, bottom = inset_bounds(width, height)
+    left, right = round(left * w / width), round(right * w / width)
+    top, bottom = round(top * h / height), round(bottom * h / height)
+    # Keep both strokes outside the metered pixels, visible on light and dark film.
+    for offset, colour in ((2, 0), (1, 255)):
+        x0, x1 = left - offset, right + offset - 1
+        y0, y1 = top - offset, bottom + offset - 1
+        rgb[y0, x0:x1 + 1] = rgb[y1, x0:x1 + 1] = colour
+        rgb[y0:y1 + 1, x0] = rgb[y0:y1 + 1, x1] = colour
 
 
 _linear = np.maximum(0, np.arange(4096, dtype=np.float32) - 256) / 3839
@@ -132,20 +155,27 @@ def _draw_rgb(buffer, config, rgb, gains=(1.0, 1.0, 1.0)):
 class RawPreview:
     def __init__(self, shutter):
         self.shutter = shutter
+        self.last_exposure = None
         self.refresh_at = 0
         self.image = None
 
     def _refresh_histogram(self, request, buffer, meta):
-        now = time.monotonic()
-        if now < self.refresh_at:
-            return
-        # Zoom and shutter changes take several frames to reach the sensor.
-        if (abs(meta["ExposureTime"] - self.shutter) > max(200, self.shutter * 0.05)
-                or meta["AnalogueGain"] != 1.0):
+        exposure = meta["ExposureTime"]
+        if meta["AnalogueGain"] != 1.0:
             self.image = None
+            self.last_exposure = None
+            return
+        # Wait for manual exposure after focus zoom. Once live, follow the
+        # frames the sensor delivers even while the knob is still moving.
+        target = self.shutter
+        if self.image is None and abs(exposure - target) > max(200, target * 0.05):
+            return
+        now = time.monotonic()
+        if exposure == self.last_exposure and now < self.refresh_at:
             return
         counts, clipped = measure(buffer, request.config["raw"])
-        self.image = draw_histogram(counts, clipped, meta["ExposureTime"])
+        self.image = draw_histogram(counts, clipped)
+        self.last_exposure = exposure
         self.refresh_at = now + 0.33
 
     def draw(self, request, *, show_histogram, adjust_wb=True):
@@ -159,6 +189,8 @@ class RawPreview:
                 width, height = request.config["main"]["size"]
                 rgb = main.array[:height, :width, :3]
                 _draw_rgb(raw.array, request.config["raw"], rgb, gains)
-                if show_histogram and self.image is not None:
-                    h, w = self.image.shape[:2]
-                    rgb[-h-8:-8, -w-8:-8] = self.image
+                if show_histogram:
+                    _draw_meter_outline(rgb, *request.config["raw"]["size"])
+                    if self.image is not None:
+                        h, w = self.image.shape[:2]
+                        rgb[-h-3:-3, -w-8:-8] = self.image

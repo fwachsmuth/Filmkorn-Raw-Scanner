@@ -39,7 +39,7 @@ import filmkorn_dng_normalize as dng
 
 # basic configuration variables
 RAW_DIRS_PATH = "/mnt/ramdisk/" # This is where the camera saves to. Has to end with a slash
-FULL_RESOLUTION = (4056, 3840)
+FULL_RESOLUTION = (4056, 3040)
 
 SENSOR_BIT_DEPTH = 12
 DEBUG_DRAIN = False  # Log frame-drain timing to diagnose out-of-order captures
@@ -78,7 +78,6 @@ current_screen = None
 ready_screen_polling = False
 camera_running = False
 no_camera = False
-sensor_size = None
 raw_format = "SBGGR12"  # uncompressed 12-bit raw, updated in setup()
 overlay_cache = {}
 preview_started = False
@@ -1686,7 +1685,7 @@ def _awb_confirm(_args=None):
     if awb_selected != awb_stored_idx and _save_awb_setting(awb_selected):
         awb_stored_idx = awb_selected
         if preview_zoom > 1 and not no_camera:
-            camera.set_controls(_focus_wb_controls())
+            camera.set_controls(_focus_controls())
     awb_mode = False
     try:
         tell_arduino(Command.AWB_EXIT)
@@ -3498,23 +3497,29 @@ def _exposure_controls():
     }
 
 
-def _focus_wb_controls():
+def _focus_controls():
     # Only the magnified focus view uses the ISP image. Always return to
     # automatic gain estimation before drawing the RAW preview or scanning.
-    manual = preview_zoom > 1 and not state.scanning and awb_stored_idx == AWB_OFF
-    return {"AwbEnable": not manual, "ColourGains": (1.0, 1.0) if manual else (0.0, 0.0)}
+    focusing = preview_zoom > 1 and not state.scanning
+    manual = focusing and awb_stored_idx == AWB_OFF
+    metering = controls.AeMeteringModeEnum
+    return {
+        "AeMeteringMode": metering.Spot if focusing else metering.CentreWeighted,
+        "ExposureValue": -1.0 if focusing else 0.0,
+        "AwbEnable": not manual,
+        "ColourGains": (1.0, 1.0) if manual else (0.0, 0.0),
+        "Saturation": 0.0 if focusing else 1.0,
+    }
 
 
 def _apply_camera_controls():
     camera.set_controls({
         **_exposure_controls(),
-        **_focus_wb_controls(),
+        **_focus_controls(),
         "AwbMode": controls.AwbModeEnum.Auto,
         "Brightness": 0.0,
         "Sharpness": 1.0,
         "Contrast": 1.0,
-        "Saturation": 1.0,
-        "ExposureValue": 0.0,
     })
 
 def _create_camera_config(raw_size, raw_format="SBGGR12"):
@@ -3526,7 +3531,7 @@ def _create_camera_config(raw_size, raw_format="SBGGR12"):
     )
 
 def _reconfigure_camera(raw_size):
-    global overlay_ready, preview_started, camera_running, sensor_size, preview_size, default_scaler_crop, overlay_supported, overlay_retry_count
+    global overlay_ready, preview_started, camera_running, preview_size, default_scaler_crop, overlay_supported, overlay_retry_count
     overlay_snapshot = pending_overlay
     overlay_ready = False
     overlay_supported = True
@@ -3541,7 +3546,6 @@ def _reconfigure_camera(raw_size):
     preview_started = False
     camera_running = False
     camera.configure(_create_camera_config(raw_size, raw_format))
-    sensor_size = camera.camera_configuration().get("sensor", {}).get("output_size", FULL_RESOLUTION)
     preview_size = camera.camera_configuration().get("main", {}).get("size", preview_size)
     _apply_camera_controls()
     default_scaler_crop = None
@@ -3553,6 +3557,8 @@ def _reconfigure_camera(raw_size):
         camera.set_overlay(overlay_snapshot)
     if current_screen:
         show_screen(current_screen)
+    elif preview_zoom > 1:
+        _show_zoom_badge()
 
 def showInsertFilm(arg_bytes=None):
     global ready_to_scan, last_status_screen
@@ -3736,43 +3742,41 @@ def _preview_frame(request):
 
 def _apply_exposure():
     global raw_preview
-    raw_preview = None
     if no_camera:
+        raw_preview = None
         return
     camera.set_controls(_exposure_controls())
     if preview_zoom == 1 and shutter_speed is not None:
-        raw_preview = RawPreview(shutter_speed)
+        preview = raw_preview
+        if preview is None:
+            raw_preview = RawPreview(shutter_speed)
+        else:
+            preview.shutter = shutter_speed
 
 
 def _apply_zoom():
+    global raw_preview
+    raw_preview = None
     _apply_exposure()
     if not no_camera:
-        camera.set_controls(_focus_wb_controls())
-    if preview_zoom == 3:
-        set_zoom_crop(1 / 3, 1 / 3, 1 / 3, 1 / 3)
-    elif preview_zoom == 6:
-        set_zoom_crop(0.42, 0.42, 1 / 6, 1 / 6)
-    else:
-        set_zoom_crop(0.0, 0.0, 1.0, 1.0)
+        camera.set_controls({
+            **_focus_controls(),
+            "ScalerCrop": _centred_crop(max(1, preview_zoom)),
+        })
 
 
-def set_zoom_crop(x_frac: float, y_frac: float, w_frac: float, h_frac: float):
-    if no_camera or sensor_size is None:
-        return
-    sensor_width, sensor_height = sensor_size
-    if default_scaler_crop:
-        base_x, base_y, base_w, base_h = default_scaler_crop
-    else:
-        base_x, base_y, base_w, base_h = 0, 0, sensor_width, sensor_height
-    w = max(1, int(base_w * w_frac))
-    h = max(1, int(base_h * h_frac))
-    x = int(base_x + (base_w - w) * x_frac)
-    y = int(base_y + (base_h - h) * y_frac)
-    if x + w > base_x + base_w:
-        w = (base_x + base_w) - x
-    if y + h > base_y + base_h:
-        h = (base_y + base_h) - y
-    camera.set_controls({"ScalerCrop": (x, y, w, h)})
+def _centred_crop(zoom):
+    # ScalerCrop uses full sensor coordinates even when capturing at 2K.
+    base = default_scaler_crop or camera.camera_properties.get("ScalerCropMaximum")
+    left, top, width, height = base or (0, 0, *FULL_RESOLUTION)
+    if zoom == 1:
+        return left, top, width, height
+    # In 2K the camera rounds each edge down to an even sensor coordinate.
+    # Use even half-widths and half-heights on both sides of the centre.
+    w = 4 * round(width / (4 * zoom))
+    h = 4 * round(height / (4 * zoom))
+    return left + (width - w) // 2, top + (height - h) // 2, w, h
+
 
 # For things the Raspi tells (Ready to take next photo, give me value x).
 # In most cases, we are polling the Arduino, which owns flow control (but can't be master due to Raspi limitations)
@@ -4847,6 +4851,21 @@ def set_init_values(arg_bytes):
         logging.info("Starting with Screen \"Ready to scan\"")
         show_ready_to_scan()
 
+def _show_zoom_badge():
+    global current_screen, pending_overlay
+    current_screen = None
+    image = Image.new("RGBA", preview_size)
+    draw = ImageDraw.Draw(image)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
+    except OSError:
+        font = ImageFont.load_default()
+    draw.rounded_rectangle((12, 12, 104, 39), radius=5, fill=(0, 0, 0, 175))
+    draw.text((58, 25), f"{preview_zoom}x Zoom", font=font, anchor="mm", fill="white")
+    pending_overlay = np.array(image)
+    _apply_overlay_if_ready()
+
+
 def _show_preview(zoom):
     global preview_zoom
     camera_start()
@@ -4854,7 +4873,10 @@ def _show_preview(zoom):
     if zoom == 1 and shutter_speed is None:
         tell_arduino(Command.TELL_INITVALUES)
     _apply_zoom()
-    clear_overlay()
+    if zoom > 1 and not no_camera:
+        _show_zoom_badge()
+    else:
+        clear_overlay()
     logging.info("Preview zoom %d:1", zoom)
 
 
@@ -4872,6 +4894,8 @@ def set_lamp_off(arg_bytes=None):
         show_screen(last_status_screen)
     elif ready_to_scan:
         show_ready_to_scan()
+    elif current_screen is None:
+        clear_overlay()
     logging.info("Lamp turned off while keeping preview active")
 
 
@@ -5127,7 +5151,7 @@ def say_ready():
 # Now let's go
 def setup():
     global awb_stored_idx
-    global PID_FILE_PATH, arduino, arduino_i2c_address, ssh_subprocess, state, camera, storage_location, sensor_size, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label, latency_stored_idx
+    global PID_FILE_PATH, arduino, arduino_i2c_address, ssh_subprocess, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label, latency_stored_idx
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
     
     atexit.register(cleanup_terminal)
@@ -5227,11 +5251,10 @@ def setup():
         overlay_supported = True
         overlay_retry_count = 0
         overlay_retry_timer = None
-        raw_size = (4056, 3040) if resolution_switch == 0 else (2028, 1520)
+        raw_size = FULL_RESOLUTION if resolution_switch == 0 else (2028, 1520)
         camera_config = _create_camera_config(raw_size, raw_format)
         camera.configure(camera_config)
 
-        sensor_size = camera.camera_configuration().get("sensor", {}).get("output_size", FULL_RESOLUTION)
         preview_size = camera.camera_configuration().get("main", {}).get("size", preview_size)
         _apply_camera_controls()
         camera_start()
@@ -5714,7 +5737,7 @@ if __name__ == '__main__':
                     new_resolution = GPIO.input(17)
                     if new_resolution != current_resolution_switch:
                         current_resolution_switch = new_resolution
-                        raw_size = (4056, 3040) if new_resolution == 0 else (2028, 1520)
+                        raw_size = FULL_RESOLUTION if new_resolution == 0 else (2028, 1520)
                         last_resolution_label = "4K Raw" if new_resolution == 0 else "2K Raw"
                         logging.info(
                             "GPIO 17 changed (0=Full-res, 1=Half-res): %s",
