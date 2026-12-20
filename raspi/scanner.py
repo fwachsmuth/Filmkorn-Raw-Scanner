@@ -243,6 +243,10 @@ MCU_HEX_HASH_FILE = os.path.join(os.path.dirname(__file__), ".mcu_hex_hash")
 #   TLV entry: [file_id:1][len_hi:1][len_lo:1][data:N]
 # Wipe = set magic byte at addr 5 to 0x00
 EEPROM_BACKUP_MAGIC = 0xC7
+EEPROM_BACKUP_SIZE = 1024 - 5
+EEPROM_CHUNK_SIZE = 28
+EEPROM_ATTEMPTS = 3
+_eeprom_restore_pending = True
 
 EEPROM_FILE_CAPTURE_LATENCY  = 0
 EEPROM_FILE_HOST_PATH        = 1
@@ -2725,6 +2729,11 @@ def _unpair_confirm(_args=None):
     unpair_mode = False
     unpair_confirmation_mode = False
     unpair_in_progress = True
+    if not _eeprom_wipe():
+        logging.error("Factory reset stopped because the EEPROM wipe could not be verified")
+        unpair_in_progress = False
+        _unpair_cancel()
+        return
     unpair_script = os.path.join(os.path.dirname(__file__), "pairing", "unpair-from-client.sh")
     if not os.path.exists(unpair_script):
         logging.error("unpair: script not found at %s", unpair_script)
@@ -2765,7 +2774,6 @@ def _unpair_confirm(_args=None):
                 logging.info("unpair: deleted preference file: %s", file_path)
             except Exception as exc:
                 logging.warning("unpair: failed to delete %s: %s", file_path, exc)
-    _eeprom_wipe()
 
     show_screen("unpaired-from-client")
     time.sleep(5)
@@ -3888,158 +3896,183 @@ def ask_arduino() -> Optional["list[int]"]:
 # EEPROM dotfile backup helpers
 # ---------------------------------------------------------------------------
 
+def _eeprom_read_chunk(offset: int, length: int) -> bytes:
+    # Each read consumes the controller's buffer, so every retry needs a fresh request.
+    arduino.write_i2c_block_data(arduino_i2c_address, Command.EEPROM_READ_REQUEST.value,
+                                 [offset >> 8, offset & 0xFF, length])
+    time.sleep(0.004 * length + 0.020)
+    raw = bytes(arduino.read_i2c_block_data(arduino_i2c_address, Command.EEPROM_DATA.value, length))
+    if len(raw) != length:
+        raise OSError(f"expected {length} bytes, received {len(raw)}")
+    return raw
+
+
+def _eeprom_chunk(offset: int, length: int, write: Optional[bytes] = None) -> Optional[bytes]:
+    """Read one chunk, optionally writing it first and checking every byte."""
+    address = [offset >> 8, offset & 0xFF]
+    wipe = offset == 0 and write == b"\x00"
+    operation = "wipe" if wipe else "write" if write is not None else "read"
+    for attempt in range(1, EEPROM_ATTEMPTS + 1):
+        try:
+            if write is not None:
+                if wipe:
+                    arduino.write_byte(arduino_i2c_address, Command.EEPROM_WIPE.value)
+                else:
+                    arduino.write_i2c_block_data(arduino_i2c_address, Command.EEPROM_WRITE_CHUNK.value,
+                                                 address + list(write))
+                # The controller processes writes in loop() after acknowledging I2C.
+                time.sleep(0.005 * length + 0.020)
+
+            raw = _eeprom_read_chunk(offset, length)
+            if write is not None and raw != write:
+                raise OSError("readback mismatch")
+            # An early read can return the idle command (zero) instead of the backup marker.
+            if offset == 0 and raw[0] in (0x00, 0xFF) and _eeprom_read_chunk(0, length) != raw:
+                raise OSError("inconsistent empty backup marker")
+            return raw
+        except OSError as exc:
+            log = logging.error if attempt == EEPROM_ATTEMPTS else logging.warning
+            log("EEPROM %s failed at offset %d (attempt %d/%d): %s",
+                operation, offset, attempt, EEPROM_ATTEMPTS, exc)
+            if attempt < EEPROM_ATTEMPTS:
+                # A failed transfer may still have queued a write on the controller.
+                time.sleep(0.150 * attempt)
+    return None
+
+
 def _eeprom_write_bytes(offset: int, data: bytes) -> bool:
-    """Write data to the Arduino EEPROM backup region, starting at offset, in 28-byte chunks.
-    The offset is relative to EEPROM_BACKUP_BASE_ADDR inside the Arduino firmware."""
-    global arduino, arduino_i2c_address
-    if arduino is None:
+    if arduino is None or offset < 0 or offset + len(data) > EEPROM_BACKUP_SIZE:
         return False
-    CHUNK = 28
-    try:
-        for i in range(0, len(data), CHUNK):
-            chunk = data[i:i + CHUNK]
-            chunk_offset = offset + i
-            payload = [chunk_offset >> 8, chunk_offset & 0xFF] + list(chunk)
-            arduino.write_i2c_block_data(arduino_i2c_address,
-                                         Command.EEPROM_WRITE_CHUNK.value,
-                                         payload)
-            # ATmega EEPROM write time is ~3.4 ms/byte; allow the ISR to finish before next chunk.
-            time.sleep(0.005 * len(chunk))
-        return True
-    except Exception as exc:
-        logging.error("EEPROM write error at offset %d: %s", offset, exc)
-        return False
+    for i in range(0, len(data), EEPROM_CHUNK_SIZE):
+        chunk = data[i:i + EEPROM_CHUNK_SIZE]
+        if _eeprom_chunk(offset + i, len(chunk), write=chunk) is None:
+            return False
+    return True
 
 
-def _eeprom_read_bytes(offset: int, length: int) -> "Optional[bytes]":
-    """Read length bytes from the Arduino EEPROM backup region starting at offset."""
-    global arduino, arduino_i2c_address
-    if arduino is None:
+def _eeprom_read_bytes(offset: int, length: int) -> Optional[bytes]:
+    if arduino is None or offset < 0 or length < 0 or offset + length > EEPROM_BACKUP_SIZE:
         return None
-    CHUNK = 28
     result = bytearray()
-    try:
-        pos = 0
-        while pos < length:
-            read_len = min(CHUNK, length - pos)
-            chunk_offset = offset + pos
-            arduino.write_i2c_block_data(arduino_i2c_address,
-                                         Command.EEPROM_READ_REQUEST.value,
-                                         [chunk_offset >> 8, chunk_offset & 0xFF, read_len])
-            # EEPROM reads are deferred to loop() on the Arduino (~3.4 ms/byte).
-            # Wait long enough for loop() to finish reading this chunk, plus scheduling margin.
-            time.sleep(read_len * 0.004 + 0.020)
-            raw = arduino.read_i2c_block_data(arduino_i2c_address, Command.EEPROM_DATA.value, read_len)
-            result.extend(raw[:read_len])
-            pos += read_len
-        return bytes(result)
-    except Exception as exc:
-        logging.error("EEPROM read error at offset %d: %s", offset, exc)
-        return None
+    for i in range(0, length, EEPROM_CHUNK_SIZE):
+        chunk = _eeprom_chunk(offset + i, min(EEPROM_CHUNK_SIZE, length - i))
+        if chunk is None:
+            return None
+        result.extend(chunk)
+    return bytes(result)
 
 
 def _eeprom_backup_all() -> None:
-    """Serialise all existing backup dotfiles into TLV format and write to Arduino EEPROM."""
-    global arduino, arduino_i2c_address
+    """Restore missing files before the first backup, then save local changes."""
+    global _eeprom_restore_pending
     if arduino is None:
         return
+    previous = None
+    if _eeprom_restore_pending:
+        # A board revision or menu change can trigger another backup after a failed startup read.
+        previous = _eeprom_restore_all()
+        if previous is None:
+            logging.error("Skipping EEPROM backup because restore failed")
+            return
+        _eeprom_restore_pending = False
+
     try:
-        # Build TLV payload
         payload = bytearray()
+        file_count = 0
         for file_id, file_path in EEPROM_BACKUP_FILES:
             if not os.path.isfile(file_path):
                 continue
             with open(file_path, "rb") as f:
                 data = f.read()
             length = len(data)
+            if len(payload) + 3 + length > EEPROM_BACKUP_SIZE - 3:
+                logging.error("EEPROM backup exceeds %d bytes", EEPROM_BACKUP_SIZE)
+                return
             payload += bytes([file_id, length >> 8, length & 0xFF]) + data
+            file_count += 1
 
         total = len(payload)
-        if total > 1019:
-            logging.error("EEPROM backup payload too large: %d bytes (max 1019)", total)
+        image = bytes([EEPROM_BACKUP_MAGIC, total & 0xFF, total >> 8]) + payload
+        if image == previous:
+            logging.info("EEPROM backup matches all %d files", file_count)
             return
 
-        # Layout: [magic(1), len_lsb(1), len_msb(1), TLV...] at offset 0 within backup region
-        header = bytes([EEPROM_BACKUP_MAGIC, total & 0xFF, total >> 8])
-        if not _eeprom_write_bytes(0, header + payload):
+        # Until the length and all entries verify, restore must ignore this image.
+        if not _eeprom_write_bytes(0, b"\x00"):
             return
-
-        file_count = sum(1 for _, p in EEPROM_BACKUP_FILES if os.path.isfile(p))
-        logging.info("EEPROM backup: wrote %d bytes (%d files)", 3 + total, file_count)
+        if not _eeprom_write_bytes(1, image[1:]):
+            return
+        if not _eeprom_write_bytes(0, image[:1]):
+            return
+        logging.info("EEPROM backup verified (%d bytes, %d files)", len(image), file_count)
     except Exception as exc:
         logging.error("EEPROM backup failed: %s", exc)
 
 
-def _eeprom_restore_all() -> None:
-    """Read TLV data from Arduino EEPROM and restore any dotfiles missing from the filesystem."""
-    global arduino, arduino_i2c_address
+def _eeprom_restore_all() -> Optional[bytes]:
+    """Return the restored image, empty bytes for a blank or wiped chip, or None on failure."""
     if arduino is None:
-        return
+        return None
     try:
-        # Read header: [magic, len_lsb, len_msb]
         header = _eeprom_read_bytes(0, 3)
-        if header is None or len(header) < 3:
-            return
+        if header is None:
+            return None
+        if header[0] in (0x00, 0xFF):
+            logging.info("EEPROM backup is empty")
+            return b""
         if header[0] != EEPROM_BACKUP_MAGIC:
-            logging.info("EEPROM backup: no valid backup found (magic=0x%02x)", header[0])
-            return
+            logging.warning("Invalid EEPROM backup marker 0x%02x", header[0])
+            return None
         total = header[1] | (header[2] << 8)
-        if total == 0 or total > 1019:
-            logging.warning("EEPROM backup: invalid payload length %d", total)
-            return
+        if total > EEPROM_BACKUP_SIZE - 3:
+            logging.warning("Invalid EEPROM payload length %d", total)
+            return None
 
-        # Read TLV payload
         payload = _eeprom_read_bytes(3, total)
-        if payload is None or len(payload) < total:
-            logging.warning("EEPROM backup: short read (%d of %d bytes)", len(payload) if payload else 0, total)
-            return
+        if payload is None:
+            return None
 
-        # Build lookup: file_id → file_path
-        id_to_path = {fid: fpath for fid, fpath in EEPROM_BACKUP_FILES}
-
-        # Parse TLV and restore missing files
+        # Check the entire image before creating any files.
+        entries = {}
         pos = 0
-        restored = 0
-        while pos + 3 <= total:
+        while pos < total:
+            if pos + 3 > total:
+                logging.warning("Truncated EEPROM entry at offset %d", pos)
+                return None
             file_id = payload[pos]
             length = (payload[pos + 1] << 8) | payload[pos + 2]
             pos += 3
-            if pos + length > total:
-                logging.warning("EEPROM backup: TLV entry truncated at offset %d", pos)
-                break
-            data = payload[pos:pos + length]
+            if pos + length > total or file_id in entries:
+                logging.warning("Invalid EEPROM entry at offset %d", pos - 3)
+                return None
+            entries[file_id] = payload[pos:pos + length]
             pos += length
-            file_path = id_to_path.get(file_id)
-            if file_path is None:
-                continue
-            if not os.path.isfile(file_path):
-                try:
-                    os.makedirs(os.path.dirname(file_path), exist_ok=True)
-                    with open(file_path, "wb") as f:
-                        f.write(data)
-                    logging.info("EEPROM restore: wrote %s (%d bytes)", os.path.basename(file_path), length)
-                    restored += 1
-                except Exception as exc:
-                    logging.warning("EEPROM restore: could not write %s: %s", file_path, exc)
+
+        restored = 0
+        for file_id, file_path in EEPROM_BACKUP_FILES:
+            if file_id in entries and not os.path.isfile(file_path):
+                os.makedirs(os.path.dirname(file_path), exist_ok=True)
+                with open(file_path, "xb") as f:
+                    f.write(entries[file_id])
+                logging.info("EEPROM restore: wrote %s (%d bytes)", os.path.basename(file_path), len(entries[file_id]))
+                restored += 1
 
         if restored:
             logging.info("EEPROM restore: restored %d file(s) from EEPROM", restored)
         else:
             logging.info("EEPROM restore: all dotfiles already present, nothing to restore")
+        return header + payload
     except Exception as exc:
         logging.error("EEPROM restore failed: %s", exc)
+        return None
 
 
-def _eeprom_wipe() -> None:
-    """Wipe the EEPROM backup by clearing the magic byte."""
-    global arduino, arduino_i2c_address
-    if arduino is None:
-        return
-    try:
-        arduino.write_byte(arduino_i2c_address, Command.EEPROM_WIPE.value)
-        logging.info("EEPROM backup: wiped")
-    except Exception as exc:
-        logging.error("EEPROM wipe failed: %s", exc)
+def _eeprom_wipe() -> bool:
+    """Clear the backup marker and check that the controller stored zero."""
+    if not _eeprom_write_bytes(0, b"\x00"):
+        return False
+    logging.info("EEPROM backup: wiped")
+    return True
 
 
 def poll_ssh_subprocess():
@@ -5294,9 +5327,8 @@ def setup():
 
     # Restore any dotfiles missing from the filesystem from EEPROM backup,
     # then sync all currently present dotfiles back to EEPROM.
-    _eeprom_restore_all()
-    awb_stored_idx = _load_awb_setting()
     _eeprom_backup_all()
+    awb_stored_idx = _load_awb_setting()
     time.sleep(0.1)  # let I2C bus settle after EEPROM operations
     _send_motor_calib_to_arduino(_load_motor_calib())
     _send_filmend_mode_to_arduino(_load_filmend_setting())

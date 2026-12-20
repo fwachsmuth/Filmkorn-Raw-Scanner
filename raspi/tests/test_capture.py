@@ -401,12 +401,15 @@ class Capture(unittest.TestCase):
                 with patch.multiple(scanner, create=True, arduino=MagicMock(),
                                     EEPROM_BACKUP_FILES=files, AWB_FILE=files[1][1],
                                     _eeprom_read_bytes=lambda offset, n: image[offset:offset+n],
-                                    _eeprom_write_bytes=MagicMock()):
-                    scanner._eeprom_restore_all()
+                                    _eeprom_restore_pending=True, _eeprom_write_bytes=MagicMock()):
+                    scanner._eeprom_backup_all()
+                    scanner._eeprom_write_bytes.assert_not_called()
                     expected = scanner.AWB_OFF if value == b"3" else scanner.AWB_ON
                     self.assertEqual(scanner._load_awb_setting(), expected)
                     scanner._eeprom_backup_all()
-                    scanner._eeprom_write_bytes.assert_called_once_with(0, image)
+                    self.assertEqual(scanner._eeprom_write_bytes.call_args_list, [
+                        call(0, b"\x00"), call(1, image[1:]), call(0, image[:1]),
+                    ])
 
     def test_preview_wb_only_changes_display(self):
         self.send(scanner.Command.SET_EXP, 600)
