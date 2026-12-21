@@ -36,9 +36,11 @@ class Capture(unittest.TestCase):
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
             arduino=MagicMock(), arduino_i2c_address=42, _scan_idle_since=None,
+            current_resolution_switch=0, latency_stored_idx=0,
             camera_running=True, shutter_speed=None, display=scanner.monitor.Monitor(),
             last_status_screen=None, ready_to_scan=False, ready_screen_polling=True,
-            last_shutter_value=None,
+            ramdisk_empty_polling=True,
+            last_shutter_value=None, last_fps_label=None,
             preview_zoom=0, raw_preview=None, current_screen=None, ssh_subprocess=None,
             awb_stored_idx=scanner.AWB_ON, awb_selected=0, awb_mode=False,
             AWB_FILE=str(self.path.parent / ".awb_mode"),
@@ -208,16 +210,70 @@ class Capture(unittest.TestCase):
         film = fixture()[0][:-1] + b"\x00"
         request = self.camera.capture_request.return_value
         request.save_dng.side_effect = lambda out, name: out.write(film)
-        request.get_metadata.return_value = {"ExposureTime": scanner.shutter_speed}
+        self.settled_camera(request)
         scanner.display.snapshot({})
-        with patch.multiple(scanner, _last_frame_sensor_ts=None, _last_frame_mono_ts=None,
-                            _last_shoot_raw_end_time=None):
+        with patch.object(scanner, "_last_shoot_raw_end_time", None):
             for number in (1, 2):
                 self.send(cmd.SHOOT_RAW, number - 1)
                 self.assertEqual(self.path.with_name(f"{number:08d}.dng").read_bytes()[-1], 0)
         self.assertIs(scanner.display.frame, request.make_array.return_value)
         self.assertEqual(self.path.read_bytes(), flat)
         self.assertEqual(scanner.state.raw_count, 3)
+
+    def settled_camera(self, request):
+        clock = patch.object(scanner.time, "monotonic_ns")
+        clock.start().side_effect = iter(range(0, 100_000_000_000, 1_000_000_000))
+        self.addCleanup(clock.stop)
+        request.get_metadata.side_effect = lambda: {
+            "ExposureTime": scanner.shutter_speed,
+            "SensorTimestamp": scanner.time.monotonic_ns(),
+        }
+
+    def test_first_row_must_start_after_settling_even_when_delivery_is_late(self):
+        scanner.current_resolution_switch = 1
+        for speed in (300, 10_000, 10_001, 44_416, 500_000):
+            scanner.shutter_speed = speed
+            stop = 5_000_000_000
+            stamp = stop + scanner.FILM_SETTLE_NS + speed * 1000
+            requests = [MagicMock() for _ in range(5)]
+            for req, ts, exp in zip(requests, (stop - 1, stamp - 1, stamp, stamp, stamp),
+                                    (speed, speed, speed + 1, speed * 2 + 200, speed)):
+                req.get_metadata.return_value = {"SensorTimestamp": ts, "ExposureTime": exp}
+            self.camera.capture_request.side_effect = requests
+            with patch.object(scanner.time, "monotonic_ns", return_value=stop + 2_000_000_000):
+                self.assertIs(scanner._capture_settled(stop), requests[-1])
+            for req in requests[:-1]:
+                req.release.assert_called_once()
+            requests[-1].release.assert_not_called()
+
+    def test_discard_floor_user_setting_and_first_frame(self):
+        scanner.shutter_speed = 5000
+        for mode, latency, warmup, minimum in ((0, 0, False, 1), (1, 0, False, 0),
+                                               (0, 3, False, 3), (1, 4, True, 5)):
+            scanner.current_resolution_switch = mode
+            scanner.latency_stored_idx = latency
+            scanner.state.warmup_needed = warmup
+            req = MagicMock()
+            req.get_metadata.return_value = {"SensorTimestamp": 100_000_000, "ExposureTime": 5000}
+            self.camera.capture_request.return_value = req
+            self.assertIs(scanner._capture_settled(0), req)
+            self.assertEqual(req.release.call_count, minimum)
+            self.assertFalse(scanner.state.warmup_needed)
+
+    def test_missing_or_future_timestamps_stop_without_advancing(self):
+        state = scanner.state
+        scanner.shutter_speed = 44_416
+        state.scanning = True
+        state.frame_sequence = 1
+        req = self.camera.capture_request.return_value
+        req.get_metadata.side_effect = [{}, {"ExposureTime": 44_416, "SensorTimestamp": 10**22}] * 6
+        with self.assertLogs(level="ERROR"), patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
+            self.send(scanner.Command.SHOOT_RAW, 1)
+        self.assertEqual(req.release.call_count, 13)
+        req.save_dng.assert_not_called()
+        self.assertFalse(state.scanning)
+        scanner.tell_arduino.assert_any_call(scanner.Command.SCAN_REJECTED)
+        scanner.arduino.write_i2c_block_data.assert_not_called()
 
     def test_lost_ready_and_repeated_shot_across_sequence_wrap(self):
         cmd = scanner.Command
@@ -233,7 +289,7 @@ class Capture(unittest.TestCase):
         scanner.sleep.assert_called_once_with(1.0)
         scanner.sleep.reset_mock()
         request = self.camera.capture_request.return_value
-        request.get_metadata.return_value = {"ExposureTime": scanner.shutter_speed}
+        self.settled_camera(request)
         with patch.object(scanner, "save_scan_dng") as save, self.assertLogs(level="WARNING"):
             self.send(cmd.SHOOT_RAW, 65535)
             self.send(cmd.SHOOT_RAW, 65535)
@@ -532,6 +588,25 @@ class Capture(unittest.TestCase):
                 self.send(scanner.Command.SET_INITVALUES, 0)
                 self.assertEqual(scanner.shutter_speed, 300)
                 self.assertIsNone(scanner.state.locked_pot)
+
+    def test_scan_badges_redraw_only_on_visible_changes(self):
+        scanner.state.scanning = True
+        scanner.shutter_speed = 44416
+        scanner.last_shutter_value = scanner.shutter_speed
+        scanner.update_fps_overlay(1.401)
+        self.assertEqual(self.camera.set_overlay.call_count, 1)
+        scanner.update_fps_overlay(1.449)
+        self.assertEqual(self.camera.set_overlay.call_count, 1)
+        scanner.update_fps_overlay(1.46)
+        scanner.state.locked_pot = 0
+        scanner.update_fps_overlay(1.46)
+        self.assertEqual(self.camera.set_overlay.call_count, 2)
+        self.assertFalse(scanner.display.overlay[:100, :, 3].any())
+        self.assertTrue(scanner.display.overlay[-100:, :, 3].any())
+        scanner.clear_overlay()
+        scanner.update_fps_overlay(1.46)
+        self.assertEqual(self.camera.set_overlay.call_count, 4)
+        self.assertIs(scanner.display.overlay, self.camera.set_overlay.call_args.args[0])
 
     def test_padlock_clear_of_logo_and_hidden_in_manual(self):
         logo = ROOT / "raspi/controller-screens/logo.png"
@@ -946,7 +1021,7 @@ class Capture(unittest.TestCase):
         scanner.state.scanning = scanner.state.warmup_needed = True
         scanner.state.frame_sequence = 1
         request = self.camera.capture_request.return_value
-        request.get_metadata.return_value = {"ExposureTime": scanner.shutter_speed}
+        self.settled_camera(request)
         request.save_dng.side_effect = lambda out, name: out.write(b"broken")
         with self.assertLogs(level="ERROR"), patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
             self.send(scanner.Command.SHOOT_RAW, 1)

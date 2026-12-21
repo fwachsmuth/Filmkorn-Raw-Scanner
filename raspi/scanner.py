@@ -35,6 +35,7 @@ from usb_resources import sync_usb_resources
 import monitor
 from remote_panel import RemotePanel
 import ethernet
+import dng_packing
 
 display = monitor.Monitor()
 
@@ -47,13 +48,9 @@ RAW_DIRS_PATH = "/mnt/ramdisk/" # This is where the camera saves to. Has to end 
 FULL_RESOLUTION = (4056, 3040)
 
 SENSOR_BIT_DEPTH = 12
-DEBUG_DRAIN = False  # Log frame-drain timing to diagnose out-of-order captures
-# Minimum frames to always discard after motor stop regardless of latency setting.
-# Edit these to tune the safety floor; they are NOT exposed in the UI.
-DRAIN_MIN_DISCARD_4K_FLOOR = 1
-DRAIN_MIN_DISCARD_2K_FLOOR = 0
-# User-adjustable capture latency: number of frames to discard after motor stop.
-# Automatically scales to any framerate (2K ~33 ms/frame, 4K ~100 ms/frame).
+# Allow the film to settle before the first row starts exposing.
+FILM_SETTLE_NS = 20_000_000
+# Capture Latency sets a minimum discard count, including stale requests.
 CAPTURE_LATENCY_STEPS_FRAMES = [0, 1, 2, 3, 4]
 CAPTURE_LATENCY_DEFAULT_IDX = 1  # 1 frame
 CAPTURE_LATENCY_FILE = os.path.join(os.path.dirname(__file__), ".capture_latency")
@@ -98,7 +95,7 @@ default_scaler_crop = None
 shutdown_timer = None
 shutdown_requested_at = None
 ramdisk_empty_polling = False
-last_fps_value = None
+last_fps_label = None
 last_shutter_value = None
 _last_shoot_raw_end_time: Optional[float] = None
 current_resolution_switch = None
@@ -114,10 +111,6 @@ SCAN_IDLE_TIMEOUT = 3.0  # seconds of continuous IDLE during scan before re-send
 shutter_speed = None
 preview_zoom = 0  # Lamp off
 raw_preview = None
-# Per-frame sensor-clock calibration for transport-frame drain.
-# Recorded after each saved frame to anchor SensorTimestamp ↔ monotonic mapping.
-_last_frame_sensor_ts = None   # SensorTimestamp (camera clock, nanoseconds)
-_last_frame_mono_ts   = None   # time.monotonic() when that capture_request() returned
 latency_mode = False
 latency_selected_idx = CAPTURE_LATENCY_DEFAULT_IDX  # working selection while in menu
 latency_stored_idx = CAPTURE_LATENCY_DEFAULT_IDX    # loaded/saved value used during scanning
@@ -613,9 +606,8 @@ class State:
             self.fps_history.clear()
         self.fps_sum = 0.0
         self.fps_count = 0
-        global last_fps_value, last_shutter_value, _last_shoot_raw_end_time
-        last_fps_value = None
-        last_shutter_value = None
+        global last_fps_label, _last_shoot_raw_end_time
+        last_fps_label = None
         _last_shoot_raw_end_time = None
         global sleep_mode
         sleep_mode = False
@@ -3336,26 +3328,11 @@ def _draw_text_badge(base_img, text: str, position: str, y_offset: int = 0, *, l
     if locked:
         _draw_padlock(draw, x + text_w - 14, y + 3)
 
-def _build_fps_overlay(text: str):
-    if preview_size is None:
-        return None
-    if current_screen:
-        base_overlay = overlay_cache.get(current_screen)
-    else:
-        base_overlay = None
-    if base_overlay is not None:
-        base_img = Image.fromarray(base_overlay.copy(), "RGBA")
-    else:
-        base_img = Image.new("RGBA", preview_size, (0, 0, 0, 0))
-
-    _draw_text_badge(base_img, text, "bottom-left")
-    return np.array(base_img, dtype=np.uint8)
-
 def _render_scan_overlay():
     global pending_overlay
     if update_mode or pairing_mode:
         return
-    show_shutter = state.scanning or current_screen in {
+    show_shutter = not state.scanning and current_screen in {
         "insert-film",
         "no-drive-connected",
         "ready-to-scan",
@@ -3374,8 +3351,8 @@ def _render_scan_overlay():
         base_img = Image.fromarray(base_overlay.copy(), "RGBA")
     else:
         base_img = Image.new("RGBA", preview_size, (0, 0, 0, 0))
-    if last_fps_value is not None and state.scanning:
-        _draw_text_badge(base_img, f"{last_fps_value:.1f} fps", "bottom-left")
+    if last_fps_label is not None and state.scanning:
+        _draw_text_badge(base_img, last_fps_label, "bottom-left")
     # Draw resolution label and shutter speed in top-left, stacked vertically
     top_left_y_offset = 0
     if (
@@ -3415,9 +3392,14 @@ def _render_scan_overlay():
     _apply_overlay_if_ready()
 
 def update_fps_overlay(avg_fps: float):
-    global last_fps_value
-    last_fps_value = avg_fps
+    global last_fps_label
+    label = f"{avg_fps:.1f} fps"
+    if (label == last_fps_label and display.mode == "Scanning"
+            and display.overlay is not None and pending_overlay is None):
+        return
+    last_fps_label = label
     _render_scan_overlay()
+
 
 def _format_shutter_speed(speed_us: int) -> str:
     if speed_us <= 0:
@@ -5038,6 +5020,39 @@ def save_scan_dng(request, path):
     _write_dng(path, _encode_scan_dng(request))
 
 
+def _capture_settled(stop_ns):
+    # Picamera2 uses SensorTimestamp minus ExposureTime for the first row.
+    # A queued image can arrive late enough to pass a wall-clock delay.
+    cutoff_ns = stop_ns + FILM_SETTLE_NS
+    floor = 1 if current_resolution_switch == 0 else 0
+    minimum = max(floor, CAPTURE_LATENCY_STEPS_FRAMES[latency_stored_idx])
+    if state.warmup_needed:
+        minimum = max(minimum, 5)
+    for _ in range(minimum):
+        camera.capture_request().release()
+
+    tolerance = max(200, int(shutter_speed * 0.05))
+    # Stop on persistent camera or clock errors instead of advancing with a suspect frame.
+    for _ in range(12):
+        candidate = camera.capture_request()
+        accepted = False
+        try:
+            meta = candidate.get_metadata()
+            stamp = meta.get("SensorTimestamp")
+            exposure = meta.get("ExposureTime")
+            if (stamp and stamp <= time.monotonic_ns() and exposure
+                    and abs(exposure - shutter_speed) <= tolerance
+                    and stamp - exposure * 1000 >= cutoff_ns):
+                state.warmup_needed = False
+                accepted = True
+                return candidate
+        finally:
+            if not accepted:
+                candidate.release()
+    raise RuntimeError(f"No settled exposure at {shutter_speed} µs "
+                       f"(SensorTimestamp={stamp}, ExposureTime={exposure}, cutoff={cutoff_ns})")
+
+
 def shoot_raw(arg_bytes):
     sequence = int.from_bytes(arg_bytes[:2], "little")
     if not state.scanning:
@@ -5055,24 +5070,11 @@ def shoot_raw(arg_bytes):
         else:
             logging.warning("Ignoring shot %d, expected %d", sequence, state.frame_sequence)
         return
-    # CMD_SHOOT_RAW is sent by the Arduino's stopMotorISR() immediately after
-    # the motor stops.  By the time this function runs on the Pi, the film is
-    # mechanically stopping (or just stopped).
-    #
-    # The camera (picamera2, buffer_count=4) is running continuously and keeps
-    # filling its ring buffer with frames.  Some of those buffered frames were
-    # captured while the film was still moving ("transport-era frames").  We must
-    # drain those stale frames before saving the DNG.
-    #
-    # There are three drain strategies, selected below based on shutter speed
-    # and whether we have a SensorTimestamp anchor from the previous frame.
-    global _last_frame_sensor_ts, _last_frame_mono_ts, _last_shoot_raw_end_time
+    global _last_shoot_raw_end_time
     if no_camera or shutter_speed is None:
         state.stop_scan()
         return
-    # Snapshot of Pi's monotonic clock at the moment this command arrived.
-    # Used as a proxy for "motor stopped at this wall-clock time".
-    cmd_received_mono = time.monotonic()
+    stop_ns = time.monotonic_ns()
     camera_start()
     if state.raws_path is None or not os.path.isdir(os.path.dirname(state.raws_path)):
         logging.error("RAWs path inaccessible; stopping scan")
@@ -5081,153 +5083,14 @@ def shoot_raw(arg_bytes):
     camera.set_controls(_exposure_controls())
     request = None
     try:
-        if state.warmup_needed:
-            for _ in range(5):
-                warmup = camera.capture_request()
-                try:
-                    pass
-                finally:
-                    warmup.release()
-            state.warmup_needed = False
-
-            attempts = 6
-            for i in range(attempts):
-                candidate = camera.capture_request()
-                try:
-                    meta = candidate.get_metadata()
-                    exposure = meta.get("ExposureTime")
-                    tolerance = max(200, int(shutter_speed * 0.05))
-                    if exposure is not None and abs(exposure - shutter_speed) <= tolerance:
-                        request = candidate
-                        break
-                finally:
-                    if request is not candidate:
-                        candidate.release()
-
-        discarded = 0
-        is_full_res = (current_resolution_switch == 0)
-
-        # min_discard = how many frames to unconditionally throw away before
-        # accepting one.  It is the higher of the hardcoded safety floor
-        # (DRAIN_MIN_DISCARD_*_FLOOR, not user-visible) and the user's
-        # "Capture Latency" setting (number of frames, 0–4).
-        # At 2K (30 fps) each discard costs ~33 ms; at 4K (10 fps) ~100 ms.
-        # This is the primary knob for tuning motion-blur / transport-frame safety.
-        min_discard = DRAIN_MIN_DISCARD_4K_FLOOR if is_full_res else DRAIN_MIN_DISCARD_2K_FLOOR
-        user_discard = CAPTURE_LATENCY_STEPS_FRAMES[latency_stored_idx]
-        min_discard = max(min_discard, user_discard)
-
-        # cutoff_margin_ns is an *additional* SensorTimestamp guard on top of
-        # min_discard (used by path B below).  Currently 0 — the frame count
-        # alone controls timing, so no extra margin is needed.
-        cutoff_margin_ns = 0
-
-        if request is None:
-            # ── PATH A: Long-exposure shutter (>10 ms = slower than ~1/100s) ──────
-            # For slow shutters (1/50s, 1/10s, 1/2s…) the exposure window is long
-            # enough that a "frame count" approach is insufficient: a frame that
-            # started exposing just before the motor stopped would still show blur.
-            # Instead we wait a fixed settle time (150 ms for mechanical damping)
-            # PLUS one full shutter duration before accepting any frame.
-            # This guarantees row 0 of the accepted frame opened its shutter
-            # strictly after the film was stationary.
-            # min_discard is still honoured as an additional floor.
-            if shutter_speed > 10_000:
-                motor_settle_s = 0.15
-                drain_until = time.monotonic() + motor_settle_s + shutter_speed / 1_000_000
-                while True:
-                    candidate = camera.capture_request()
-                    if time.monotonic() >= drain_until and discarded >= min_discard:
-                        request = candidate
-                        break
-                    discarded += 1
-                    candidate.release()
-
-            # ── PATH B: Fast shutter, previous frame known (normal scanning) ──────
-            # For typical scan shutter speeds (≤10 ms) we use SensorTimestamp to
-            # count frames in camera-clock space rather than wall-clock time.
-            #
-            # Why not compare SensorTimestamp against CLOCK_BOOTTIME directly?
-            # The IMX477 oscillator drifts ~1000 ppm from the Pi's system clock,
-            # accumulating ~30 ms error after 30 s of scanning — enough to accept
-            # a transport-era frame.
-            #
-            # Why not just use time.monotonic() with a fixed deadline?
-            # Under I/O load (writing DNGs) capture_request() can block >75 ms
-            # even for a stale buffered frame, so a deadline can be reached while
-            # still holding a transport-era frame.
-            #
-            # Solution: express the cutoff in camera-clock nanoseconds, anchored to
-            # the PREVIOUS saved frame's SensorTimestamp (not session start).
-            # The Pi-to-camera time mapping only needs to be accurate over ~150 ms
-            # (the inter-frame interval), so drift is <0.2 ms — negligible.
-            #
-            # cutoff_ts = last_saved_ts + (monotonic elapsed since last frame → ns)
-            #             + cutoff_margin_ns (currently 0)
-            #
-            # Any candidate frame with SensorTimestamp ≤ cutoff_ts was captured
-            # before (or during) motor stop → discard it.
-            # We also discard at least min_discard frames unconditionally.
-            elif _last_frame_sensor_ts is not None and \
-                    (cmd_received_mono - _last_frame_mono_ts) < 10.0:
-                elapsed_ns = int((cmd_received_mono - _last_frame_mono_ts) * 1e9)
-                cutoff_ts  = _last_frame_sensor_ts + elapsed_ns + cutoff_margin_ns
-                while True:
-                    candidate = camera.capture_request()
-                    cand_ts = candidate.get_metadata().get("SensorTimestamp", 0)
-                    if cand_ts > cutoff_ts and discarded >= min_discard:
-                        request = candidate
-                        break
-                    discarded += 1
-                    candidate.release()
-
-            # ── PATH C: Fast shutter, no previous frame (first frame of scan) ─────
-            # No SensorTimestamp anchor yet (scan just started or resumed after a
-            # long pause).  Fall back to a fixed 75 ms monotonic deadline, which
-            # covers at least two 2K frame periods and one 4K frame period.
-            # min_discard is still applied on top.
-            else:
-                motor_settle_s = 0.075
-                drain_until = time.monotonic() + motor_settle_s
-                while True:
-                    candidate = camera.capture_request()
-                    if time.monotonic() >= drain_until and discarded >= min_discard:
-                        request = candidate
-                        break
-                    discarded += 1
-                    candidate.release()
-
-        # Save the SensorTimestamp and monotonic time of the frame we just accepted.
-        # This becomes the anchor for PATH B on the *next* shoot_raw() call.
-        # Must be recorded BEFORE save_dng() — recording it after would add 50–150 ms
-        # of DNG-write time to elapsed_ns, pushing cutoff_ts before motor stop and
-        # letting transport frames through.
-        if DEBUG_DRAIN:
-            accepted_ts = request.get_metadata().get("SensorTimestamp")
-            if state.raws_path is not None:
-                dng_name = os.path.basename(state.raws_path.format(state.raw_count))
-            else:
-                dng_name = "unknown"
-            if _last_frame_sensor_ts is None or accepted_ts is None:
-                logging.info("drain: accepted %s (discarded=%d) delta_ms=n/a", dng_name, discarded)
-            else:
-                delta_ms = (accepted_ts - _last_frame_sensor_ts) / 1_000_000.0
-                note = "OK"
-                if delta_ms < 50.0:
-                    note = "SMALL"
-                elif delta_ms > 120.0:
-                    note = "LARGE"
-                logging.info("drain: accepted %s (discarded=%d) delta_ms=%.1f [%s]", dng_name, discarded, delta_ms, note)
-        _last_frame_sensor_ts = request.get_metadata().get("SensorTimestamp")
-        _last_frame_mono_ts   = time.monotonic()
-        try:
-            save_scan_dng(request, state.raws_path.format(state.raw_count))
-        except Exception:
-            logging.exception("Could not save frame %d", state.raw_count)
-            state.stop_scan()
-            show_screen("dng-error")
-            return
+        request = _capture_settled(stop_ns)
+        save_scan_dng(request, state.raws_path.format(state.raw_count))
         display.capture(request)
+    except Exception:
+        logging.exception("Could not capture or save frame %d", state.raw_count)
+        state.stop_scan()
+        show_screen("dng-error")
+        return
     finally:
         if request is not None:
             request.release()
@@ -5260,7 +5123,6 @@ def shoot_raw(arg_bytes):
             _format_shutter_speed(shutter_speed),
         )
     _last_shoot_raw_end_time = now
-    update_shutter_overlay(shutter_speed)
     check_available_disk_space()
     say_ready()
 
@@ -5548,6 +5410,7 @@ def setup():
 
     # Instanziate things
     state = State()
+    dng_packing.enable()
     monitor.start(display)
     global no_camera
     try:

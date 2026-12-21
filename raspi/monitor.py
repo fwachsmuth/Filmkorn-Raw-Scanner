@@ -185,7 +185,7 @@ class Monitor:
                     result.update(menuPage=page, menuRevision=revision)
             for kind, pixels in (("jpeg", self.frame), ("png", self.overlay)):
                 previous, version, data = self._cached.get(kind, (None, "-", None))
-                # The scanner redraws the same shutter and rounded fps badges on each shot.
+                # Reuse the encoded badge if a redraw produced the same pixels.
                 if (kind == "png" and mode == "Scanning" and previous is not pixels
                         and np.array_equal(previous, pixels)):
                     self._cached[kind] = (pixels, version, data)

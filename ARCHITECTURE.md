@@ -125,8 +125,8 @@ sequenceDiagram
         Note over Controller: Eye sensor (IR) fires<br/>stopMotorISR() on FALLING edge
         Controller->>Controller: Stop motor<br/>nextPiCmd = CMD_SHOOT_RAW
         Controller->>Pi: I2C poll → CMD_SHOOT_RAW(n)
-        Pi->>Cam: Drain stale buffered frames<br/>(transport-era frames)
-        Cam->>Pi: Capture DNG (12-bit raw)
+        Pi->>Cam: Wait for an exposure that started after settling
+        Cam->>Pi: Return 12-bit RAW and exposure metadata
         Pi->>Disk: Write DNG to /mnt/ramdisk/
         Pi->>Controller: I2C → CMD_READY_FRAME(n + 1)
     end
@@ -157,4 +157,8 @@ single-byte READY.
 
 ### Key timing detail
 
-The camera runs continuously in a ring buffer (`buffer_count=4`). When `CMD_SHOOT_RAW` arrives, the film has just stopped but the buffer still holds frames captured while it was moving ("transport-era frames"). `scanner.py` discards these before saving — using either a frame-count strategy (fast shutters) or a fixed settle + shutter-duration wait (slow shutters > 1/100 s). A user-adjustable "capture latency" setting controls how many additional frames are discarded as a safety margin.
+The camera runs continuously with four buffers. A frame delivered after the motor stops may still show moving film. The Pi records the monotonic time when it receives `SHOOT_RAW`. It subtracts the measured exposure duration from `SensorTimestamp` to estimate when the first row started exposing. That row must start at least 20 ms after the command. If the camera keeps returning unusable timestamps or the wrong exposure, the Pi stops the scan without advancing.
+
+Capture Latency sets a minimum number of camera frames to discard. Stale frames count toward that minimum. The scanner always discards at least one frame at 4K and five on the first shot after starting or resuming a scan.
+
+On 64-bit Raspberry Pi systems, the scanner builds a small NEON routine at startup and checks its packed bytes against PiDNG. If the compiler is missing or the check fails, PiDNG keeps its own packer. Both paths finish writing the DNG to the RAM disk before the controller can advance again.
