@@ -22,9 +22,9 @@ Automatic exposure measurement uses the full image height. It excludes 18% on th
 
 At 1:1, the histogram checks every RAW sample inside the outlined rectangle before scanning. A yellow triangle on the left of an RGB row means at least one sample reached the preview’s black level (256 or below). A triangle on the right means at least one sample reached 4095. The arrow shows which way to turn the exposure knob. Turn counterclockwise for longer exposure or clockwise for shorter exposure. If both ends clip, the triangles remain and the arrow disappears.
 
-**Empty gate.** Before threading film, switch on the lamp at 1× and wait for the green **FFC ✓** below the shutter speed. With the film sensor reporting **Insert Film**, the Pi waits a second for the lamp and exposure to settle. It checks the histogram for clipping and the wider automatic exposure area for blown highlights. It keeps the checked frame in RAM as a Technical RGB DNG.
+**Empty gate.** Before threading film, switch on the lamp at 1× and wait for the green **FFC ✓** below the shutter speed. With the film sensor reporting **Insert Film**, the Pi starts at 10 ms and unity gain, waits a second for the lamp, then meters the empty gate with the same RAW algorithm used for clear film. It checks a second frame for clipping and keeps that frame in RAM as a Technical RGB DNG. The Pi restores the film exposure even if you interrupt the measurement. The exposure lock stays untouched.
 
-Changing the exposure or resolution clears the reference. The scanner can take another while the gate is empty. When you start a scan, the Pi saves the reference as `00000000.dng` and clears it from RAM. The first film frame is always `00000001.dng`, even if you skipped the reference. With the film sensor disabled, scans start at frame 1 without a reference.
+Changing the film exposure keeps the reference. Changing resolution clears it. The scanner can take another while the gate is empty. When you start a scan, the Pi saves the reference as `00000000.dng` and clears it from RAM. The first film frame is always `00000001.dng`, even if you skipped the reference. With the film sensor disabled, scans start at frame 1 without a reference.
 
 ### EEPROM backup
 

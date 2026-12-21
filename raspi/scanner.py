@@ -512,11 +512,30 @@ def process_is_running(contents: str) -> bool:
     return True
 
 class FlatCapture:
-    """One attempt shared by the controller loop and the camera callback."""
+    """One trial. Only the controller loop can change camera controls."""
 
-    def __init__(self):
-        self.after = time.monotonic() + 1.0  # Allow the lamp and shutter to settle.
+    def __init__(self, shutter=10_000, meter=None):
+        self.meter = meter or ExposureCalibration(SHUTTER_SPEED_RANGE)
+        self.preview = RawPreview(shutter)
+        self.after = time.monotonic() + (1.0 if meter is None else 0.0)
+        self.next_shutter = None
         self.dng = None
+        self.failed = False
+
+    def observe(self, request, reading):
+        exposure, peak, clipped, shadows = reading
+        try:
+            trial = self.meter.next_shutter(self.preview.shutter, exposure, peak, clipped)
+            if trial is not None:
+                self.next_shutter = trial
+            elif shadows:
+                raise ValueError("Clipped shadows in the empty gate")
+            else:
+                # Encode the verified request itself, before the camera reuses it.
+                self.dng = _encode_scan_dng(request)
+        except Exception:
+            logging.exception("Could not capture the empty gate")
+            self.failed = True
 
 
 class State:
@@ -542,6 +561,7 @@ class State:
 
     def reset_gate(self):
         self.gate_empty = False
+        self.flat_failed = False
         self.flat_capture = None
         self.flat_dng = None
 
@@ -3564,6 +3584,7 @@ def _create_camera_config(raw_size, raw_format="SBGGR12"):
 def _reconfigure_camera(raw_size, *, temporary=False):
     global overlay_ready, preview_started, camera_running, preview_size, default_scaler_crop, overlay_supported, overlay_retry_count
     state.flat_capture = None
+    state.flat_failed = False
     if not temporary:
         state.flat_dng = None
     if state.calibration:
@@ -3600,7 +3621,7 @@ def _reconfigure_camera(raw_size, *, temporary=False):
 
 
 def _film_sensor(empty):
-    state.flat_capture = None
+    _cancel_flat()
     if filmend_stored_idx == 2:  # Sensor disabled
         state.reset_gate()
         return
@@ -3777,8 +3798,14 @@ def camera_start():
 def camera_stop():
     return
 
+def _cancel_flat():
+    if state.flat_capture is not None:
+        state.flat_capture = None
+        _apply_exposure()
+
+
 def _discard_flat():
-    state.flat_capture = None
+    _cancel_flat()
     if state.flat_dng is None:
         return
     state.flat_dng = None
@@ -3789,18 +3816,29 @@ def _discard_flat():
 def _poll_flat():
     if (not state.gate_empty or preview_zoom != 1 or current_screen or state.scanning
             or state.continue_dir or sleep_mode or state.calibration or raw_preview is None
-            or state.flat_dng is not None):
-        state.flat_capture = None
+            or state.flat_dng is not None or state.flat_failed):
+        _cancel_flat()
         return
-    if state.flat_capture is None:
-        state.flat_capture = FlatCapture()
-    elif state.flat_capture.dng is not None:
-        # Wait for an idle controller poll after encoding. A film insertion
-        # or a knob turn during capture cancels the attempt instead.
-        state.flat_dng = state.flat_capture.dng
-        state.flat_capture = None
-        logging.info("Empty gate ready at %d µs", shutter_speed)
+    capture = state.flat_capture
+    if capture is None:
+        trial = FlatCapture()
+    elif capture.failed or time.monotonic() >= capture.meter.deadline:
+        state.flat_failed = True  # Wait for a new attempt rather than cycling the shutter.
+        _cancel_flat()
+        return
+    elif capture.dng is not None:
+        # Commit only after an idle poll confirms no movement during encoding.
+        state.flat_dng = capture.dng
+        _cancel_flat()
+        logging.info("Empty gate ready at %d µs, film exposure %d µs", capture.preview.shutter, shutter_speed)
         _show_preview_shutter(confirm=bool(state.exposure_notice_until))
+        return
+    elif capture.next_shutter is not None:
+        trial = FlatCapture(capture.next_shutter, capture.meter)
+    else:
+        return
+    camera.set_controls({**_exposure_controls(), "ExposureTime": trial.preview.shutter})
+    state.flat_capture = trial
 
 
 def _monitor_frame(request):
@@ -3814,23 +3852,23 @@ def _preview_frame(request):
     if preview is None or current_screen or sleep_mode or request.config.get("use_case") == "still":
         return
     capture = state.flat_capture
-    check_flat = (capture is not None and capture.dng is None and time.monotonic() >= capture.after)
+    if capture is not None:
+        preview = capture.preview
+    check_flat = (capture is not None and capture.dng is None and not capture.failed
+                  and capture.next_shutter is None and time.monotonic() >= capture.after)
     try:
-        usable = preview.draw(request, show_histogram=not state.scanning,
-                              adjust_wb=awb_stored_idx == AWB_ON, check_flat=check_flat)
+        reading = preview.draw(request, show_histogram=not state.scanning,
+                               adjust_wb=awb_stored_idx == AWB_ON, check_flat=check_flat)
     except Exception:
         # A preview failure must never stop the camera request loop.
         logging.exception("RAW preview unavailable")
-        if raw_preview is preview:
+        if capture is not None:
+            capture.failed = True
+        elif raw_preview is preview:
             raw_preview = None
         return
-    if usable and capture is not None and capture is state.flat_capture:
-        try:
-            # Keep only the encoded bytes. The camera can reuse its RAW buffer.
-            capture.dng = _encode_scan_dng(request)
-        except Exception:
-            logging.exception("Could not encode the empty gate")
-            capture.after = time.monotonic() + 5
+    if reading and capture is not None and capture is state.flat_capture:
+        capture.observe(request, reading)
 
 
 def _apply_exposure():
@@ -4982,7 +5020,7 @@ def _auto_jpeg():
 
 def _download_frame(kind):
     global preview_zoom
-    state.flat_capture = None
+    _cancel_flat()
     if kind == "jpg":
         return _auto_jpeg()
     # Focus zoom uses automatic exposure. Capture the full DNG at the scan shutter.
@@ -5230,8 +5268,6 @@ def _advance_calibration(pot):
     if trial is not None:
         _trial_exposure(trial)
         return
-    if preview.shutter != shutter_speed:
-        _discard_flat()
     shutter_speed = preview.shutter
     state.locked_pot = pot
     state.pot_movement = 0
@@ -5281,14 +5317,13 @@ def set_exposure(arg_bytes):
         logging.warning("Ignoring invalid exposure pot value %d", exposure_val)
         return False
 
+    _cancel_flat()
     saved = _load_exposure_lock() if shutter_speed is None else None
     if saved:
         speed, state.locked_pot = saved
         logging.info("Restored exposure lock at %d µs, pot %d", speed, state.locked_pot)
     else:
         speed = int(math.exp(exposure_val * EXPOSURE_VAL_FACTOR) * SHUTTER_SPEED_RANGE[0])
-    if speed != shutter_speed:
-        _discard_flat()
     shutter_speed = speed
     if preview_zoom <= 1 and not state.calibration:
         _apply_exposure()
@@ -5593,7 +5628,7 @@ def loop():
         _end_calibration(failed=True)
     command = None
     if received is None:
-        state.flat_capture = None
+        _cancel_flat()
         if state.scanning:
             say_ready()
         return
@@ -5618,6 +5653,7 @@ def loop():
     try:
         command = Command(received[0])
     except ValueError:
+        _cancel_flat()
         logging.error(f"Received unknown command byte: {received[0]} (raw: {received})")
         return
 
@@ -5629,7 +5665,8 @@ def loop():
                 display.advances += 1
             state.remote_step_until = 0
         if command != Command.IDLE or received[3] == 2:
-            state.flat_capture = None
+            _cancel_flat()
+            state.flat_failed = False
         if state.calibration and command not in (
             Command.IDLE, Command.SET_EXP, Command.TOGGLE_EXPOSURE
         ):
