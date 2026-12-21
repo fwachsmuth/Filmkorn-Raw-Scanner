@@ -135,6 +135,8 @@
   "gpio5.error.line4": "O correggi la rete/host",
   "gpio5.error.line5": "i problemi di connessione",
 
+  "screen.motor-calibration-failed.title": "Calibrazione motore\nnon riuscita",
+  "screen.motor-calibration-failed.description": "Controlla il motore e il sensore dell’albero.\nRiprova senza pellicola.",
   "screen.calibrating-motor.title": "Calibrando\nmotore...",
 
   "menu.item.filmend-sensor": "Sensore fine film: {mode}",

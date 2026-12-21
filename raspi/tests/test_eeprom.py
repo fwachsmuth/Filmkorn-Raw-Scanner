@@ -57,6 +57,31 @@ class EEPROM(unittest.TestCase):
         self.assertEqual(command, Command.EEPROM_WIPE.value)
         self.memory[0] = 0
 
+    def test_bad_motor_setting_cannot_replace_a_valid_one(self):
+        motor = scanner.EEPROM_FILE_MOTOR_CALIB
+        with patch.multiple(scanner, MOTOR_CALIB_FILE=str(self.path),
+                            EEPROM_BACKUP_FILES=[(motor, str(self.path))],
+                            show_screen=MagicMock(), show_ready_to_scan=MagicMock()):
+            scanner._save_motor_calib(174)
+            previous = bytes(self.memory)
+            with self.assertLogs(level="WARNING"):
+                scanner._save_motor_calib(255)
+            scanner.show_screen.assert_called_once_with("motor-calibration-failed")
+            self.assertEqual(scanner._load_motor_calib(), 174)
+            self.assertEqual(bytes(self.memory), previous)
+            self.path.write_text("255")
+            scanner._eeprom_restore_pending = True
+            scanner._eeprom_backup_all()
+            self.assertEqual(scanner._load_motor_calib(), 174)
+            self.assertEqual(bytes(self.memory), previous)
+            self.path.unlink()
+            self.memory[6:9] = b"255"
+            scanner._eeprom_restore_pending = True
+            scanner._eeprom_backup_all()
+            self.assertFalse(self.path.exists())
+            self.assertEqual(scanner._load_motor_calib(), scanner.MOTOR_CALIB_DEFAULT)
+            self.assertNotIn(motor, scanner._eeprom_read_image()[1])
+
     def test_two_io_errors_retry_only_the_failed_chunk(self):
         def fail_twice(address, command, payload):
             self.request(address, command, payload)

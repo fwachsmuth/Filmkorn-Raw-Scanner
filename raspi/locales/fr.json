@@ -135,6 +135,8 @@
   "gpio5.error.line4": "Ou r\u00e9gler r\u00e9seau/h\u00f4te",
   "gpio5.error.line5": "connectivit\u00e9",
 
+  "screen.motor-calibration-failed.title": "Échec du calibrage\ndu moteur",
+  "screen.motor-calibration-failed.description": "Vérifiez le moteur et le capteur d’axe.\nRéessayez sans film.",
   "screen.calibrating-motor.title": "Calibrage\ndu moteur...",
 
   "menu.item.filmend-sensor": "Capteur fin de film\u00a0: {mode}",

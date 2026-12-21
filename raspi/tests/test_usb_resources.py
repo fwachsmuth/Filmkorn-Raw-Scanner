@@ -44,6 +44,24 @@ class Resources(unittest.TestCase):
             scanner.switch_lsyncd_config(1)
             self.assertEqual(refresh.call_count, 2)
 
+    def test_host_uses_paired_resources_over_ethernet(self):
+        def transfer(command, **kwargs):
+            self.assertIn("ProxyUseFdpass=yes", command[command.index("-e") + 1])
+            self.assertIn("--protect-args", command)
+            self.assertNotIn("--delete", command)
+            self.assertEqual(command[-1], "me@mac.local:/Volumes/Scan Drive/")
+            tools, parts = map(Path, command[-3:-1])
+            self.assertEqual(tools.name, "Filmkorn Tools")
+            self.assertTrue((tools / "Read Me.html").is_file())
+            self.assertTrue((tools / "macOS" / self.pkg.name).is_file())
+            self.assertFalse((tools / "macOS" / usb.PAIR).exists())
+            self.assertTrue(list(parts.rglob("*.stl")))
+            raise usb.subprocess.TimeoutExpired(command, 30)
+
+        with patch.object(usb.subprocess, "run", side_effect=transfer) as run, self.assertLogs(level="WARNING"):
+            usb.sync_host_resources("me@mac.local", "/Volumes/Scan Drive")
+        run.assert_called_once()
+
     def test_paired_drive_and_ota(self):
         self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
         self.assertFalse((self.drive / usb.MAC / usb.PAIR).exists())

@@ -31,7 +31,7 @@ from picamera2 import Picamera2, Preview
 from libcamera import Transform, controls
 from datetime import datetime
 from raw_histogram import ExposureCalibration, RawPreview
-from usb_resources import sync_usb_resources
+from usb_resources import sync_host_resources, sync_usb_resources
 import monitor
 from remote_panel import RemotePanel
 import ethernet
@@ -300,6 +300,7 @@ STATUS_SCREENS = {
     "no-host-computer-paired-yet",
     "updating-ino",
     "calibrating-motor",
+    "motor-calibration-failed",
 }
 # Screens that must not be replaced by film-sensor state changes (insert-film / ready-to-scan).
 # These represent conditions that must be resolved before scanning can proceed.
@@ -372,6 +373,11 @@ SCREEN_DEFINITIONS = {
         "icon_name": "construction.png",
         "title_key": "screen.unpaired-from-client.title",
         "description_key": "screen.unpaired-from-client.description",
+    },
+    "motor-calibration-failed": {
+        "icon_name": "warning.png",
+        "title_key": "screen.motor-calibration-failed.title",
+        "description_key": "screen.motor-calibration-failed.description",
     },
     "calibrating-motor": {
         "icon_name": "hourglass.png",
@@ -665,25 +671,40 @@ def _save_locale_setting(code: str):
         logging.error("locale: failed to save: %s", e)
 
 
+def _valid_motor_calib(data: bytes) -> bool:
+    try:
+        return 0 <= int(data) < 255
+    except ValueError:
+        return False
+
+
 def _load_motor_calib() -> int:
     """Return the persisted motorMinDuty value, falling back to MOTOR_CALIB_DEFAULT."""
     if os.path.exists(MOTOR_CALIB_FILE):
         try:
-            with open(MOTOR_CALIB_FILE, "r") as f:
-                return max(0, min(255, int(f.read().strip())))
+            with open(MOTOR_CALIB_FILE, "rb") as f:
+                data = f.read()
+                if _valid_motor_calib(data):
+                    return int(data)
         except (IOError, ValueError):
             pass
     return MOTOR_CALIB_DEFAULT
 
 
 def _save_motor_calib(value: int):
+    if not 0 <= value < 255:
+        logging.warning("Motor calibration failed, keeping previous setting")
+        show_screen("motor-calibration-failed")
+        return
     try:
         with open(MOTOR_CALIB_FILE, "w") as f:
             f.write(str(value))
         logging.info("motor calib: saved motorMinDuty=%d", value)
         _eeprom_backup_all()
+        show_ready_to_scan()
     except IOError as e:
         logging.error("motor calib: failed to save: %s", e)
+        show_screen("motor-calibration-failed")
 
 
 def _send_motor_calib_to_arduino(value: int):
@@ -4035,6 +4056,8 @@ def _eeprom_backup_all() -> None:
                 continue
             with open(file_path, "rb") as f:
                 data = f.read()
+            if file_id == EEPROM_FILE_MOTOR_CALIB and not _valid_motor_calib(data):
+                continue
             length = len(data)
             if len(payload) + 3 + length > EEPROM_BACKUP_SIZE - 3:
                 logging.error("EEPROM backup exceeds %d bytes", EEPROM_BACKUP_SIZE)
@@ -4110,10 +4133,17 @@ def _eeprom_restore_all() -> Optional[bytes]:
             if result is None:
                 return None
         image, entries = result
-        if not image:
-            return b""
         restored = 0
         for file_id, file_path in EEPROM_BACKUP_FILES:
+            if file_id == EEPROM_FILE_MOTOR_CALIB:
+                # A previous release could store 255 on the card or in EEPROM.
+                if os.path.isfile(file_path):
+                    with open(file_path, "rb") as f:
+                        valid = _valid_motor_calib(f.read())
+                    if not valid:
+                        os.remove(file_path)
+                if not _valid_motor_calib(entries.get(file_id, b"")):
+                    continue
             if file_id in entries and not os.path.isfile(file_path):
                 os.makedirs(os.path.dirname(file_path), exist_ok=True)
                 with open(file_path, "xb") as f:
@@ -4124,7 +4154,7 @@ def _eeprom_restore_all() -> Optional[bytes]:
         if restored:
             logging.info("EEPROM restore: restored %d file(s) from EEPROM", restored)
         else:
-            logging.info("EEPROM restore: all dotfiles already present, nothing to restore")
+            logging.info("EEPROM restore: nothing to restore")
         return image
     except Exception as exc:
         logging.error("EEPROM restore failed: %s", exc)
@@ -4718,6 +4748,8 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
         # Requires sudoers rule for pi to restart lsyncd without password.
         subprocess.run(["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"], check=True)
         ethernet_sync_ready = target_conf == LSYNCD_CONF_NET
+        if ethernet_sync_ready:
+            sync_host_resources(user_and_host, scan_destination)
         # Show the appropriate ready screen after config switch completes (only if not in menu mode)
         if not shutting_down and not menu_mode:
             if storage_location == 1:
@@ -4802,7 +4834,7 @@ def _show_zoom_badge():
 
 def _show_preview_shutter(*, confirm=False):
     locked = state.locked_pot is not None
-    if locked or state.flat_dng is not None:
+    if shutter_speed is not None and not state.scanning:
         hint = _("exposure.manual") if locked and confirm else ""
         _show_preview_badge(_format_shutter_speed(shutter_speed), locked=locked, hint=hint)
     else:
@@ -5109,6 +5141,7 @@ def _trial_exposure(shutter):
     # Keep the committed shutter separate. Only the preview sees trial values.
     camera.set_controls({**_exposure_controls(), "ExposureTime": shutter})
     raw_preview = RawPreview(shutter, metering=True)
+    _show_preview_badge(_format_shutter_speed(shutter), hint=_("exposure.measuring"))
 
 
 def _end_calibration(*, failed=False):
@@ -5169,8 +5202,6 @@ def _return_to_manual(arg_bytes):
     state.exposure_notice_until = 0
     raw_preview = None
     set_exposure(arg_bytes)
-    if preview_zoom == 1 and current_screen is None:
-        _show_preview_shutter()
 
 
 def toggle_exposure(arg_bytes):
@@ -5182,7 +5213,6 @@ def toggle_exposure(arg_bytes):
         return
     state.exposure_notice_until = 0
     state.calibration = ExposureCalibration(SHUTTER_SPEED_RANGE)
-    _show_preview_badge(_("exposure.measuring"))
     _trial_exposure(shutter_speed)
 
 
@@ -5263,7 +5293,7 @@ def set_exposure(arg_bytes):
     if preview_zoom <= 1 and not state.calibration:
         _apply_exposure()
     update_shutter_overlay(shutter_speed)
-    if saved and preview_zoom == 1 and current_screen is None:
+    if preview_zoom == 1 and current_screen is None and not state.calibration:
         _show_preview_shutter()
     logging.info("Shutter speed %d µs", shutter_speed)
     return True
@@ -5778,10 +5808,10 @@ def loop():
             show_screen("calibrating-motor")
             return
         if command == Command.MOTOR_CALIB_RESULT:
-            calib_value = received[1] if len(received) > 1 else MOTOR_CALIB_DEFAULT
+            menu_mode = False
+            calib_value = received[1] if len(received) > 1 else 255
             logging.info("motor calib: received result motorMinDuty=%d from Arduino", calib_value)
             _save_motor_calib(calib_value)
-            show_ready_to_scan()
             return
         if command == Command.BOARD_REV:
             signature = Command.REMOTE_BUTTON.value

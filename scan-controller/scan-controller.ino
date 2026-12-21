@@ -211,7 +211,8 @@ enum MenuItem {
 
 
 // Define some global variables
-uint8_t motorMinDuty = 100;     // lower bound for pot mapping; updated by calibration
+volatile uint8_t motorMinDuty = 100;     // lower bound for pot mapping; updated by calibration
+volatile uint8_t calibrationResult = 255;  // Failure, never a motor setting.
 uint8_t fps18MotorPower = 0;
 uint8_t singleStepMotorPower = 0;
 volatile int16_t exposurePot = 0;
@@ -235,6 +236,7 @@ volatile bool isScanning = false;
 uint8_t scanExtraFrames = 0;  // frames to continue after film end detected
 uint8_t filmEjectAdvances = 0;  // advances to eject film after scanning done
 volatile bool singleStepInProgress = false;  // true while single-step motor advance is running
+volatile uint32_t stepStarted = 0;
 uint8_t scanFilmEndCount = 0;  // consecutive film-end reads needed to trigger end-of-roll
 bool updateMode = false;
 bool pairingMode = false;
@@ -461,7 +463,29 @@ void prepareEEPROMReply() {
   }
 }
 
+bool stepTimedOut() {
+  return (uint32_t)(millis() - stepStarted) >= 2000 * TIMER0_PRESCALER_SCALE;
+}
+
 void loop() {
+  if (singleStepInProgress && stepTimedOut()) {
+    bool stalled = false;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+      // A completed step may have won the race with this check.
+      if (singleStepInProgress) {
+        detachInterrupt(digitalPinToInterrupt(EYE_PIN));
+        filmEjectAdvances = 0;
+        remotePending = 0;
+        stalled = true;
+      }
+    }
+    if (stalled) {
+      if (isScanning) stopScanning();
+      else stopMotor();
+      Serial.println(F("Step aborted: missing eye pulse"));
+      return;
+    }
+  }
   if (remoteRun && (uint32_t)(millis() - remoteRenewed) >= 1000 * TIMER0_PRESCALER_SCALE)
     stopMotor();
   if (!updateMode && scaledMillis() < bootIgnoreUntil) {
@@ -633,7 +657,7 @@ void loop() {
   if (currentButton != prevButton) {
     prevButton = currentButton;
 
-    if (!isScanning || currentButton == STOP) {
+    if ((!isScanning && !singleStepInProgress) || currentButton == STOP) {
       switch (currentButton) {
         case NONE:
         default:
@@ -1212,6 +1236,7 @@ void motorRamp(uint8_t pin, uint8_t fromDuty, uint8_t toDuty,
 
 void calibrateMotor() {
   Serial.println(F("Calib: starting motor sweep"));
+  calibrationResult = 255;
 
   // Spin up at full speed, wait up to 3 s for first EYE_PIN FALLING edge
   analogWrite(MOTOR_A_PIN, 255);
@@ -1229,6 +1254,7 @@ void calibrateMotor() {
   if (!seenPulse) {
     Serial.println(F("Calib: no EYE pulse - aborted (film loaded?)"));
     stopMotor();
+    nextPiCmd = CMD_MOTOR_CALIB_RESULT;
     return;
   }
 
@@ -1259,8 +1285,11 @@ void calibrateMotor() {
   stopMotor();
 
   uint8_t newMin = (uint8_t)min((uint16_t)stalledAt + CALIB_BUFFER, (uint16_t)255);
-  motorMinDuty = newMin;
-  Serial.print(F("Calib: new motorMinDuty = "));
+  if (newMin < 255) {
+    motorMinDuty = newMin;
+    calibrationResult = newMin;
+  }
+  Serial.print(F("Calib: motorMinDuty = "));
   Serial.println(motorMinDuty);
 
   nextPiCmd = CMD_MOTOR_CALIB_RESULT;
@@ -1268,6 +1297,7 @@ void calibrateMotor() {
 }
 
 void stopMotor() {
+  detachInterrupt(digitalPinToInterrupt(EYE_PIN));
   remoteRun = false;
   motorState = STOPPED;
   fwdFilmInsertedSince = 0;  // next RUNFWD run starts with fresh 30s countdown
@@ -1319,20 +1349,23 @@ void setZoomMode(ZoomMode mode) {
   Serial.println(zoomMode == Z1_1 ? F("out") : F("in"));
 }
 
+void startStep(uint8_t powerA, uint8_t powerB) {
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    stepStarted = millis();
+    singleStepInProgress = true;
+    EIFR = 1;
+    attachInterrupt(digitalPinToInterrupt(EYE_PIN), stopMotorISR, FALLING);
+    analogWrite(MOTOR_A_PIN, powerA);
+    analogWrite(MOTOR_B_PIN, powerB);
+  }
+}
+
 void motorFWD1() {
-  singleStepInProgress = true;
-  EIFR = 1; // clear flag for interrupt
-  attachInterrupt(digitalPinToInterrupt(EYE_PIN), stopMotorISR, FALLING);
-  analogWrite(MOTOR_A_PIN, singleStepMotorPower);
-  analogWrite(MOTOR_B_PIN, 0);
+  startStep(singleStepMotorPower, 0);
 }
 
 void motorREV1() {
-  singleStepInProgress = true;
-  EIFR = 1; // clear flag for interrupt
-  attachInterrupt(digitalPinToInterrupt(EYE_PIN), stopMotorISR, FALLING);
-  analogWrite(MOTOR_A_PIN, 0);
-  analogWrite(MOTOR_B_PIN, singleStepMotorPower);
+  startStep(0, singleStepMotorPower);
 }
 
 void motorFwd() {
@@ -1350,6 +1383,7 @@ void motorRev() {
 }
 
 void stopMotorISR() {
+  if (!singleStepInProgress || stepTimedOut()) return;
   motorState = STOPPED;
   fwdFilmInsertedSince = 0;
   singleStepInProgress = false;
@@ -1626,7 +1660,7 @@ void i2cReceive(int howMany) {
       Serial.println(F("Menu: exit (from Pi)"));
     }
   }
-  if ((Command)i2cCommand == CMD_SET_MOTOR_CALIB && payloadLen >= 1) {
+  if ((Command)i2cCommand == CMD_SET_MOTOR_CALIB && payloadLen == 1 && payload[0] < 255) {
     motorMinDuty = payload[0];
     Serial.print(F("Motor calib set from Pi: motorMinDuty = "));
     Serial.println(motorMinDuty);
@@ -1733,7 +1767,7 @@ void i2cRequest() {
     response[3] = filmLoadState;
   }
   if (cmdToSend == CMD_MOTOR_CALIB_RESULT) {
-    response[1] = motorMinDuty;
+    response[1] = calibrationResult;
   }
   if (cmdToSend == CMD_MENU_ENTER) {
     response[1] = MENU_ITEM_COUNT;

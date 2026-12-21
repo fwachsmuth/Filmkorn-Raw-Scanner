@@ -534,7 +534,9 @@ class Capture(unittest.TestCase):
                 self.send(cmd.SHOW_READY_TO_SCAN)
             self.send(cmd.SET_EXP, pot)
             self.assertIsNone(scanner.state.flat_dng)
-            self.camera.set_overlay.assert_called_with(None)
+            badge = self.camera.set_overlay.call_args.args[0]
+            self.assertTrue(badge[:40, :120, 3].any())
+            self.assertFalse(badge[43:, :, 3].any())
         self.send(cmd.IDLE)
         self.assertIsNone(scanner.state.flat_capture)
 
@@ -682,7 +684,9 @@ class Capture(unittest.TestCase):
         self.send(cmd.TOGGLE_EXPOSURE, 505)
         self.assertIsNone(scanner.state.locked_pot)
         self.assertNotEqual(self.controls["ExposureTime"], locked)
-        self.camera.set_overlay.assert_called_with(None)
+        badge = self.camera.set_overlay.call_args.args[0]
+        self.assertTrue(badge[:40, :120, 3].any())
+        self.assertFalse((badge[:, :, :3] == [255, 206, 73]).all(axis=2).any())
 
     def test_confirmed_exposure_survives_restart_until_manual_reset(self):
         cmd = scanner.Command
@@ -903,7 +907,12 @@ class Capture(unittest.TestCase):
             badges.append(overlay)
         self.assertFalse(np.array_equal(*badges))
         scanner._show_preview(1)
-        self.camera.set_overlay.assert_called_with(None)
+        first = self.camera.set_overlay.call_args.args[0]
+        self.assertTrue(first[:40, :120, 3].any())
+        self.send(scanner.Command.SET_EXP, 400)
+        second = self.camera.set_overlay.call_args.args[0]
+        self.assertTrue(second[:40, :120, 3].any())
+        self.assertFalse(np.array_equal(first, second))
 
     def test_histogram_tracks_frames_while_turning_exposure_knob(self):
         cmd = scanner.Command

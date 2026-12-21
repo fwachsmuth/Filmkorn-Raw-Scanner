@@ -4,11 +4,16 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import shlex
 import shutil
+import subprocess
+import tempfile
 import stat
 import secrets
 import time
 import threading
+
+import ethernet
 
 ROOT = Path(__file__).resolve().parents[1]
 USB = Path("/mnt/usb")
@@ -152,6 +157,31 @@ def _sync(repo, drive, paired):
         retired.append((Path(name), digest))
     _remove_legacy(drive, retired)
     return ok
+
+
+def sync_host_resources(user_and_host, destination):
+    """Send the paired drive contents over the same cable as the scans."""
+    shell = ["ssh", "-i", "/home/pi/.ssh/id_filmkorn-scanner_ed25519",
+             "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", *ethernet.SSH_OPTIONS]
+    try:
+        # Stage only links. rsync follows them locally and replaces each changed
+        # file on the Mac after the transfer completes. Never delete host files.
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp)
+            for source, relative in _resources(ROOT, stage, paired=True):
+                if source.is_symlink() or not source.is_file():
+                    raise OSError(f"Missing regular file {source}")
+                target = stage / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(source)
+            subprocess.run([
+                "rsync", "-rLtcE", "--protect-args", "--rsync-path=/opt/homebrew/bin/rsync",
+                "-e", shlex.join(shell), "--", str(stage / TOOLS), str(stage / PARTS),
+                f"{user_and_host}:{destination.rstrip('/')}/",
+            ], check=True, timeout=30)
+        logging.info("Updated Filmkorn Tools and 3D-printable parts on the host")
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.warning("Could not update host resources: %s", exc)
 
 
 def sync_usb_resources(paired, *, force=False):

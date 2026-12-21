@@ -14,7 +14,7 @@ The Raspi is the central coordinator. It runs `scanner.py`, a Python application
 
 **Auto WB in Preview** defaults to **On**. At 1:1 and during scanning, the Pi applies the camera’s automatic white balance gains only to the HDMI image. Choose **Off** to see the scanner RGB balance when using a gel. The 3× and 6× focus views show a black-and-white image with spot metering and −1 EV exposure compensation. Both white balance settings use the same capture controls, RAW histogram and Technical RGB v1 DNG writer.
 
-**Exposure** follows the knob until you lock it. For an automatic setting, stop on clear processed film or a frame with a very bright highlight. With the lamp on at 1×, hold the 💡 button for two seconds. Wait for the padlock next to the shutter speed. A short press still switches the lamp on or off.
+**Exposure** follows the knob until you lock it. The 1× preview shows the shutter speed as you adjust it. The badge disappears during scanning. For an automatic setting, stop on clear processed film or a frame with a very bright highlight. With the lamp on at 1×, hold the 💡 button for two seconds. Wait for the padlock next to the shutter speed. A short press still switches the lamp on or off.
 
 Exposure stays fixed during a scan. The Pi saves the confirmed shutter time and knob position in `.exposure_lock`. The lock survives roll changes, sleep, service restarts and power cycles. To return to manual, hold the 💡 button again at 1× or turn the exposure knob. The Pi waits for three consecutive readings at least 10 ADC counts to the same side of the saved position. A factory reset clears the lock.
 
@@ -60,8 +60,8 @@ Tap **Rewind** or **Forward** once to run. Tap the same button again, press **St
 
 The PCB is built around an **ATmega328P** (Pretty much an Arduino Pro Mini at 3.3V and 8 MHz). It owns everything physical:
 
-- **Film transport motor** — PWM-driven forward/reverse with a calibrated minimum duty cycle to guarantee movement from rest.
-- **Eye sensor** (IR on GPIO2) — watches the main shaft and detectes a finished revolution via hardware interrupt (`stopMotorISR`). The ISR stops the motor and sets `CMD_SHOOT_RAW` for the next I2C poll from the Pi.
+- **Film transport motor** — Calibration sets the lower end of both speed controls. A missing shaft pulse at startup or a result of 255 leaves the previous setting intact. The Pi rejects 255 when loading or backing up settings. Factory reset clears calibration.
+- **Eye sensor** (IR on GPIO2) — watches the main shaft and detects a finished revolution via hardware interrupt (`stopMotorISR`). The ISR stops the motor and sets `CMD_SHOOT_RAW` for the next I2C poll from the Pi. After two seconds without a pulse, the controller stops the step and cancels any scan or ejection without requesting a picture.
 - **Film-end sensor** (GPIO3) — detects when the film strip runs out and stops scanning.
 - **Lamp and fan** control (GPIO9, GPIO8).
 - **Buttons and potentiometers** (analog pins A0–A3, A6) — navigation buttons, step/continuous speed knobs, exposure pot.
@@ -75,6 +75,7 @@ The firmware acts as an I2C slave. The Pi polls it; the controller queues one co
 
 The host Mac is entirely optional. When paired over Ethernet:
 
+- When the scanner selects a valid host destination, it also sends **Filmkorn Tools** and **3D-printable Parts** there. This separate rsync checks file contents and leaves unrelated files alone.
 - Receives DNG files from the Raspi in real time via **lsyncd + rsync** (rsync 3.x, SSH over eth0 only).
 - The Pi advertises `filmkorn-scanner.local` on Ethernet. The Mac pairing helper accepts that name only on an active Ethernet port or a wired Internet Sharing bridge. It binds SSH to that interface. The Pi checks the incoming address and return route before installing the Mac’s key.
 - Wi-Fi stays available for the monitor. For a paired Mac, `ethernet.py` resolves the Mac’s `.local` name on eth0 and hands SSH an IPv4 socket bound to that interface. If the cable fails, transfers wait for Ethernet. The Pi uses the same connection method when checking the destination.
