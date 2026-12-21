@@ -50,10 +50,6 @@ FULL_RESOLUTION = (4056, 3040)
 SENSOR_BIT_DEPTH = 12
 # Allow the film to settle before the first row starts exposing.
 FILM_SETTLE_NS = 20_000_000
-# Capture Latency sets a minimum discard count, including stale requests.
-CAPTURE_LATENCY_STEPS_FRAMES = [0, 1, 2, 3, 4]
-CAPTURE_LATENCY_DEFAULT_IDX = 1  # 1 frame
-CAPTURE_LATENCY_FILE = os.path.join(os.path.dirname(__file__), ".capture_latency")
 
 # --- Controller MCU (ATmega328P) Power Switch ---
 UC_POWER_GPIO = 16  # GPIO16 (physical pin 36) enables µC power switch on the controller PCB
@@ -111,9 +107,6 @@ SCAN_IDLE_TIMEOUT = 3.0  # seconds of continuous IDLE during scan before re-send
 shutter_speed = None
 preview_zoom = 0  # Lamp off
 raw_preview = None
-latency_mode = False
-latency_selected_idx = CAPTURE_LATENCY_DEFAULT_IDX  # working selection while in menu
-latency_stored_idx = CAPTURE_LATENCY_DEFAULT_IDX    # loaded/saved value used during scanning
 overlay_supported = True
 overlay_retry_count = 0
 overlay_retry_timer = None
@@ -184,7 +177,6 @@ WIFI_NETWORKS_FILE = os.path.join(os.path.dirname(__file__), ".wifi_networks")
 BASE_MENU_ITEMS = [
     "menu.item.language",
     "menu.item.calibrate-motor",
-    "menu.item.capture-latency",
     "menu.item.filmend-sensor",
     "menu.item.preview-wb",
     "menu.item.setup-wifi",
@@ -252,7 +244,7 @@ EEPROM_BUSY = 0xF0
 _eeprom_tag = 0xEF
 _eeprom_restore_pending = True
 
-EEPROM_FILE_CAPTURE_LATENCY  = 0
+# Backup ID 0 belonged to the retired capture delay setting.
 EEPROM_FILE_HOST_PATH        = 1
 EEPROM_FILE_USER_AND_HOST    = 2
 EEPROM_FILE_SCAN_DESTINATION = 3
@@ -274,7 +266,6 @@ def _eeprom_dotfile_path(name_or_abs: str) -> str:
 
 # Maps file_id → absolute path
 EEPROM_BACKUP_FILES: "list[tuple[int, str]]" = [
-    (EEPROM_FILE_CAPTURE_LATENCY,  CAPTURE_LATENCY_FILE),
     (EEPROM_FILE_HOST_PATH,        _eeprom_dotfile_path(".host_path")),
     (EEPROM_FILE_USER_AND_HOST,    _eeprom_dotfile_path(".user_and_host")),
     (EEPROM_FILE_SCAN_DESTINATION, _eeprom_dotfile_path(".scan_destination")),
@@ -441,11 +432,7 @@ class Command(enum.Enum):
     WIFI_NEXT = 47
     WIFI_CONFIRM = 48
     WIFI_CANCEL = 49
-    LATENCY_ENTER = 50
-    LATENCY_PREV = 51
-    LATENCY_NEXT = 52
-    LATENCY_CONFIRM = 53
-    LATENCY_CANCEL = 54
+    LEGACY_LATENCY_ENTER = 50
 
     # EEPROM dotfile backup (bidirectional)
     EEPROM_WRITE_CHUNK = 55   # Pi → Arduino: [offset_hi, offset_lo, data...]
@@ -467,7 +454,7 @@ class Command(enum.Enum):
     TARGET_EXIT = 132
     TARGET_REENTER = 133  # Re-enter target mode (used when returning from validation error)
     SCAN_REJECTED = 135   # Tell Arduino to abort scan (Pi rejected START_SCAN)
-    LATENCY_EXIT = 136    # Tell Arduino to exit latency submenu (Pi → Arduino)
+    LEGACY_LATENCY_EXIT = 136
 
     LOCALE_ENTER   = 62   # Arduino → Pi: enter language selection submenu
     LOCALE_PREV    = 63   # Arduino → Pi
@@ -1648,29 +1635,6 @@ def _save_awb_setting(idx: int) -> bool:
     _eeprom_backup_all()
     return True
 
-def _load_latency_setting() -> int:
-    """Load the stored capture latency index from file. Returns CAPTURE_LATENCY_DEFAULT_IDX on missing/invalid."""
-    if os.path.exists(CAPTURE_LATENCY_FILE):
-        try:
-            with open(CAPTURE_LATENCY_FILE, "r") as f:
-                idx = int(f.read().strip())
-                if 0 <= idx < len(CAPTURE_LATENCY_STEPS_FRAMES):
-                    return idx
-        except (ValueError, IOError):
-            pass
-    return CAPTURE_LATENCY_DEFAULT_IDX
-
-def _save_latency_setting(idx: int):
-    """Save the capture latency index to file."""
-    try:
-        with open(CAPTURE_LATENCY_FILE, "w") as f:
-            f.write(str(idx))
-        logging.info("latency: saved setting %d (%d frames)", idx, CAPTURE_LATENCY_STEPS_FRAMES[idx])
-        _eeprom_backup_all()
-    except IOError as e:
-        logging.error("latency: failed to save setting: %s", e)
-
-
 def _show_awb_selection():
     global awb_selected, awb_scroll_offset, current_screen, pending_overlay, overlay_ready, preview_started, awb_stored_idx
     # Show options in vertical list (like settings menu)
@@ -1769,98 +1733,6 @@ def _awb_cancel(_args=None):
         show_ready_to_scan()
 
 # --- End AWB Menu ---
-
-# --- Capture Latency Menu ---
-
-def _show_latency_selection():
-    global latency_selected_idx, current_screen, pending_overlay, overlay_ready, preview_started, latency_stored_idx
-    lines = [_("latency.title"), "", ""]
-    for n in CAPTURE_LATENCY_STEPS_FRAMES:
-        lines.append(_("latency.option", frames=n))
-    lines.append("")
-    stored_frames = CAPTURE_LATENCY_STEPS_FRAMES[latency_stored_idx]
-    lines.append(_("latency.current", frames=stored_frames))
-
-    selected_line_idx = 3 + latency_selected_idx
-    logo_height = _get_logo_height()
-    button_area_height = 60
-    available_height = preview_size[1] - logo_height - 10 - button_area_height if preview_size else 400
-    estimated_line_height = 40
-    max_visible_lines = max(1, int(available_height / estimated_line_height))
-    scroll_offset = max(0, selected_line_idx - max_visible_lines + 1) if selected_line_idx >= max_visible_lines else 0
-
-    button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels, scroll_offset=scroll_offset,
-                                  highlighted_line=selected_line_idx)
-    current_screen = "latency"
-    pending_overlay = overlay
-    if not preview_started:
-        try:
-            camera_start()
-        except Exception as exc:
-            logging.error("Latency screen: failed to start preview: %s", exc)
-    overlay_ready = True
-    _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
-
-def _enter_latency_mode():
-    global latency_mode, latency_selected_idx, latency_stored_idx
-    logging.info("latency: entering capture latency menu")
-    latency_mode = True
-    latency_stored_idx = _load_latency_setting()
-    latency_selected_idx = latency_stored_idx
-    _show_latency_selection()
-
-def _latency_prev(_args=None):
-    global latency_selected_idx
-    if not latency_mode:
-        return
-    latency_selected_idx = (latency_selected_idx - 1) % len(CAPTURE_LATENCY_STEPS_FRAMES)
-    logging.info("latency: selected %d frames", CAPTURE_LATENCY_STEPS_FRAMES[latency_selected_idx])
-    _show_latency_selection()
-
-def _latency_next(_args=None):
-    global latency_selected_idx
-    if not latency_mode:
-        return
-    latency_selected_idx = (latency_selected_idx + 1) % len(CAPTURE_LATENCY_STEPS_FRAMES)
-    logging.info("latency: selected %d frames", CAPTURE_LATENCY_STEPS_FRAMES[latency_selected_idx])
-    _show_latency_selection()
-
-def _latency_confirm(_args=None):
-    global latency_mode, latency_stored_idx
-    if not latency_mode:
-        return
-    logging.info("latency: confirmed %d frames", CAPTURE_LATENCY_STEPS_FRAMES[latency_selected_idx])
-    _save_latency_setting(latency_selected_idx)
-    latency_stored_idx = latency_selected_idx
-    latency_mode = False
-    try:
-        tell_arduino(Command.LATENCY_EXIT)
-    except Exception as exc:
-        logging.warning("latency: failed to notify controller: %s", exc)
-    if menu_mode:
-        _show_menu_screen()
-    else:
-        show_ready_to_scan()
-
-def _latency_cancel(_args=None):
-    global latency_mode
-    if not latency_mode:
-        return
-    logging.info("latency: canceled by user")
-    latency_mode = False
-    try:
-        tell_arduino(Command.LATENCY_EXIT)
-    except Exception as exc:
-        logging.warning("latency: failed to notify controller: %s", exc)
-    if menu_mode:
-        _show_menu_screen()
-    else:
-        show_ready_to_scan()
-
-# --- End Capture Latency Menu ---
 
 # --- Scan Target Menu ---
 
@@ -2833,19 +2705,17 @@ def _unpair_cancel(_args=None):
         show_ready_to_scan()
 
 def _show_menu_screen():
-    global current_screen, pending_overlay, idle_since, overlay_ready, menu_selected, menu_scroll_offset, awb_stored_idx, target_stored_idx, latency_stored_idx, filmend_stored_idx
+    global current_screen, pending_overlay, idle_since, overlay_ready, menu_selected, menu_scroll_offset, awb_stored_idx, target_stored_idx, filmend_stored_idx
     # Ensure settings are loaded (in case they changed)
     awb_stored_idx = _load_awb_setting()
     target_stored_idx = _load_target_setting()
-    latency_stored_idx = _load_latency_setting()
     filmend_stored_idx = _load_filmend_setting()
     lines = [_("menu.title"), "", ""]  # Extra empty line after title
     for item_key in MENU_ITEMS:
-        if item_key == "menu.item.preview-wb":
+        if item_key is None:
+            display_item = "—"
+        elif item_key == "menu.item.preview-wb":
             display_item = _(item_key, label=_(AWB_OPTIONS[awb_stored_idx]))
-        elif item_key == "menu.item.capture-latency":
-            frames = CAPTURE_LATENCY_STEPS_FRAMES[latency_stored_idx]
-            display_item = _("menu.item.capture-latency", frames=frames)
         elif item_key == "menu.item.scan-target":
             target_label = _get_target_switch_label() if target_stored_idx == 2 else TARGET_OPTIONS[target_stored_idx][0]
             display_item = _("menu.item.scan-target", target=target_label)
@@ -2894,10 +2764,13 @@ def _show_menu_screen():
 
 def _enter_menu_mode(item_count):
     global menu_mode, menu_selected, MENU_ITEMS, remote_panel
-    # Older controllers return zero and wrap after Factory Reset.
-    MENU_ITEMS = BASE_MENU_ITEMS
-    if item_count == len(BASE_MENU_ITEMS) + 1:
-        MENU_ITEMS = BASE_MENU_ITEMS + ["menu.item.remote"]
+    # Older controllers still select the third slot. Keep subsequent actions aligned
+    # until the firmware updates. The oldest controllers omit Remote and report zero.
+    MENU_ITEMS = BASE_MENU_ITEMS.copy()
+    if item_count in (0, 12):
+        MENU_ITEMS.insert(2, None)
+    if item_count:
+        MENU_ITEMS.append("menu.item.remote")
     remote_panel = None
     logging.info("menu: entering menu mode")
     menu_mode = True
@@ -5024,10 +4897,9 @@ def _capture_settled(stop_ns):
     # Picamera2 uses SensorTimestamp minus ExposureTime for the first row.
     # A queued image can arrive late enough to pass a wall-clock delay.
     cutoff_ns = stop_ns + FILM_SETTLE_NS
-    floor = 1 if current_resolution_switch == 0 else 0
-    minimum = max(floor, CAPTURE_LATENCY_STEPS_FRAMES[latency_stored_idx])
+    minimum = 1 if current_resolution_switch == 0 else 0
     if state.warmup_needed:
-        minimum = max(minimum, 5)
+        minimum = 5
     for _ in range(minimum):
         camera.capture_request().release()
 
@@ -5329,7 +5201,7 @@ def say_ready():
 # Now let's go
 def setup():
     global awb_stored_idx, filmend_stored_idx
-    global PID_FILE_PATH, arduino, arduino_i2c_address, ssh_subprocess, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label, latency_stored_idx
+    global PID_FILE_PATH, arduino, arduino_i2c_address, ssh_subprocess, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
     
     atexit.register(cleanup_terminal)
@@ -5382,10 +5254,6 @@ def setup():
     #   0 => Net / remote
     GPIO.setup(5, GPIO.IN, pull_up_down=GPIO.PUD_UP)
     
-    # Load user settings
-    latency_stored_idx = _load_latency_setting()
-    logging.info("latency: loaded capture latency %d frames", CAPTURE_LATENCY_STEPS_FRAMES[latency_stored_idx])
-
     # Load the target setting and initialize storage_location accordingly
     target_stored_idx = _load_target_setting()
     target_value = TARGET_OPTIONS[target_stored_idx][1]
@@ -5635,6 +5503,9 @@ def loop():
                        Command.REMOTE_CONFIRM, Command.REMOTE_CANCEL):
             _remote_menu(command)
             return
+        if command == Command.LEGACY_LATENCY_ENTER:
+            tell_arduino(Command.LEGACY_LATENCY_EXIT)
+            return
         if command == Command.MENU_EXIT:
             _exit_menu_mode()
             return
@@ -5697,19 +5568,6 @@ def loop():
                 Command.AWB_NEXT: _awb_next,
                 Command.AWB_CONFIRM: _awb_confirm,
                 Command.AWB_CANCEL: _awb_cancel,
-            }.get(command, None)
-            if func is not None:
-                func(received[1:])
-            return
-        if command == Command.LATENCY_ENTER:
-            _enter_latency_mode()
-            return
-        if latency_mode:
-            func = {
-                Command.LATENCY_PREV: _latency_prev,
-                Command.LATENCY_NEXT: _latency_next,
-                Command.LATENCY_CONFIRM: _latency_confirm,
-                Command.LATENCY_CANCEL: _latency_cancel,
             }.get(command, None)
             if func is not None:
                 func(received[1:])
@@ -5845,7 +5703,7 @@ def loop():
         if func is not None:
             # When any menu/submenu is active, ignore scan-time commands that
             # would overwrite the menu screen (e.g. a stale SET_INITVALUES).
-            if menu_mode or update_mode or pairing_mode or awb_mode or latency_mode \
+            if menu_mode or update_mode or pairing_mode or awb_mode \
                     or target_mode or wifi_mode or unpair_mode or logs_mode:
                 logging.debug("Ignoring %s while in menu/submenu mode", command)
                 return

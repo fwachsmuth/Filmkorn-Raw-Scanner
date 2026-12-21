@@ -159,6 +159,6 @@ single-byte READY.
 
 The camera runs continuously with four buffers. A frame delivered after the motor stops may still show moving film. The Pi records the monotonic time when it receives `SHOOT_RAW`. It subtracts the measured exposure duration from `SensorTimestamp` to estimate when the first row started exposing. That row must start at least 20 ms after the command. If the camera keeps returning unusable timestamps or the wrong exposure, the Pi stops the scan without advancing.
 
-Capture Latency sets a minimum number of camera frames to discard. Stale frames count toward that minimum. The scanner always discards at least one frame at 4K and five on the first shot after starting or resuming a scan.
+The scanner discards five camera frames on the first shot after starting or resuming a scan. For subsequent shots it skips one frame at 4K and none at 2K before checking the exposure start time.
 
 On 64-bit Raspberry Pi systems, the scanner builds a small NEON routine at startup and checks its packed bytes against PiDNG. If the compiler is missing or the check fails, PiDNG keeps its own packer. Both paths finish writing the DNG to the RAM disk before the controller can advance again.

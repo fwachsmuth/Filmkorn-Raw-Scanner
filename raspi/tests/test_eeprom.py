@@ -215,6 +215,12 @@ class EEPROM(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b"x")
         self.bus.write_byte.assert_not_called()
 
+    def test_retired_entry_does_not_prevent_restoring_other_settings(self):
+        self.memory[:11] = b"\xc7\x08\x00\x00\x00\x013\x05\x00\x012"
+        scanner._eeprom_backup_all()
+        self.assertEqual(self.path.read_bytes(), b"2")
+        self.assertEqual(scanner._eeprom_read_image()[1], {5: b"2"})
+
     def test_truncated_last_entry_prevents_partial_restore(self):
         self.memory[:8] = b"\xc7\x05\x00\x05\x00\x01x\x06"
         with self.assertLogs(level="ERROR"):

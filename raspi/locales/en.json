@@ -33,7 +33,6 @@
   "menu.item.firmware-update": "Firmware Update",
   "menu.item.start-pairing": "SSH / Pairing",
   "menu.item.preview-wb": "Auto WB in Preview: {label}",
-  "menu.item.capture-latency": "Capture Latency: {frames} frames",
   "menu.item.scan-target": "Scan Destination: {target}",
   "menu.item.setup-wifi": "Wifi Setup",
   "menu.item.create-debug-log": "Create Debug Log",
@@ -63,9 +62,6 @@
   "awb.off": "Off",
   "awb.current": "Current: {label}",
 
-  "latency.title": "Capture Latency",
-  "latency.option": "{frames} frames",
-  "latency.current": "Current: {frames} frames",
 
   "target.title": "Select Scan Target",
   "target.current": "Current: {label}",

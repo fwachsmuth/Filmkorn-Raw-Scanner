@@ -36,7 +36,7 @@ class Capture(unittest.TestCase):
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
             arduino=MagicMock(), arduino_i2c_address=42, _scan_idle_since=None,
-            current_resolution_switch=0, latency_stored_idx=0,
+            current_resolution_switch=0,
             camera_running=True, shutter_speed=None, display=scanner.monitor.Monitor(),
             last_status_screen=None, ready_to_scan=False, ready_screen_polling=True,
             ramdisk_empty_polling=True,
@@ -108,6 +108,22 @@ class Capture(unittest.TestCase):
             state.stop_scan()
             self.assertFalse(any("nmcli" in c.args[0] for c in run.call_args_list))
 
+    def test_legacy_menu_keeps_the_retired_slot_aligned(self):
+        cmd = scanner.Command
+        with patch.multiple(scanner, menu_mode=False, menu_selected=0, menu_scroll_offset=0,
+                            MENU_ITEMS=scanner.BASE_MENU_ITEMS, remote_panel=None,
+                            _show_menu_screen=MagicMock()):
+            for count, last in ((0, "menu.item.factory-reset"), (12, "menu.item.remote")):
+                self.send(cmd.MENU_ENTER, count)
+                self.assertEqual(scanner.MENU_ITEMS[-1], last)
+                self.send(cmd.MENU_NEXT)
+                self.send(cmd.MENU_NEXT)
+                self.assertIsNone(scanner.MENU_ITEMS[scanner.menu_selected])
+                self.send(cmd.LEGACY_LATENCY_ENTER)
+                scanner.tell_arduino.assert_called_with(cmd.LEGACY_LATENCY_EXIT)
+                self.send(cmd.MENU_NEXT)
+                self.assertEqual(scanner.MENU_ITEMS[scanner.menu_selected], "menu.item.filmend-sensor")
+
     def test_private_menu_follows_controller_and_never_mirrors_the_code(self):
         cmd = scanner.Command
         display = scanner.display
@@ -121,7 +137,10 @@ class Capture(unittest.TestCase):
             self.send(cmd.MENU_ENTER, 0)
             self.send(cmd.MENU_PREV)
             self.assertEqual(scanner.MENU_ITEMS[scanner.menu_selected], "menu.item.factory-reset")
-            self.send(cmd.MENU_ENTER, 12)
+            self.send(cmd.MENU_ENTER, 11)
+            self.assertEqual(len(scanner.MENU_ITEMS), 11)
+            self.assertEqual(scanner.MENU_ITEMS[2], "menu.item.filmend-sensor")
+            self.assertEqual(scanner.MENU_ITEMS[9], "menu.item.factory-reset")
             self.send(cmd.MENU_PREV)
             self.assertEqual(scanner.MENU_ITEMS[scanner.menu_selected], "menu.item.remote")
             self.assertTrue(display.controls.local_only)
@@ -246,12 +265,11 @@ class Capture(unittest.TestCase):
                 req.release.assert_called_once()
             requests[-1].release.assert_not_called()
 
-    def test_discard_floor_user_setting_and_first_frame(self):
+    def test_discard_count_by_resolution_and_warmup(self):
         scanner.shutter_speed = 5000
-        for mode, latency, warmup, minimum in ((0, 0, False, 1), (1, 0, False, 0),
-                                               (0, 3, False, 3), (1, 4, True, 5)):
+        for mode, warmup, minimum in ((0, False, 1), (1, False, 0),
+                                      (0, True, 5), (1, True, 5)):
             scanner.current_resolution_switch = mode
-            scanner.latency_stored_idx = latency
             scanner.state.warmup_needed = warmup
             req = MagicMock()
             req.get_metadata.return_value = {"SensorTimestamp": 100_000_000, "ExposureTime": 5000}
