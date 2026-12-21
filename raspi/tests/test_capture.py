@@ -182,6 +182,40 @@ class Capture(unittest.TestCase):
             scanner.tell_arduino.assert_not_called()
             bus.write_i2c_block_data.assert_called_with(42, 140, [5, 250])
 
+    def test_remote_wake_restores_camera_and_waits_for_controller(self):
+        self.camera.capture_metadata.return_value = {"ScalerCrop": (0, 0, *scanner.FULL_RESOLUTION)}
+        display = scanner.display
+        controls = display.controls
+        controls.enabled = controls.ready = True
+        display.screen()
+        self.assertTrue(controls.press("step", controls.ticket(display.context), display.context))
+        with patch.multiple(scanner, sleep_mode=False, idle_since=1, last_sleep_toggle=0,
+                            last_sleep_button_state=1, sleep_button_armed=True, GPIO=MagicMock(),
+                            _load_board_rev=MagicMock(return_value="N")), \
+                patch.object(scanner.subprocess, "run") as run, patch.object(scanner.threading, "Timer"):
+            scanner.GPIO.input.return_value = 1
+            scanner._enter_sleep_mode()
+            self.assertFalse(controls.ready)
+            self.assertEqual(display.mode, "Asleep")
+            self.assertFalse(scanner._poll_sleep_button(100))
+            self.assertTrue(controls.press("wake", controls.ticket(display.context), display.context))
+            with patch("builtins.open", MagicMock()):
+                self.assertTrue(scanner._poll_sleep_button(101))
+            self.assertFalse(scanner.sleep_mode)
+            self.assertIsNone(scanner.idle_since)
+            self.assertFalse(scanner._poll_sleep_button(102))
+            self.assertEqual(display.mode, "Waking up…")
+            run.assert_any_call(["sudo", "systemctl", "start", "filmkorn-wake.service"], check=False)
+            self.camera.start.assert_called_once()
+            display.screen(mode="Status")
+            self.assertFalse(controls.ready)
+            self.send(scanner.Command.SET_INITVALUES, 500)
+            scanner.tell_arduino.assert_any_call(scanner.Command.TELL_BOARD_REV)
+            self.send(scanner.Command.BOARD_REV, ord("F") + (140 << 8), 115)
+            self.assertTrue(controls.ready)
+            self.assertFalse(scanner._send_remote_button())
+            scanner.arduino.write_i2c_block_data.assert_not_called()
+
     def test_monitor_hides_pairing_and_skips_transport_frames(self):
         overlay = np.zeros((480, 640, 4), dtype="u1")
         with patch.object(scanner, "pairing_mode", True):
@@ -198,6 +232,98 @@ class Capture(unittest.TestCase):
         scanner.clear_overlay()
         scanner._monitor_frame(request)
         request.make_array.assert_called_once_with("main")
+
+    def test_click_follows_confirmed_steps_but_not_continuous_winding(self):
+        cmd = scanner.Command
+        display = scanner.display
+        display.screen()
+        controls = display.controls
+        controls.ready = True
+        for key in ("step", "back", "forward", "reverse"):
+            ticket = controls.ticket(display.context)
+            self.assertTrue(controls.press(key, ticket, display.context, ticket))
+            self.assertTrue(scanner._send_remote_button())
+            self.send(cmd.IDLE, 500, 1)
+            self.send(cmd.IDLE, 500, 2)
+            self.send(cmd.SET_EXP, 550, 2)
+            controls.reset()
+        self.assertEqual(display.advances, 2)
+
+    def test_download_switches_sensor_and_restores_preview_even_on_failure(self):
+        display = scanner.display
+        display.controls.ready = True
+        display.screen()
+        scanner.state.flat_dng = b"saved flat"
+        scanner.state.locked_pot = 501
+        scanner.shutter_speed = 23000
+        scanner.preview_zoom = 3
+        self.camera.capture_metadata.return_value = {"ScalerCrop": (0, 0, *scanner.FULL_RESOLUTION)}
+        self.camera.camera_configuration.return_value["raw"] = {"size": scanner.FULL_RESOLUTION}
+        self.camera.create_preview_configuration.side_effect = lambda **kwargs: kwargs
+        req = self.camera.capture_request.return_value
+        req.config = {"raw": {"size": (2028, 1520)}}
+        req.get_metadata.return_value = {"ExposureTime": 23000, "AnalogueGain": 1}
+        for error in (None, ValueError("encoder failed")):
+            job = display.controls.request_frame("2k", display.controls.ticket(display.context), display.context)
+            with patch.object(scanner, "_encode_scan_dng", return_value=b"dng", side_effect=error), \
+                    patch.object(scanner.logging, "exception") as log:
+                self.send(scanner.Command.IDLE)
+                self.assertEqual(log.called, error is not None)
+            self.assertTrue(job.done.is_set())
+            self.assertEqual(job.data, None if error else b"dng")
+            self.assertEqual([c.args[0]["raw"]["size"] for c in self.camera.configure.call_args_list],
+                             [(2028, 1520), scanner.FULL_RESOLUTION])
+            self.camera.configure.reset_mock()
+            self.assertEqual(scanner.preview_zoom, 3)
+            self.assertEqual(scanner.state.flat_dng, b"saved flat")
+            self.assertEqual(scanner.state.locked_pot, 501)
+            self.assertEqual(scanner.shutter_speed, 23000)
+            self.assertFalse(self.path.exists())
+            self.assertEqual(display.advances, 0)
+        self.assertEqual(req.release.call_count, 2)
+        scanner.arduino.write_i2c_block_data.assert_not_called()
+
+    def test_jpeg_waits_for_auto_colour_then_restores_scan_settings(self):
+        preview = self.camera.camera_configuration.return_value
+        preview["transform"] = "scanner"
+        scanner.preview_zoom = 1
+        scanner.shutter_speed = 23000
+        scanner.awb_stored_idx = scanner.AWB_OFF
+        scanner.state.flat_dng = b"saved flat"
+        scanner.state.locked_pot = 501
+        request = self.camera.capture_request.return_value
+        request.config = {"use_case": "still"}
+        scanner.raw_preview = MagicMock()
+        scanner._preview_frame(request)
+        scanner.raw_preview.draw.assert_not_called()
+        request.get_metadata.side_effect = [
+            {"ExposureTime": 5000, "AnalogueGain": 2, "ColourGains": (red, 1.5)}
+            for red in [1.0] * 7 + [1.4] * 4]
+        request.make_image.return_value = Image.new("RGB", (32, 24))
+        data = scanner._download_frame("jpg")
+        self.assertTrue(data.startswith(b"\xff\xd8"))
+        options = self.camera.create_still_configuration.call_args.kwargs
+        self.assertTrue(options["controls"]["AeEnable"])
+        self.assertTrue(options["controls"]["AwbEnable"])
+        self.assertEqual(options["transform"], "scanner")
+        self.assertEqual(options["main"]["size"], (2028, 1520))
+        self.assertEqual(request.release.call_count, 11)
+        self.camera.switch_mode.assert_called_with(preview)
+        self.assertFalse(self.controls["AeEnable"])
+        self.assertEqual(self.controls["ExposureTime"], 23000)
+        self.assertEqual(scanner.state.locked_pot, 501)
+        self.assertEqual(scanner.state.flat_dng, b"saved flat")
+        self.assertEqual(scanner.awb_stored_idx, scanner.AWB_OFF)
+
+    def test_failed_jpeg_restores_focus_zoom(self):
+        self.camera.camera_configuration.return_value["transform"] = "scanner"
+        scanner.preview_zoom = 3
+        self.camera.capture_request.return_value.get_metadata.side_effect = RuntimeError("no metadata")
+        with self.assertRaises(RuntimeError):
+            scanner._download_frame("jpg")
+        self.camera.capture_request.return_value.release.assert_called_once()
+        self.camera.switch_mode.assert_called_with(self.camera.camera_configuration.return_value)
+        self.assertEqual(self.controls["ScalerCrop"], scanner._centred_crop(3))
 
     def test_empty_gate_then_film_sequence(self):
         cmd = scanner.Command
@@ -314,6 +440,7 @@ class Capture(unittest.TestCase):
             self.send(cmd.SHOOT_RAW, 1)  # Future shot.
             self.send(cmd.SHOOT_RAW, 65534)  # Stale shot.
         save.assert_called_once()
+        self.assertEqual(scanner.display.advances, 1)
         self.assertEqual(state.raw_count, 2)
         self.assertEqual(state.frame_sequence, 0)
         scanner.sleep.assert_not_called()

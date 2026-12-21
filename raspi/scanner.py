@@ -520,6 +520,7 @@ class State:
         self.continue_dir = False
         self.scanning = False
         self.frame_sequence = None
+        self.remote_step_until = 0
         self.stop_requested = False
         self.calibration = None
         self.locked_pot = None
@@ -3359,17 +3360,22 @@ def _enter_sleep_mode():
     preview_started = False
     sleep_mode = True
     display.controls.ready = False
-    display.screen(mode="Asleep")
+    display.controls.reset()
+    display.screen(mode="Going to sleep…")
     subprocess.run(
         ["sudo", "systemctl", "start", "filmkorn-sleep.service"],
         check=False,
     )
+    display.screen(mode="Asleep")
 
 def _exit_sleep_mode():
     global overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, sleep_mode, pairing_mode
     global power_warning_active, usb3_warning_active, usb_speed_warning_logged, usb_power_warning_logged
-    global last_usb_power_check, last_usb_speed_check
+    global last_usb_power_check, last_usb_speed_check, idle_since
     logging.info("Waking up")
+    display.screen(mode="Waking up…")
+    display.controls.reset()
+    idle_since = None
     if pairing_mode:
         logging.info("pairing: clearing pairing mode on wake")
         pairing_mode = False
@@ -3399,6 +3405,7 @@ def _exit_sleep_mode():
         overlay_supported = True
         overlay_ready = True
     elif no_camera:
+        display.screen(mode="No camera connected")
         _show_tty_warning("No Camera Connected")
     overlay_retry_count = 0
     overlay_retry_timer = None
@@ -3455,6 +3462,12 @@ def _poll_sleep_button(now: float) -> bool:
         last_sleep_button_change = now
     if last_sleep_button_state == 1:
         sleep_button_armed = True
+        if (sleep_mode and not shutting_down and not mcu_flash_in_progress
+                and display.controls.take_wake(display.context)):
+            last_sleep_toggle = now
+            logging.info("Wake requested from the remote")
+            _exit_sleep_mode()
+            return True
     if (
         sleep_button_armed
         and last_sleep_button_state == 0
@@ -3527,10 +3540,11 @@ def _create_camera_config(raw_size, raw_format="SBGGR12"):
         buffer_count=4,  # increase from default 1 for better performance
     )
 
-def _reconfigure_camera(raw_size):
+def _reconfigure_camera(raw_size, *, temporary=False):
     global overlay_ready, preview_started, camera_running, preview_size, default_scaler_crop, overlay_supported, overlay_retry_count
     state.flat_capture = None
-    state.flat_dng = None
+    if not temporary:
+        state.flat_dng = None
     if state.calibration:
         _end_calibration()
     overlay_snapshot = pending_overlay
@@ -3769,14 +3783,14 @@ def _poll_flat():
 
 
 def _monitor_frame(request):
-    if not state.scanning and not sleep_mode and not current_screen:
+    if not state.scanning and not sleep_mode and not current_screen and request.config.get("use_case") != "still":
         display.capture(request)
 
 
 def _preview_frame(request):
     global raw_preview
     preview = raw_preview
-    if preview is None or current_screen or sleep_mode:
+    if preview is None or current_screen or sleep_mode or request.config.get("use_case") == "still":
         return
     capture = state.flat_capture
     check_flat = (capture is not None and capture.dng is None and time.monotonic() >= capture.after)
@@ -4893,6 +4907,97 @@ def save_scan_dng(request, path):
     _write_dng(path, _encode_scan_dng(request))
 
 
+def _auto_jpeg():
+    # Keep the ISP output separate from the RAW preview and its histogram.
+    preview = camera.camera_configuration()
+    still = camera.create_still_configuration(
+        main={"size": (2028, 1520), "format": "BGR888"},
+        raw=None, sensor={"output_size": FULL_RESOLUTION, "bit_depth": SENSOR_BIT_DEPTH},
+        transform=preview["transform"], buffer_count=3,
+        controls={"AeEnable": True, "AwbEnable": True, "AwbMode": controls.AwbModeEnum.Auto,
+                  "AeMeteringMode": controls.AeMeteringModeEnum.CentreWeighted,
+                  "ExposureValue": 0.0, "Saturation": 1.0, "FrameDurationLimits": (100, 250_000)})
+    previous = None
+    stable = 0
+    try:
+        camera.switch_mode(still)
+        for i in range(20):
+            request = camera.capture_request()
+            try:
+                meta = request.get_metadata()
+                exposure = meta["ExposureTime"] * meta["AnalogueGain"] * meta.get("DigitalGain", 1)
+                sample = (exposure, *meta["ColourGains"])
+                if previous and all(math.isclose(a, b, rel_tol=.03) for a, b in zip(previous, sample)):
+                    stable += 1
+                else:
+                    stable = 0
+                previous = sample
+                if (i >= 7 and stable >= 3) or i == 19:
+                    logging.info("Auto JPEG after %d frames at %d µs, gain %.2f, white balance %s",
+                                 i + 1, meta["ExposureTime"], meta["AnalogueGain"], meta["ColourGains"])
+                    image = request.make_image("main")
+                    break
+            finally:
+                request.release()
+    finally:
+        camera.switch_mode(preview)
+        _apply_camera_controls()
+        _apply_zoom()
+    with io.BytesIO() as output:
+        image.save(output, "JPEG", quality=95, subsampling=0)
+        return output.getvalue()
+
+
+def _download_frame(kind):
+    global preview_zoom
+    state.flat_capture = None
+    if kind == "jpg":
+        return _auto_jpeg()
+    # Focus zoom uses automatic exposure. Capture the full DNG at the scan shutter.
+    original_zoom = preview_zoom
+    original_size = camera.camera_configuration()["raw"]["size"]
+    size = (2028, 1520) if kind == "2k" else FULL_RESOLUTION
+    try:
+        preview_zoom = 1
+        if size != original_size:
+            _reconfigure_camera(size, temporary=True)
+        elif original_zoom != 1:
+            _apply_zoom()
+        for _ in range(6):
+            request = camera.capture_request(flush=True)
+            try:
+                meta = request.get_metadata()
+                if (request.config["raw"]["size"] != size
+                        or abs(meta["ExposureTime"] - shutter_speed) > max(200, shutter_speed * .05)
+                        or abs(meta["AnalogueGain"] - 1) > .05):
+                    continue
+                return _encode_scan_dng(request)
+            finally:
+                request.release()
+        raise RuntimeError("Camera did not reach the requested exposure")
+    finally:
+        preview_zoom = original_zoom
+        if size != original_size:
+            _reconfigure_camera(original_size, temporary=True)
+        elif original_zoom != 1:
+            _apply_zoom()
+
+
+def _poll_download(idle):
+    job = display.controls.pending_frame(display.context)
+    if job is None:
+        return
+    data = None
+    try:
+        if (idle and preview_zoom and not current_screen and not sleep_mode and not shutting_down
+                and camera_running and shutter_speed and not state.scanning and not state.calibration):
+            data = _download_frame(job.kind)
+    except Exception:
+        logging.exception("Could not capture a preview frame")
+    finally:
+        display.controls.finish_frame(job, data)
+
+
 def _capture_settled(stop_ns):
     # Picamera2 uses SensorTimestamp minus ExposureTime for the first row.
     # A queued image can arrive late enough to pass a wall-clock delay.
@@ -4967,6 +5072,7 @@ def shoot_raw(arg_bytes):
         if request is not None:
             request.release()
     state.raw_count += 1
+    display.advances += 1
     state.frame_sequence = (state.frame_sequence + 1) & 0xffff
     now = time.time()
     if _last_shoot_raw_end_time is not None:
@@ -5175,6 +5281,9 @@ def _send_remote_button(stop_only=False):
         # A failed write may already have reached the controller. Never repeat a step.
         arduino.write_i2c_block_data(arduino_i2c_address, Command.REMOTE_BUTTON.value,
                                      [button, button ^ 0xff])
+        # The controller reports the same motion flag for a step and continuous winding.
+        step = button in (monitor.BUTTONS["back"], monitor.BUTTONS["step"])
+        state.remote_step_until = time.monotonic() + 0.6 if step else 0
         return True
     except OSError as exc:
         logging.warning("Remote button write failed: %s", exc)
@@ -5483,6 +5592,12 @@ def loop():
         return
 
     if command is not None:
+        if not state.scanning:
+            _poll_download(command == Command.IDLE and received[3] != 2)
+        if not state.scanning and command in (Command.IDLE, Command.SET_EXP) and received[3] == 2:
+            if time.monotonic() < state.remote_step_until:
+                display.advances += 1
+            state.remote_step_until = 0
         if command != Command.IDLE or received[3] == 2:
             state.flat_capture = None
         if state.calibration and command not in (

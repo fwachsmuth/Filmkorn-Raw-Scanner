@@ -39,12 +39,12 @@ class RemoteAccessTest(unittest.TestCase):
             self.display.server.server_close()
             self.display.server = None
 
-    def request(self, key, status, button=None):
+    def request(self, key, status, button=None, ticket=""):
         client = http.client.HTTPConnection(*self.display.server.server_address, timeout=2)
         try:
             headers = {"Authorization": "Bearer " + key}
             if button:
-                client.request("POST", "/press", headers={**headers, "X-Button": button})
+                client.request("POST", "/press", headers={**headers, "X-Button": button, "X-Ticket": ticket})
             else:
                 client.request("GET", "/view", headers=headers)
             response = client.getresponse()
@@ -103,6 +103,32 @@ class RemoteAccessTest(unittest.TestCase):
         self.assertNotEqual(monitor.SAVED_CONTROL.read_text(), new_key)
         self.request(new_key, 401)
 
+    def test_only_the_private_remote_can_wake_a_sleeping_scanner(self):
+        viewer, remote = "a" * 64, "b" * 64
+        monitor.KEY_FILE.write_text(viewer)
+        monitor.SAVED_CONTROL.parent.mkdir()
+        monitor.SAVED_CONTROL.write_text(remote)
+        monitor.start(self.display)
+        self.display.screen(mode="Asleep")
+        controls = self.display.controls
+        self.assertNotIn("wakeTicket", json.loads(self.request(viewer, 200)))
+        view = json.loads(self.request(remote, 200))
+        self.assertNotIn("ticket", view)
+        ticket = view["wakeTicket"]
+        self.request(viewer, 403, "wake", ticket)
+        self.request(remote, 409, "wake")
+        for button in ("scan", "stop", "step", "lamp"):
+            self.request(remote, 409, button, ticket)
+        self.assertFalse(controls.take_wake(self.display.context))
+        self.request(remote, 202, "wake", ticket)
+        self.request(remote, 409, "wake", ticket)
+        self.assertIsNone(controls.take(self.display.context))
+        self.assertTrue(controls.take_wake(self.display.context))
+        self.assertFalse(controls.take_wake(self.display.context))
+        self.request(remote, 202, "wake", json.loads(self.request(remote, 200))["wakeTicket"])
+        monitor.change_control(self.display, False)
+        self.assertFalse(controls.take_wake(self.display.context))
+
     def test_trial_links_cannot_return_after_revocation(self):
         viewer, trial = "a" * 64, "b" * 64
         monitor.KEY_FILE.write_text(viewer)
@@ -129,6 +155,28 @@ class MonitorTest(unittest.TestCase):
     def setUp(self):
         self.display = monitor.Monitor()
 
+    def test_wake_expires_and_cannot_cross_sleep_cycles(self):
+        controls = self.display.controls
+        controls.enabled = True
+        self.display.screen(mode="Asleep")
+        asleep = self.display.context
+        with patch.object(monitor.time, "monotonic", return_value=10) as clock:
+            ticket = controls.ticket(asleep)
+            clock.return_value += 1.1
+            self.assertFalse(controls.press("wake", ticket, asleep))
+            self.assertTrue(controls.press("wake", controls.ticket(asleep), asleep))
+            clock.return_value += 2
+            self.assertFalse(controls.take_wake(asleep))
+        ticket = controls.ticket(asleep)
+        self.assertTrue(controls.press("wake", controls.ticket(asleep), asleep))
+        self.display.screen(mode="Status")
+        controls.ready = True
+        awake = self.display.context
+        self.assertFalse(controls.press("wake", controls.ticket(awake), awake))
+        self.display.screen(mode="Asleep")
+        self.assertFalse(controls.press("wake", ticket, self.display.context))
+        self.assertFalse(controls.take_wake(self.display.context))
+
     def test_remote_prefers_wifi_address_then_ethernet(self):
         with patch.object(remote_panel.subprocess, "run") as run:
             links = [{"ifname": "eth0", "addr_info": [{"local": "192.168.2.3"}]},
@@ -151,6 +199,8 @@ class MonitorTest(unittest.TestCase):
         html = page.read()
         self.assertIn(b'rel="icon" type="image/png" href="/apple-touch-icon.png"', html)
         self.assertIn(b'rel="apple-touch-icon" href="/apple-touch-icon.png"', html)
+        self.assertIn(server.page_version.encode(), html)
+        self.assertNotIn(b"__PAGE_VERSION__", html)
         client.request("GET", "/apple-touch-icon.png")
         icon = client.getresponse()
         self.assertEqual(icon.status, 200)
@@ -164,16 +214,18 @@ class MonitorTest(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
 
-        def fetch(status, key="", button=None, **versions):
+        def fetch(status, key="", button=None, path="/view", **versions):
             client = http.client.HTTPConnection(*server.server_address, timeout=2)
             try:
                 headers = {"Authorization": "Bearer " + key, **versions}
                 if button:
                     client.request("POST", "/press", headers={"X-Button": button, **headers})
                 else:
-                    client.request("GET", "/view", headers=headers)
+                    client.request("GET", path, headers=headers)
                 response = client.getresponse()
                 self.assertEqual(response.status, status)
+                if path == "/click.wav" and status == 200:
+                    self.assertEqual(response.getheader("Content-Type"), "audio/wav")
                 return response.read()
             finally:
                 client.close()
@@ -181,8 +233,14 @@ class MonitorTest(unittest.TestCase):
         pixels = np.zeros((48, 64, 4), dtype=np.uint8)
         self.display.screen(pixels, "Menu")
         fetch(401)
+        fetch(401, path="/click.wav")
+        clip = Path(monitor.__file__).with_name("click.wav").read_bytes()
+        self.assertEqual(clip[:4], b"RIFF")
+        for key in ("test", "control"):
+            self.assertEqual(fetch(200, key, path="/click.wav"), clip)
         self.assertEqual(self.display.until, 0)
         first = json.loads(fetch(200, "test"))
+        self.assertEqual(first["pageVersion"], server.page_version)
         self.assertTrue(base64.b64decode(first["png"].split(",")[1]).startswith(b"\x89PNG"))
         headers = {"X-png": first["pngId"]}
         self.assertNotIn("png", json.loads(fetch(200, "test", **headers)))
@@ -218,6 +276,72 @@ class MonitorTest(unittest.TestCase):
             self.assertTrue(buttons.press("scan", buttons.ticket(idle), idle))
             clock.return_value = 13
             self.assertIsNone(buttons.take(idle))
+
+    def test_preview_download_requires_fresh_control_and_does_not_block_stop(self):
+        display = self.display
+        controls = display.controls
+        controls.ready = True
+        display.screen()
+        context = display.context
+        for mode in ("Menu", "Asleep", "Scanning", "Status"):
+            other = (mode, 10, 1)
+            self.assertIsNone(controls.request_frame("jpg", controls.ticket(other), other))
+        self.assertIsNone(controls.request_frame("png", controls.ticket(context), context))
+        run = controls.ticket(context)
+        self.assertTrue(controls.press("forward", run, context, run))
+        self.assertEqual(controls.take(context), 7)
+        self.assertIsNone(controls.request_frame("jpg", controls.ticket(context), context))
+        controls.reset()
+        ticket = controls.ticket(context)
+        job = controls.request_frame("4k", ticket, context)
+        self.assertIs(controls.pending_frame(context), job)
+        self.assertIsNone(controls.request_frame("jpg", controls.ticket(context), context))
+        self.assertFalse(controls.press("scan", controls.ticket(context), context))
+        self.assertTrue(controls.press("stop", None, context))
+        self.assertEqual(controls.take(context), 5)
+        controls.finish_frame(job, b"late")
+        self.assertTrue(job.done.is_set())
+        self.assertIsNone(job.data)
+        self.assertIsNone(controls.request_frame("4k", ticket, context))
+        job = controls.request_frame("2k", controls.ticket(context), context)
+        display.screen(mode="Scanning")
+        self.assertIsNone(controls.pending_frame(display.context))
+        self.assertTrue(job.done.is_set())
+
+    def test_frame_http_response(self):
+        display = self.display
+        display.screen()
+        display.controls.ready = True
+        server = monitor.Server(("127.0.0.1", 0), display, "viewer", "remote")
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        for key, status in (("viewer", 403), ("remote", 200), ("remote", 409)):
+            if key == "viewer":
+                ticket = display.controls.ticket(display.context)
+            client = http.client.HTTPConnection(*server.server_address, timeout=2)
+            self.addCleanup(client.close)
+            queued = threading.Event()
+            request = display.controls.request_frame
+
+            def submit(*args):
+                result = request(*args)
+                queued.set()
+                return result
+
+            with patch.object(display.controls, "request_frame", submit):
+                client.request("POST", "/frame", headers={"Authorization": "Bearer " + key,
+                               "X-Ticket": ticket, "X-Format": "4k"})
+                if status == 200:
+                    self.assertTrue(queued.wait(1))
+                    job = display.controls.pending_frame(display.context)
+                    display.controls.finish_frame(job, b"example")
+                response = client.getresponse()
+                self.assertEqual(response.status, status)
+                self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                if status == 200:
+                    self.assertIn('.4k.dng"', response.getheader("Content-Disposition"))
+                    self.assertEqual(response.read(), b"example")
 
     def test_only_the_starting_tab_can_renew_or_release_a_run(self):
         controls = self.display.controls

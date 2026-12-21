@@ -1,6 +1,7 @@
 """Scanner display and optional controls. Only the HTTP threads encode images."""
 
 import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -30,6 +31,15 @@ BUTTONS = {"zoom": 1, "lamp": 2, "reverse": 3, "back": 4, "stop": 5,
 MENU_BIT = 0x40
 
 
+class FrameDownload:
+    def __init__(self, kind, context):
+        self.kind = kind
+        self.context = context
+        self.created = time.monotonic()
+        self.done = threading.Event()
+        self.data = None
+
+
 class Controls:
     """Pass one fresh action to the scanner loop. HTTP threads never touch I²C."""
 
@@ -39,13 +49,48 @@ class Controls:
         self._lock = threading.Lock()
         self._tickets = {}
         self._pending = None
+        self._wake = None
+        self._download = None
         self._run = None
         self._renewed = 0
 
     def reset(self):
         with self._lock:
             self._tickets.clear()
-            self._pending = self._run = None
+            self._pending = self._wake = self._run = None
+            self._cancel_download()
+
+    def _cancel_download(self):
+        if self._download:
+            self._download.done.set()
+            self._download = None
+
+    def request_frame(self, kind, ticket, context):
+        with self._lock:
+            now = time.monotonic()
+            if (not self.ready or context[0] != "Preview" or kind not in ("jpg", "2k", "4k")
+                    or not self._redeem(ticket, context, now) or self._pending or self._download
+                    or (self._run and now - self._renewed < 1)):
+                return None
+            self._download = FrameDownload(kind, context)
+            return self._download
+
+    def pending_frame(self, context):
+        if self._download is None:
+            return None
+        with self._lock:
+            job = self._download
+            if job and (job.context != context or time.monotonic() - job.created > 1):
+                self._cancel_download()
+                return None
+            return job
+
+    def finish_frame(self, job, data=None):
+        with self._lock:
+            if job is self._download:
+                job.data = data
+                self._download = None
+                job.done.set()
 
     def ticket(self, context):
         with self._lock:
@@ -55,25 +100,44 @@ class Controls:
             self._tickets[ticket] = (time.monotonic(), context)
             return ticket
 
+    def _redeem(self, ticket, context, now):
+        issued, previous = self._tickets.pop(ticket, (0, None))
+        return previous == context and now - issued <= 1
+
+    def take_wake(self, context):
+        with self._lock:
+            if self._wake is None:
+                return False
+            when, previous = self._wake
+            self._wake = None
+            # While waiting for a USB drive the Pi polls once a second.
+            return self.enabled and previous == context and time.monotonic() - when <= 1.5
+
     def press(self, name, ticket, context, run=None):
-        if not self.ready or name not in BUTTONS:
-            return False
-        code = BUTTONS[name]
         with self._lock:
             now = time.monotonic()
             mode = context[0]
+            if mode == "Asleep":
+                # The controller is powered off. Only the Pi can wake it.
+                if name != "wake" or not self.enabled or not self._redeem(ticket, context, now):
+                    return False
+                self._wake = (now, context)
+                return True
+            if not self.ready or name not in BUTTONS:
+                return False
+            code = BUTTONS[name]
             if name in ("stop", "release"):
                 if name == "release" and (not run or run != self._run):
                     # A quick second tap can reach us before the start request.
                     self._tickets.pop(run, None)
                     return True
                 self._run = None
+                self._cancel_download()
                 self._tickets.clear()
                 if name == "stop" and mode == "Menu":
                     code |= MENU_BIT
             else:
-                issued, previous = self._tickets.pop(ticket, (0, None))
-                if previous != context or now - issued > 1 or self._pending:
+                if not self._redeem(ticket, context, now) or self._pending or self._download:
                     return False
                 if mode == "Menu":
                     if name not in ("reverse", "back", "step", "forward"):
@@ -131,6 +195,7 @@ class Monitor:
     def __init__(self):
         self.until = self.next_frame = 0
         self.frame = None
+        self.advances = 0
         self.overlay = None
         self.mode = "Starting"
         self._lock = threading.Lock()
@@ -177,8 +242,12 @@ class Monitor:
             self.until = time.monotonic() + 1
             context = self.context
             mode, revision, page = context
-            result = {"mode": mode}
-            if control and self.controls.ready and mode != PRIVATE_SCREEN:
+            result = {"mode": mode, "advances": self.advances}
+            if self.server:
+                result["pageVersion"] = self.server.page_version
+            if control and mode == "Asleep" and self.controls.enabled:
+                result["wakeTicket"] = self.controls.ticket(context)
+            elif control and self.controls.ready and mode != PRIVATE_SCREEN:
                 result["ticket"] = self.controls.ticket(context)
                 result["localOnly"] = self.controls.local_only
                 if mode == "Menu":
@@ -205,9 +274,13 @@ class Server(ThreadingHTTPServer):
         self.access = threading.Lock()
         self.auth = "Bearer " + key if key else None
         self.control_auth = "Bearer " + control_key if control_key and control_key != key else None
-        self.page = Path(__file__).with_name("monitor.html").read_bytes()
+        page = Path(__file__).with_name("monitor.html").read_bytes()
+        self.click = Path(__file__).with_name("click.wav").read_bytes()
+        self.page_version = hashlib.sha256(page + self.click).hexdigest()[:16]
+        self.page = page.replace(b"__PAGE_VERSION__", self.page_version.encode())
         self.icon = Path(__file__).with_name("decoder-icon.png").read_bytes()
         self.slots = threading.BoundedSemaphore(6)
+        self.download = threading.Lock()
         super().__init__(address, Handler)
         monitor.controls.enabled = bool(self.control_auth)
         monitor.server = self
@@ -237,6 +310,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         monitor = self.server.monitor
+        if self.path == "/frame":
+            self.send_frame()
+            return
         with self.server.access:
             if self.path != "/press" or not self.authorized(self.server.control_auth):
                 status = 403
@@ -248,9 +324,40 @@ class Handler(BaseHTTPRequestHandler):
                 status = 202 if ok else 409
         self.reply(status)
 
-    def reply(self, status, content=b"", mime="text/plain"):
+    def send_frame(self):
+        monitor = self.server.monitor
+        if not self.authorized(self.server.control_auth):
+            return self.reply(403)
+        if not self.server.download.acquire(False):
+            return self.reply(409)
+        try:
+            with self.server.access:
+                if not self.authorized(self.server.control_auth):
+                    return self.reply(403)
+                kind = self.headers.get("X-Format")
+                job = monitor.controls.request_frame(kind, self.headers.get("X-Ticket"), monitor.context)
+            if not job:
+                return self.reply(409)
+            if not job.done.wait(15):
+                monitor.controls.finish_frame(job)
+                return self.reply(504)
+            if not job.data or not self.authorized(self.server.control_auth):
+                return self.reply(409)
+            # A slow phone must not block other requests, especially Stop.
+            self.connection.settimeout(45)
+            mime = "image/jpeg" if kind == "jpg" else "image/x-adobe-dng"
+            suffix = "jpg" if kind == "jpg" else kind + ".dng"
+            self.reply(200, job.data, mime, time.strftime("Filmkorn-%Y%m%d-%H%M%S.") + suffix)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        finally:
+            self.server.download.release()
+
+    def reply(self, status, content=b"", mime="text/plain", filename=None):
         self.send_response(status)
         self.send_header("Content-Type", mime)
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Cache-Control", "max-age=86400" if mime == "image/png" else "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
@@ -264,10 +371,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, self.server.page, "text/html; charset=utf-8")
         elif self.path == "/apple-touch-icon.png":
             self.reply(200, self.server.icon, "image/png")
-        elif self.path != "/view":
+        elif self.path not in ("/view", "/click.wav"):
             self.reply(404)
         elif not (self.authorized(self.server.auth) or self.authorized(self.server.control_auth)):
             self.reply(401)
+        elif self.path == "/click.wav":
+            self.reply(200, self.server.click, "audio/wav")
         else:
             versions = {k: self.headers.get("X-" + k) for k in ("jpeg", "png")}
             control = self.authorized(self.server.control_auth)
