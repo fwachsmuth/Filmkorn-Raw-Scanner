@@ -17,7 +17,8 @@ archive_files() {
     './run/*' './proc/*' './sys/*' './dev/*' './mnt/*/*' './media/*/*'
     "$app"/{.user_and_host,.scan_destination,.host_path,lsyncd-to-host.conf}
     "$app"/{.locale,.mcu_hex_hash,.motor_calibration,.board_revision}
-    "$app"/{scanner.log,.capture_latency}
+    "$app"/{scanner.log,.capture_latency,.exposure_lock*,.awb_mode,.filmend_mode,.scan_target_mode}
+    ./home/pi/.config/filmkorn ./root/.config/filmkorn
   )
   if [[ "$keep_ssh" != true ]]; then
     excluded+=(./home/pi/.ssh ./root/.ssh)

@@ -10,12 +10,15 @@ source /scripts/capture.sh
 cd /fixture
 app=home/pi/Filmkorn-Raw-Scanner/raspi
 profiles=etc/NetworkManager/system-connections
-mkdir -p "$profiles" etc/.git/objects etc/ssh home/pi/.ssh root var/lib/filmkorn-imaging var/lib/NetworkManager \
+mkdir -p home/pi/.config/filmkorn/tmp "$profiles" etc/.git/objects etc/ssh home/pi/.ssh root var/lib/filmkorn-imaging var/lib/NetworkManager \
   "$app"/{scanner-helpers,systemd} etc/wpa_supplicant usr/share/dbus-1/system.d
 for file in "$profiles/Home Wi-Fi.nmconnection" "$profiles/.hidden" "$profiles/legacy" \
   "$app/.wifi_networks" 'etc/.git/objects/history' var/lib/filmkorn-imaging/imaging-config.tgz \
   etc/wpa_supplicant/wpa_supplicant.conf boot/firmware/wpa_supplicant.conf; do
   printf '[wifi-security]\npsk=synthetic-test-secret\n' > "$file"
+done
+for file in home/pi/.config/filmkorn/{remote.key,tmp/key} "$app"/{.exposure_lock,.exposure_lock.tmp,.awb_mode,.filmend_mode,.scan_target_mode}; do
+  echo 'private-scanner-data' > "$file"
 done
 for file in home/pi/.ssh/id_test home/pi/.bash_history etc/ssh/ssh_host_ed25519_key; do
   echo 'private-test-data' > "$file"
@@ -32,11 +35,11 @@ header() {
 }
 archive_files true true true | tar -xzO > /retained
 grep -aq private-test-data /retained
-if grep -aq synthetic-test-secret /retained; then exit 1; fi
+if grep -aEq 'private-scanner-data|synthetic-test-secret' /retained; then exit 1; fi
 { header; archive_files false false false; } | bash /usr/local/bin/assemble.sh | gzip -dc > /result
 [[ $(stat -c%s /result) == $((193 * 1024 * 1024)) ]]
 cmp -n 512 /result /disk
-if grep -aEq 'private-test-data|synthetic-test-secret' /result; then exit 1; fi
+if grep -aEq 'private-test-data|private-scanner-data|synthetic-test-secret' /result; then exit 1; fi
 mtype -i /result@@1M ::cmdline.txt | grep -q expected-test-file
 dd if=/result of=/rootfs bs=1M skip=65 status=none
 debugfs -R "cat /$app/scanner.py" /rootfs | grep -q expected-test-file
@@ -48,6 +51,16 @@ mv /tree /checked
 if { header; tar -czf - .; } | bash /usr/local/bin/assemble.sh > /rejected 2>/error; then exit 1; fi
 grep -q 'Found private network' /error
 [[ ! -s /rejected ]]
+for path in home/pi/.config/filmkorn/remote.key "$app/.exposure_lock"; do
+  mv /tree "/unfiltered-$(basename "$path")"
+  mkdir -p "/injection/$(dirname "$path")"
+  cp "$path" "/injection/$path"
+  archive_files false false false | gzip -dc > /clean.tar
+  tar -rf /clean.tar -C /injection "./$path"
+  if { header; gzip -c /clean.tar; } | bash /usr/local/bin/assemble.sh > /rejected 2>/error; then exit 1; fi
+  grep -q 'Found private network' /error
+  [[ ! -s /rejected ]]
+done
 mv /tree /unfiltered
 cp "$profiles/Home Wi-Fi.nmconnection" home/pi/renamed-backup
 if { header; archive_files false false false; } | bash /usr/local/bin/assemble.sh > /rejected 2>/error; then exit 1; fi

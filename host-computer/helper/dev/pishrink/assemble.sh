@@ -32,6 +32,7 @@ test -s "$app/scanner.py"
 # Fail closed if a profile or recovery copy slipped through the source filter.
 find . \( -name 'system-connections*' -o -name '*.nmconnection*' -o \
           -name '.wifi_networks*' -o -path './etc/wpa_supplicant/*.conf*' -o \
+          -path '*/.config/filmkorn' -o -name '.exposure_lock*' -o \
           -name 'imaging-*.tgz' -o -path './etc/.git' \) -print -quit > /unexpected
 # Also catch profiles copied under another name and legacy interfaces files.
 # Only grep's "no match" status is safe. Never print a matching line.
