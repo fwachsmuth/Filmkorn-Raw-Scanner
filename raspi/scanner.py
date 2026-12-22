@@ -20,6 +20,7 @@ import os.path
 from pathlib import Path
 import shlex
 import secrets
+import select
 import struct
 import tempfile
 import atexit
@@ -40,7 +41,7 @@ from raw_histogram import (CAMERA_BUFFERS, FULL_RESOLUTION, HALF_RESOLUTION, Exp
                            RawPreview, settled_exposure)
 from usb_resources import sync_host_resources, sync_usb_resources
 import monitor
-from remote_panel import RemotePanel
+from remote_panel import RemotePanel, wifi_setup_overlay
 import ethernet
 import scanner_identity
 import scan_transfer
@@ -183,6 +184,7 @@ wifi_mode = False
 wifi_selected = 0
 wifi_scroll_offset = 0
 wifi_portal_process = None
+wifi_pending_setup = None
 wifi_result_until = None
 wifi_result_success = False
 WIFI_NETWORKS_FILE = os.path.join(os.path.dirname(__file__), ".wifi_networks")
@@ -2252,7 +2254,7 @@ def _wifi_next(_args=None):
     _show_wifi_menu()
 
 def _wifi_confirm(_args=None):
-    global wifi_portal_process
+    global wifi_portal_process, wifi_pending_setup
     if no_camera or not overlay_supported or not wifi_mode or wifi_portal_process or wifi_result_until:
         return
     if wifi_selected:
@@ -2263,16 +2265,10 @@ def _wifi_confirm(_args=None):
         settings = {"ssid": ssid}
         lines = [_("wifi.heading"), _("wifi.connecting-to"), ssid, _("wifi.please-wait")]
     else:
-        try:
-            unit = scanner_identity.short_id()
-        except (OSError, ValueError):
-            _show_access_screen([_("wifi.error-title")])
-            return
-        name = f"Filmkorn {unit}-{secrets.token_hex(2).upper()}"
-        password = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(16))
+        name = f"Filmkorn {secrets.token_hex(2).upper()}"
+        password = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(12))
         settings = {"name": name, "password": password}
-        lines = [_("wifi.portal-connect"), name, _("wifi.portal-password"), password,
-                 "http://192.168.4.1"]
+        lines = [_("wifi.heading"), _("wifi.please-wait")]
     _show_access_screen(lines)
     script = str(Path(__file__).parent / "wifi_portal/portal.py")
     try:
@@ -2282,14 +2278,17 @@ def _wifi_confirm(_args=None):
         wifi_portal_process = process
         process.stdin.write(json.dumps(settings) + "\n")
         process.stdin.flush()
+        if "name" in settings:
+            wifi_pending_setup = settings
     except OSError:
         logging.error("Wi-Fi setup could not start")
         _show_access_screen([_("wifi.error-title")])
 
 
 def _wifi_cancel(_args=None, *, redraw=True):
-    global wifi_mode, wifi_result_until
+    global wifi_mode, wifi_result_until, wifi_pending_setup
     wifi_mode = False
+    wifi_pending_setup = None
     wifi_result_until = None
     if wifi_portal_process and not wifi_portal_process.stdin.closed:
         try:
@@ -2304,7 +2303,7 @@ def _wifi_cancel(_args=None, *, redraw=True):
 
 
 def _poll_wifi(now):
-    global wifi_portal_process, wifi_result_until, wifi_result_success
+    global wifi_portal_process, wifi_result_until, wifi_result_success, wifi_pending_setup
     if wifi_result_until and now >= wifi_result_until:
         wifi_result_until = None
         if wifi_result_success:
@@ -2313,15 +2312,22 @@ def _poll_wifi(now):
             _show_wifi_menu()
         return
     process = wifi_portal_process
-    if process is None or process.poll() is None:
+    if process is None:
         return
+    if process.poll() is None:
+        if wifi_pending_setup and select.select([process.stdout], [], [], 0)[0]:
+            settings, wifi_pending_setup = wifi_pending_setup, None
+            if process.stdout.readline() == "READY\n" and wifi_mode and not process.stdin.closed:
+                _set_private_overlay(wifi_setup_overlay(settings["name"], settings["password"], _))
+        return
+    wifi_pending_setup = None
     wifi_portal_process = None
     cancelled = process.stdin.closed
     with process:
         if cancelled or not wifi_mode:
             return
         try:
-            ssid = json.loads(process.stdout.read()) if process.returncode == 0 else None
+            ssid = json.loads(process.stdout.read().removeprefix("READY\n")) if process.returncode == 0 else None
         except (OSError, ValueError):
             ssid = None
     wifi_result_success = bool(ssid)

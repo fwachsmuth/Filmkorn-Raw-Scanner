@@ -162,11 +162,28 @@ def start_ap(state):
         destination = route.get("dst", "default")
         if destination != "default" and ipaddress.ip_network(destination).overlaps(ipaddress.ip_network(PREFIX, strict=False)):
             raise RuntimeError("The setup network would overlap Ethernet")
+    # Let NetworkManager release the old lease before giving up the device.
+    # The supplicant can still put the radio back in station mode during teardown.
+    if status()[1]:
+        run("nmcli", "-w", "10", "dev", "disconnect", DEVICE, timeout=12)
     run("nmcli", "dev", "set", DEVICE, "managed", "no")
+    for _ in range(40):
+        if status()[0] == 10 and not (Path("/run/wpa_supplicant") / DEVICE).exists():
+            break
+        time.sleep(.1)
+    else:
+        raise RuntimeError("Wi-Fi is still in use")
+    run("ip", "link", "set", DEVICE, "down")
     run("ip", "link", "set", DEVICE, "up")
     state["address"] = True
     persist(state)
     run("ip", "addr", "add", PREFIX, "dev", DEVICE)
+
+
+def ap_ready(name):
+    info = run("iw", "dev", DEVICE, "info", timeout=2)
+    fields = {line.strip() for line in info.splitlines()}
+    return "type AP" in fields and "ssid " + name in fields
 
 
 def stop_ap(state):

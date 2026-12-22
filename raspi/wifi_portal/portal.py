@@ -104,7 +104,7 @@ class Portal(HTTPServer):
 
 
 def hostapd(name, password):
-    if not re.fullmatch("Filmkorn [A-F0-9]{6}-[A-F0-9]{4}", name) or not re.fullmatch("[A-Z2-9]{16}", password):
+    if not re.fullmatch("Filmkorn [A-F0-9]{4}", name) or not re.fullmatch("[A-HJ-NP-Z2-9]{12}", password):
         raise ValueError("Invalid setup credentials")
     return f"""interface={network.DEVICE}
 driver=nl80211
@@ -125,26 +125,47 @@ def configure(state, name, password):
     if not setup.networks:
         raise RuntimeError("No networks found")
     config = RUNTIME / (state["session"] + ".conf")
+    ready = RUNTIME / (state["session"] + ".ready")
     config.write_text(hostapd(name, password))
     network.start_ap(state)
     children = []
     try:
         # Keep both daemons in the setup unit. They cannot outlive a timeout.
-        for args in (["hostapd", config],
-                     ["dnsmasq", "--keep-in-foreground", "--conf-file=", "--pid-file=",
-                      "--interface=" + network.DEVICE, "--except-interface=lo", "--bind-interfaces",
-                      "--no-resolv", "--address=/#/" + ADDRESS, "--leasefile-ro",
-                      "--dhcp-range=192.168.4.10,192.168.4.100,255.255.255.0,5m"]):
-            children.append(subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        radio = subprocess.Popen(["hostapd", config], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        children.append(radio)
+        for _ in range(40):
+            if radio.poll() is not None:
+                sys.exit("Wi-Fi setup could not start hostapd")
+            if network.ap_ready(name):
+                break
+            time.sleep(.15)
+        else:
+            sys.exit("Wi-Fi radio did not enter access point mode")
+        children.append(subprocess.Popen(
+            ["dnsmasq", "--keep-in-foreground", "--conf-file=", "--pid-file=",
+             "--interface=" + network.DEVICE, "--except-interface=lo", "--bind-interfaces",
+             "--no-resolv", "--address=/#/" + ADDRESS, "--leasefile-ro",
+             "--dhcp-range=192.168.4.10,192.168.4.100,255.255.255.0,5m"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         # One request at a time. Stop accepting requests before changing the interface.
         with Portal((ADDRESS, 80), Handler) as server:
             server.setup = setup
             server.timeout = 0.5
+            time.sleep(.5)
+            next_check = 0
             while setup.selection is None:
-                if time.monotonic() >= setup.deadline or any(p.poll() is not None for p in children):
-                    raise RuntimeError("The setup network stopped")
+                now = time.monotonic()
+                if now >= setup.deadline or any(p.poll() is not None for p in children):
+                    sys.exit("The setup network stopped")
+                if now >= next_check:
+                    if not network.ap_ready(name):
+                        sys.exit("Wi-Fi radio left access point mode")
+                    if not next_check:
+                        ready.touch()
+                    next_check = now + 3
                 server.handle_request()
     finally:
+        ready.unlink(missing_ok=True)
         for process in reversed(children):
             process.terminate()
             try:
@@ -176,6 +197,7 @@ def supervise(session):
     # including a cancellation that arrives before systemctl starts the unit.
     path = RUNTIME / session
     result = RUNTIME / (session + ".result")
+    ready = RUNTIME / (session + ".ready")
     unit = f"filmkorn-wifi@{session}.service"
     settings = sys.stdin.readline(2048)
     if not settings.endswith("\n"):
@@ -184,7 +206,11 @@ def supervise(session):
     try:
         child = subprocess.Popen(["systemctl", "start", unit], stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + 310
+        notified = False
         while child.poll() is None:
+            if not notified and ready.exists():
+                print("READY", flush=True)
+                notified = True
             if select.select([sys.stdin], [], [], 0.25)[0] or time.monotonic() >= deadline:
                 # A stop can race the initial start request. Wait for the
                 # start job and its cleanup before releasing the setup lock.
@@ -212,6 +238,7 @@ def supervise(session):
 
 def restore(session):
     (RUNTIME / session).unlink(missing_ok=True)
+    (RUNTIME / (session + ".ready")).unlink(missing_ok=True)
     (RUNTIME / (session + ".conf")).unlink(missing_ok=True)
     network.restore(session)
 

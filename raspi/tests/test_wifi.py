@@ -59,6 +59,11 @@ class WiFi(unittest.TestCase):
             self.address = args[2] == "add"
         elif args[:2] == ("ip", "link"):
             self.link = args[-1] == "up"
+        elif args[:3] == ("nmcli", "-w", "10"):
+            self.assertEqual(args[3:], ("dev", "disconnect", "wlan0"))
+            self.connected = None
+        elif args == ("iw", "dev", "wlan0", "info"):
+            return "type managed" if self.mode == "station" else "type AP\n\tssid Filmkorn A123"
         elif args[:3] == ("nmcli", "dev", "set"):
             self.managed = args[-1] == "yes"
             if not self.managed:
@@ -196,16 +201,38 @@ class WiFi(unittest.TestCase):
     def test_daemon_start_failure_reaps_only_owned_process(self):
         state = network.snapshot(A)
         child = Mock()
+        child.poll.return_value = None
         with patch.object(portal.subprocess, "Popen", side_effect=[child, OSError()]) as launch:
             with self.assertRaises(OSError):
-                portal.configure(state, "Filmkorn ABCDEF-A123", "A"*16)
+                portal.configure(state, "Filmkorn A123", "A"*12)
         child.terminate.assert_called_once()
         child.wait.assert_called_once()
-        self.assertNotIn("A"*16, str(launch.call_args_list))
+        self.assertNotIn("A"*12, str(launch.call_args_list))
         portal.restore(A)
         self.assertEqual(self.connected, OLD)
         self.assertFalse(self.address)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_running_hostapd_in_station_mode_is_not_a_ready_network(self):
+        state = network.snapshot(A)
+        self.mode = "station"
+        with patch.object(portal.subprocess, "Popen") as launch:
+            launch.return_value.poll.return_value = None
+            with self.assertRaisesRegex(SystemExit, "access point mode"):
+                portal.configure(state, "Filmkorn A123", "A"*12)
+            launch.assert_called_once()
+            launch.return_value.terminate.assert_called_once()
+            self.assertFalse((self.root / (A + ".ready")).exists())
+        self.assertLess(self.calls.index(("nmcli", "-w", "10", "dev", "disconnect", "wlan0")),
+                        self.calls.index(("nmcli", "dev", "set", "wlan0", "managed", "no")))
+        portal.restore(A)
+        self.assertTrue(self.managed)
+        self.assertEqual(self.connected, OLD)
+        self.assertFalse(self.address)
+
+    def test_wrong_setup_network_is_not_ready(self):
+        self.assertFalse(network.ap_ready("Filmkorn E321"))
+        self.assertTrue(network.ap_ready("Filmkorn A123"))
 
 
 class Onboarding(unittest.TestCase):
@@ -253,11 +280,12 @@ class Onboarding(unittest.TestCase):
             process.stdout = StringIO(json.dumps(SSID))
             process.poll.return_value = None
         with patch.multiple(scanner, wifi_mode=True, wifi_selected=0, menu_mode=True, pairing_mode=False,
-                            wifi_portal_process=None, wifi_result_until=None, wifi_result_success=False,
+                            wifi_portal_process=None, wifi_pending_setup=None, wifi_result_until=None, wifi_result_success=False,
                             _show_menu_screen=Mock(), _save_wifi_network=Mock(), _set_private_overlay=Mock(),
                             _build_update_overlay=Mock(), display=Mock(), overlay_cache={}, pending_overlay=None,
                             current_screen="wifi"), \
-                patch.object(scanner.scanner_identity, "short_id", return_value="ABCDEF"), \
+                patch.object(scanner, "wifi_setup_overlay") as qr, \
+                patch.object(scanner.select, "select", return_value=([first.stdout], [], [])), \
                 patch.object(scanner.subprocess, "Popen", side_effect=[first, second]) as launch:
             scanner._wifi_confirm()
             scanner._wifi_confirm()
@@ -265,7 +293,15 @@ class Onboarding(unittest.TestCase):
             setup = json.loads(first.stdin.getvalue())
             self.assertIn("wpa=2", portal.hostapd(**setup))
             self.assertNotIn(setup["password"], str(launch.call_args))
-            self.assertIn(setup["password"], scanner._build_update_overlay.call_args.args[0])
+            self.assertRegex(setup["name"], r"^Filmkorn [A-F0-9]{4}$")
+            self.assertEqual(len(setup["password"]), 12)
+            self.assertNotIn(setup["password"], scanner._build_update_overlay.call_args.args[0])
+            qr.assert_not_called()
+            first.stdout = StringIO("READY\n")
+            scanner._poll_access(9)
+            qr.assert_called_once_with(setup["name"], setup["password"], scanner._)
+            scanner._set_private_overlay.assert_called_with(qr.return_value)
+            self.assertIsNone(scanner.wifi_pending_setup)
             self.assertIsNone(scanner.pending_overlay)
             self.assertEqual(scanner.overlay_cache, {})
             scanner.display.screen.assert_not_called()
