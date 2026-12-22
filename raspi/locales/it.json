@@ -99,11 +99,8 @@
   "wifi.error-title": "Errore WiFi",
   "wifi.portal-not-installed": "Portal non installato.",
   "wifi.update-firmware": "Aggiornare il firmware.",
-  "wifi.portal-starting": "Avvio del portal...",
   "wifi.portal-connect": "Connettiti alla rete WiFi:",
-  "wifi.portal-network-name": "  Filmkorn Scanner Setup",
-  "wifi.portal-open-website": "Poi apri qualsiasi sito",
-  "wifi.portal-configure": "per configurare il WiFi.",
+  "wifi.portal-password": "Password",
 
   "ethernet.title": "Ethernet richiesto",
   "ethernet.line1": "Impossibile scansionare",

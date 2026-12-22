@@ -65,6 +65,9 @@ sudo install -m 0755 "${SCRIPT_DIR}/../scanner-helpers/filmkorn-otp-schedule.sh"
 sudo install -m 0644 "${SCRIPT_DIR}/filmkorn-otp-schedule.service" \
   /etc/systemd/system/filmkorn-otp-schedule.service
 
+sudo install -m 0644 "${SCRIPT_DIR}/filmkorn-wifi@.service" \
+  /etc/systemd/system/filmkorn-wifi@.service
+
 sudo install -D -m 0644 "${SCRIPT_DIR}/filmkorn-otp.conf" \
   /etc/systemd/system/ssh.service.d/filmkorn-otp.conf
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Filmkorn Wi-Fi setup
+BindsTo=filmkorn-scanner.service
+After=filmkorn-scanner.service NetworkManager.service
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=/home/pi/Filmkorn-Raw-Scanner/raspi
+ExecStart=/usr/bin/python3 wifi_portal/portal.py serve %i
+ExecStopPost=/usr/bin/python3 wifi_portal/portal.py restore %i
+TimeoutStartSec=300
+TimeoutStopSec=45
+KillMode=control-group

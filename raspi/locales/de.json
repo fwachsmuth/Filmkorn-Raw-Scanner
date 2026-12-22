@@ -99,11 +99,8 @@
   "wifi.error-title": "WLAN-Fehler",
   "wifi.portal-not-installed": "Portal nicht installiert.",
   "wifi.update-firmware": "Bitte Firmware aktualisieren.",
-  "wifi.portal-starting": "Captive Portal startet...",
   "wifi.portal-connect": "Mit WLAN-Netz verbinden:",
-  "wifi.portal-network-name": "  Filmkorn Scanner Setup",
-  "wifi.portal-open-website": "Dann eine Webseite öffnen",
-  "wifi.portal-configure": "zum WLAN konfigurieren.",
+  "wifi.portal-password": "Passwort",
 
   "ethernet.title": "Ethernet benötigt",
   "ethernet.line1": "Kein Scan zum Host möglich",

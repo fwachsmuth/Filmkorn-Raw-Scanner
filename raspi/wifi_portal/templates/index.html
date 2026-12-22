@@ -343,7 +343,7 @@
                             ${escapeHtml(net.ssid)}
                             ${!net.open ? '<span class="lock-icon">&#128274;</span>' : ''}
                         </div>
-                        <div class="network-security">${net.security || (net.open ? 'Open' : 'Secured')}</div>
+                        <div class="network-security">${escapeHtml(net.security || (net.open ? 'Open' : 'Secured'))}</div>
                     </div>
                     <div class="signal-bars">${getSignalBars(net.signal)}</div>
                 </li>
@@ -373,6 +373,9 @@
         }
         
         function selectNetwork(idx) {
+            const input = document.getElementById('password');
+            input.value = '';
+            if (input.type !== 'password') togglePasswordVisibility();
             selectedNetwork = idx;
             const net = networks[idx];
             
@@ -408,7 +411,7 @@
             if (selectedNetwork === null) return;
             
             const net = networks[selectedNetwork];
-            const password = document.getElementById('password').value;
+            const password = net.open ? '' : document.getElementById('password').value;
             const status = document.getElementById('status');
             const btn = document.getElementById('connectBtn');
             
@@ -426,7 +429,7 @@
             try {
                 const response = await fetch('/connect', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json', 'X-Filmkorn-Session': '__SESSION__' },
                     body: JSON.stringify({
                         ssid: net.ssid,
                         password: password
@@ -437,9 +440,9 @@
                 
                 if (result.success) {
                     status.className = 'status success';
-                    status.textContent = 'Connected successfully! You can close this page.';
-                    btn.textContent = 'Connected';
-                    // No redirect: AP is torn down so /success is unreachable; message is enough.
+                    status.textContent = 'Check the scanner display to see whether it connected.';
+                    btn.textContent = 'Sent';
+                    document.getElementById('password').value = '';
                 } else {
                     status.className = 'status error';
                     status.textContent = result.error || 'Connection failed';
@@ -448,7 +451,7 @@
                 }
             } catch (error) {
                 status.className = 'status error';
-                status.textContent = 'Connection error. The portal may have shut down.';
+                status.textContent = 'Check the scanner display. The setup network closes when you connect.';
                 btn.disabled = false;
                 btn.textContent = 'Connect';
             }

@@ -188,7 +188,9 @@ TARGET_FILE = os.path.join(os.path.dirname(__file__), ".scan_target_mode")
 wifi_mode = False
 wifi_selected = 0
 wifi_scroll_offset = 0
-wifi_portal_process = None  # Subprocess running the captive portal
+wifi_portal_process = None
+wifi_result_until = None
+wifi_result_success = False
 WIFI_NETWORKS_FILE = os.path.join(os.path.dirname(__file__), ".wifi_networks")
 BASE_MENU_ITEMS = [
     "menu.item.language",
@@ -2237,7 +2239,7 @@ def _enter_wifi_mode():
 def _wifi_prev(_args=None):
     """Navigate up in the WiFi menu."""
     global wifi_selected
-    if not wifi_mode:
+    if not wifi_mode or wifi_portal_process or wifi_result_until:
         return
     networks = _load_wifi_networks()
     menu_count = 1 + len(networks)  # "Start Setup" + configured networks
@@ -2248,7 +2250,7 @@ def _wifi_prev(_args=None):
 def _wifi_next(_args=None):
     """Navigate down in the WiFi menu."""
     global wifi_selected
-    if not wifi_mode:
+    if not wifi_mode or wifi_portal_process or wifi_result_until:
         return
     networks = _load_wifi_networks()
     menu_count = 1 + len(networks)
@@ -2257,250 +2259,86 @@ def _wifi_next(_args=None):
     _show_wifi_menu()
 
 def _wifi_confirm(_args=None):
-    """Confirm selection in the WiFi menu."""
-    global wifi_mode, wifi_portal_process, menu_mode
-    logging.info("wifi: _wifi_confirm called, wifi_mode=%s, wifi_selected=%d", wifi_mode, wifi_selected)
-    if not wifi_mode:
-        logging.warning("wifi: _wifi_confirm called but wifi_mode is False")
+    global wifi_portal_process
+    if not wifi_mode or wifi_portal_process or wifi_result_until:
         return
-    
-    if wifi_selected == 0:
-        # Start captive portal setup
-        logging.info("wifi: starting captive portal setup")
-        _start_wifi_portal()
-    else:
-        # Selected a configured network - reconnect using existing NM profile
+    if wifi_selected:
         networks = _load_wifi_networks()
-        logging.info("wifi: selected item %d, networks count=%d", wifi_selected, len(networks))
-        if wifi_selected - 1 < len(networks):
-            ssid = networks[wifi_selected - 1].get("ssid", "Unknown")
-            logging.info("wifi: reconnecting to configured network: %s", ssid)
-            _reconnect_wifi(ssid)
-        else:
-            logging.warning("wifi: wifi_selected %d out of range (networks: %d)", wifi_selected, len(networks))
-
-def _wifi_cancel(_args=None):
-    """Cancel and exit the WiFi menu."""
-    global wifi_mode, wifi_portal_process, menu_mode
-    if not wifi_mode:
-        return
-    
-    logging.info("wifi: canceled by user")
-    
-    # Stop portal if running
-    if wifi_portal_process is not None:
-        logging.info("wifi: stopping captive portal")
-        try:
-            wifi_portal_process.terminate()
-            wifi_portal_process.wait(timeout=5)
-        except Exception as e:
-            logging.warning("wifi: failed to stop portal cleanly: %s", e)
-            try:
-                wifi_portal_process.kill()
-            except:
-                pass
-        wifi_portal_process = None
-    
-    wifi_mode = False
-    
-    # If we came from menu, go back to menu; otherwise show ready screen
-    if menu_mode:
-        _show_menu_screen()
+        if wifi_selected > len(networks):
+            return
+        ssid = networks[wifi_selected - 1]["ssid"]
+        settings = {"ssid": ssid}
+        lines = [_("wifi.heading"), _("wifi.connecting-to"), ssid, _("wifi.please-wait")]
     else:
-        show_ready_to_scan()
-
-def _reconnect_wifi(ssid: str):
-    """Reconnect to a configured WiFi network using the existing NM profile."""
-    global current_screen, pending_overlay, overlay_ready, wifi_mode, preview_started
-    
-    logging.info("wifi: attempting to reconnect to %s", ssid)
-    
-    lines = [
-        _("wifi.heading"),
-        "",
-        "",
-        _("wifi.connecting-to"),
-        f"  {ssid}",
-        "",
-        _("wifi.please-wait"),
-    ]
-    button_labels = {}  # No buttons during connection
-    overlay = _build_menu_overlay(lines, button_labels=button_labels)
-    current_screen = "wifi-connecting"
-    pending_overlay = overlay
-    overlay_ready = True
-    _apply_overlay_if_ready()
-    
-    success = False
-    try:
-        # Run as pi user with system bus (same as portal)
-        result = subprocess.run(
-            ["sudo", "-u", "pi", "nmcli", "connection", "up", "id", ssid],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0:
-            logging.info("wifi: successfully reconnected to %s", ssid)
-            success = True
-        else:
-            err = (result.stderr or result.stdout or "").strip()
-            logging.warning("wifi: reconnect to %s failed (exit %d): %s", ssid, result.returncode, err)
-    except subprocess.TimeoutExpired:
-        logging.warning("wifi: reconnect to %s timed out", ssid)
-    except Exception as e:
-        logging.warning("wifi: reconnect failed: %s", e)
-    
-    if success:
-        lines = [
-            _("wifi.heading"),
-            "",
-            "",
-            _("wifi.connected-to"),
-            f"  {ssid}",
-            "",
-            "",
-        ]
-        overlay = _build_menu_overlay(lines, button_labels={})
-        pending_overlay = overlay
-        overlay_ready = True
-        _apply_overlay_if_ready()
-        time.sleep(2)
-
-        wifi_mode = False
         try:
-            tell_arduino(Command.WIFI_EXIT)
-        except Exception as exc:
-            logging.warning("wifi: failed to notify controller to exit WiFi mode: %s", exc)
+            unit = scanner_identity.short_id()
+        except (OSError, ValueError):
+            _show_access_screen([_("wifi.error-title")])
+            return
+        name = f"Filmkorn {unit}-{secrets.token_hex(2).upper()}"
+        password = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(16))
+        settings = {"name": name, "password": password}
+        lines = [_("wifi.portal-connect"), name, _("wifi.portal-password"), password,
+                 "http://192.168.4.1"]
+    _show_access_screen(lines)
+    script = str(Path(__file__).parent / "wifi_portal/portal.py")
+    try:
+        process = subprocess.Popen(
+            ["sudo", "-n", "/usr/bin/python3", script, "start", secrets.token_hex(16)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        wifi_portal_process = process
+        process.stdin.write(json.dumps(settings) + "\n")
+        process.stdin.flush()
+    except OSError:
+        logging.error("Wi-Fi setup could not start")
+        _show_access_screen([_("wifi.error-title")])
+
+
+def _wifi_cancel(_args=None, *, redraw=True):
+    global wifi_mode, wifi_result_until
+    wifi_mode = False
+    wifi_result_until = None
+    if wifi_portal_process and not wifi_portal_process.stdin.closed:
+        try:
+            wifi_portal_process.stdin.close()
+        except OSError:
+            pass
+    if redraw:
         if menu_mode:
             _show_menu_screen()
         else:
             show_ready_to_scan()
-    else:
-        lines = [
-            _("wifi.heading"),
-            "",
-            "",
-            _("wifi.connect-failed"),
-            "",
-            _("wifi.could-not-connect"),
-            f"  {ssid}",
-        ]
-        button_labels = {6: _("btn.ok")}
-        overlay = _build_menu_overlay(lines, button_labels=button_labels)
-        pending_overlay = overlay
-        overlay_ready = True
-        _apply_overlay_if_ready()
-        time.sleep(3)
-        
-        # Return to WiFi menu
-        _show_wifi_menu()
 
 
-def _start_wifi_portal():
-    """Start the WiFi captive portal subprocess."""
-    global wifi_portal_process, current_screen, pending_overlay, overlay_ready
-    
-    portal_script = os.path.join(os.path.dirname(__file__), "wifi_portal", "portal.py")
-    
-    if not os.path.exists(portal_script):
-        logging.error("wifi: portal script not found at %s", portal_script)
-        lines = [_("wifi.error-title"), "", "", _("wifi.portal-not-installed"), "", _("wifi.update-firmware")]
-        button_labels = {2: _("btn.back")}
-        overlay = _build_menu_overlay(lines, button_labels=button_labels)
-        current_screen = "wifi-error"
-        pending_overlay = overlay
-        overlay_ready = True
-        _apply_overlay_if_ready()
-        return
-
-    lines = [
-        _("wifi.title"),
-        "",
-        "",
-        _("wifi.portal-starting"),
-        "",
-        _("wifi.portal-connect"),
-        _("wifi.portal-network-name"),
-        "",
-        _("wifi.portal-open-website"),
-        _("wifi.portal-configure"),
-    ]
-    button_labels = {2: _("btn.cancel")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels)
-    current_screen = "wifi-portal"
-    pending_overlay = overlay
-    overlay_ready = True
-    _apply_overlay_if_ready()
-    
-    # Start portal as subprocess
-    try:
-        wifi_portal_process = subprocess.Popen(
-            ["sudo", "python3", portal_script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True
-        )
-        logging.info("wifi: captive portal started with PID %d", wifi_portal_process.pid)
-        
-        # Start a thread to monitor the portal process
-        threading.Thread(target=_monitor_wifi_portal, daemon=True).start()
-    except Exception as e:
-        logging.error("wifi: failed to start captive portal: %s", e)
-        wifi_portal_process = None
-
-def _monitor_wifi_portal():
-    """Monitor the WiFi portal subprocess for completion."""
-    global wifi_portal_process, wifi_mode
-    
-    if wifi_portal_process is None:
-        return
-    
-    portal_exit_code = -1
-    try:
-        # Read output and wait for completion
-        output, _ = wifi_portal_process.communicate(timeout=300)  # 5 minute timeout
-        portal_exit_code = wifi_portal_process.returncode
-        
-        logging.info("wifi: portal exited with code %d", portal_exit_code)
-        if output:
-            for line in output.strip().split('\n'):
-                logging.info("wifi portal: %s", line)
-        
-        if portal_exit_code == 0:
-            logging.info("wifi: portal completed successfully")
-    except subprocess.TimeoutExpired:
-        logging.warning("wifi: portal timed out")
-        wifi_portal_process.kill()
-    except Exception as e:
-        logging.error("wifi: error monitoring portal: %s", e)
-    finally:
-        wifi_portal_process = None
-        
-        # Return to menu if still in wifi mode
-        logging.info("wifi: portal monitor cleanup, wifi_mode=%s, portal_exit_code=%d, menu_mode=%s", 
-                     wifi_mode, portal_exit_code, menu_mode)
-        if wifi_mode:
-            if portal_exit_code == 0:
-                # Success - exit WiFi menu and return to main menu
-                logging.info("wifi: portal succeeded, exiting WiFi mode")
-                wifi_mode = False
-                try:
-                    tell_arduino(Command.WIFI_EXIT)
-                except Exception as exc:
-                    logging.warning("wifi: failed to notify controller to exit WiFi mode: %s", exc)
-                if menu_mode:
-                    _show_menu_screen()
-                else:
-                    show_ready_to_scan()
-            else:
-                # Failed/cancelled - return to WiFi submenu so user can try again
-                logging.info("wifi: portal cancelled/failed, returning to WiFi menu")
-                _show_wifi_menu()
+def _poll_wifi(now):
+    global wifi_portal_process, wifi_result_until, wifi_result_success
+    if wifi_result_until and now >= wifi_result_until:
+        wifi_result_until = None
+        if wifi_result_success:
+            _wifi_cancel()
         else:
-            logging.warning("wifi: portal monitor - wifi_mode was False")
+            _show_wifi_menu()
+        return
+    process = wifi_portal_process
+    if process is None or process.poll() is None:
+        return
+    wifi_portal_process = None
+    cancelled = process.stdin.closed
+    with process:
+        if cancelled or not wifi_mode:
+            return
+        try:
+            ssid = json.loads(process.stdout.read()) if process.returncode == 0 else None
+        except (OSError, ValueError):
+            ssid = None
+    wifi_result_success = bool(ssid)
+    wifi_result_until = now + 2
+    if ssid:
+        _save_wifi_network(ssid)
+        _show_access_screen([_("wifi.heading"), _("wifi.connected-to"), ssid])
+    else:
+        _show_access_screen([_("wifi.heading"), _("wifi.connect-failed")])
 
-# --- End WiFi Setup Menu ---
 
 def _set_private_overlay(overlay):
     display.controls.local_only = True
@@ -2550,6 +2388,7 @@ def _cancel_pairing_mode(redraw=True):
 
 
 def _poll_access(now):
+    _poll_wifi(now)
     if pairing_mode and pairing_deadline is not None and now >= pairing_deadline:
         _cancel_pairing_mode()
 
@@ -3434,6 +3273,8 @@ def _enter_sleep_mode():
     preview_zoom = 0
     raw_preview = None
     logging.info("Entering sleep mode")
+    if wifi_mode:
+        _wifi_cancel(redraw=False)
     if pairing_mode:
         _cancel_pairing_mode(redraw=False)
         current_screen = None
@@ -6159,6 +6000,7 @@ if __name__ == '__main__':
         shutting_down = True
         _start_shutdown_timer()
         _cancel_pairing_mode(redraw=False)
+        _wifi_cancel(redraw=False)
         if state.scanning:
             state.stop_scan()
         if shutdown_requested_at is not None:

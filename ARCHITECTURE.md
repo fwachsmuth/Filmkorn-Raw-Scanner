@@ -52,7 +52,7 @@ echo "http://filmkorn-scanner-$(python3 ~/Filmkorn-Raw-Scanner/raspi/scanner_ide
 
 The browser layers the existing menus and badges over a 640 × 480 preview. Pairing codes stay on HDMI. While a viewer is connected, the Pi copies up to five previews per second during setup. During a scan it offers the preview from each saved film frame. Slow viewers skip to the latest frame. HTTP threads encode the images and reuse unchanged badges.
 
-The eight buttons follow the order on the PCB. Hold **Stop** for two seconds to open settings. Hold **Lamp** for two seconds at 1× with the lamp on to measure exposure. In settings, the arrow buttons become Back, Up, Down and OK. Start motor calibration, pairing, firmware updates and factory reset at the scanner.
+The eight buttons follow the order on the PCB. Hold **Stop** for two seconds to open settings. Hold **Lamp** for two seconds at 1× with the lamp on to measure exposure. In settings, the arrow buttons become Back, Up, Down and OK. Start motor calibration, pairing, Wi-Fi setup, firmware updates and factory reset at the scanner.
 
 Tap **Rewind** or **Forward** once to run. Tap the same button again, press **Stop** or use Escape to stop. Stop before changing direction. The highlight shows which button you toggled. The controller stops a remote run if the tab loses focus or it goes one second without a heartbeat. **Scan** continues if the browser disconnects. Use **Stop** or Escape to end it. The physical Stop button works independently of the network.
 
@@ -84,9 +84,13 @@ Each scanner sends scans to one Mac. A Mac can receive scans from several scanne
 - Avahi advertises `_filmkorn._tcp` on Ethernet. The Bonjour hostname is `filmkorn-scanner-<16-digit Pi serial>.local`. The app uses the full ID to distinguish devices and keeps the friendly name on the Mac. The scanner shows the last six digits and the start of its SSH fingerprint on HDMI.
 - The Mac requires matching service and IPv4 records on a directly routed Ethernet port or wired Internet Sharing bridge. It binds SSH to that interface. The Pi verifies the incoming address and return route. Wi-Fi stays available for the monitor.
 - `host-computer/helper/scanners.py` opens a locked registry in `~/Library/Application Support/Filmkorn Scanner`. The app and command-line helpers share it. Each scanner has a separate SSH identity and host key file under `~/.ssh/filmkorn-scanner/<id>`. Import checks the old host key, SSH login and both public keys before adopting the scanner's saved destination.
+- Use the current Mac app and scanner software together for new pairings. Only the initial login uses TCP port 2222. A separate SSH server listens on eth0 for up to two minutes and permits only the pairing request. It uses the scanner’s usual host key and a private copy of the password database in RAM. The regular SSH service and existing keys continue to use port 22.
+- Pair only trusted devices. The paired Mac can run commands as `pi` on the scanner. The scanner can run commands as your Mac user, including outside the scan folder.
 - `raspi/pairing/manage.py` accepts JSON requests over SSH. A temporary Mac key can finish or cancel pairing for ten minutes. The scanner sends a test file over the cable and checks its contents before it commits the destination. If the reply is lost, the app keeps the pending entry for the next attempt. Destination changes reserve both folders until the scanner confirms which one it uses. The Pi issues a one-time ID for each change. The Mac checks that ID against the committed revision. A new change or a successful connection test cancels any earlier request still in transit. Use the updated pairing app and scanner software together to change folders.
 - A scan holds a shared file lock through the last transfer and final sync. Pairing changes require exclusive access and no pending files. A roll ID alone does not block a change. The original host and destination files still participate in controller backup. After unpairing, a marker prevents stale EEPROM data from restoring the old destination. A fresh SD image needs new SSH trust even when settings survive.
 - Each Pi runs its own lsyncd and rsync over SSH. `ethernet.py` resolves the Mac on eth0 and binds the SSH socket to that port. If the cable fails, transfers wait for Ethernet. A separate rsync updates **Filmkorn Tools** and **3D-printable Parts** without deleting unrelated files.
+
+For Wi-Fi setup, connect your phone to the WPA2 network shown on the scanner. Each session has a new network name and password. Open http://192.168.4.1 on that network and select your home Wi-Fi. The setup network closes when you submit your choice, press Back or reach the five-minute limit. Check the scanner display for the result. The scanner checks the new profile’s UUID on wlan0 before retiring a previous Filmkorn profile for the same network. Factory reset leaves older profiles without a Filmkorn ownership marker in place.
 
 Without a paired host, scans go to a USB drive mounted at `/mnt/usb`. The mount helper checks the unmounted filesystem without repairing it. If the check fails, inspect the drive on a computer. A second drive cannot replace the mounted drive. On removal the helper verifies which disk owns the mount.
 
@@ -114,7 +118,9 @@ If the folder or a frame conflicts, the scanner stops and keeps pending frames i
 | `filmkorn-firstboot` | oneshot | One-time setup on first boot: SSH host key generation, swap config, rootfs expansion |
 | `filmkorn-sleep` | oneshot | Triggered by scanner.py to power down non-essential hardware for idle sleep |
 | `filmkorn-wake` | oneshot | Triggered on wake to restore hardware state |
-| `filmkorn-otp-schedule` | oneshot | Sets a timer to revoke the WiFi pairing OTP after its expiry window |
+| `filmkorn-otp-schedule` | oneshot | Locks any temporary password left by older scanner software before SSH starts |
+| `filmkorn-otp-<session>` | transient | Accepts a pairing request over Ethernet for up to two minutes |
+| `filmkorn-wifi@<session>` | oneshot | Runs Wi-Fi setup and restores wlan0 after cancellation or failure |
 | `usb-mount-largest@` | oneshot | Udev-triggered: mounts the largest partition of a plugged-in USB drive to `/mnt/usb` |
 | `usb-umount@` | oneshot | Udev-triggered: unmounts and syncs the USB drive on removal |
 
