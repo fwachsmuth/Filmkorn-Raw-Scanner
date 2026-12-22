@@ -742,6 +742,43 @@ class Capture(unittest.TestCase):
         scanner._end_transport.assert_called_once_with(scanner.Command.ABORT_SCAN, self.token)
         scanner.arduino.write_i2c_block_data.assert_called_once()
 
+    def test_remote_stop_during_flat_write_prevents_first_advance(self):
+        controls = scanner.display.controls
+        controls.ready = True
+        scanner.state.set_raws_path = MagicMock()
+        scanner.state.flat_dng = b"reference"
+
+        def write_flat(path, data):
+            self.assertTrue(controls.press("stop", None, scanner.display.context))
+
+        with patch.object(scanner, "_write_dng", write_flat):
+            self.send(scanner.Command.START_SCAN, 3)
+        scanner.arduino.write_i2c_block_data.assert_called_once_with(42, 140, [5, 250])
+        self.assertTrue(scanner.state.stop_requested)
+        self.send(scanner.Command.STOP_SCAN, 3)
+        self.assertFalse(scanner.state.scanning)
+
+    def test_transfer_conflict_during_capture_prevents_next_advance(self):
+        cmd = scanner.Command
+        queue = Path(scanner.RAW_DIRS_PATH)
+        scanner.state.set_raws_path = MagicMock()
+        scanner.state.raws_path = str(queue / "{:08d}.dng")
+        self.send(cmd.START_SCAN, 3)
+        request = self.camera.capture_request.return_value
+        self.settled_camera(request)
+        request.save_dng.side_effect = lambda out, name: out.write(fixture()[0])
+        with patch.object(scanner.display, "capture",
+                          side_effect=lambda r: (queue / scanner.scan_transfer.CONFLICT).touch()):
+            self.send(cmd.SHOOT_RAW, 3)
+        self.assertTrue((queue / "00000001.dng").is_file())
+        self.assertTrue(scanner.state.draining)
+        self.assertIsNotNone(scanner.state.scan_lock)
+        scanner._end_transport.assert_called_once_with(cmd.ABORT_SCAN, self.token)
+        scanner.arduino.write_i2c_block_data.assert_called_once()
+        scanner.show_screen.assert_called_with("roll-conflict")
+        scanner._poll_transfer()
+        self.assertEqual(scanner.state.pending_count, 1)
+
     def test_camera_control_error_aborts(self):
         scanner.state.set_raws_path = MagicMock()
         self.send(scanner.Command.START_SCAN, 3)
@@ -896,6 +933,10 @@ class Capture(unittest.TestCase):
             self.assertFalse(roll.exists())
 
     def test_failed_reservation_blocks_first_ready(self):
+        previous = self.path.parent / "2026-12-22 at 14_32_05 @2K"
+        previous.mkdir()
+        marker = previous / scanner.scan_transfer.MARKER
+        marker.write_text("a" * 32)
         with patch.multiple(scanner, RAW_DIRS_PATH=str(self.path.parent) + "/", storage_location=1,
                             usb_volume=lambda root: "1234"), \
                 patch.object(scanner.os.path, "ismount", return_value=True), \
@@ -907,6 +948,37 @@ class Capture(unittest.TestCase):
         self.assertFalse(scanner.state.scanning)
         scanner.show_screen.assert_called_with("storage-error")
         scanner.arduino.write_i2c_block_data.assert_not_called()
+        self.assertEqual(marker.read_text(), "a" * 32)
+
+    def test_continuation_needs_a_new_sync_after_last_frame_leaves_ram(self):
+        cmd = scanner.Command
+        state = scanner.state
+        roll = Path(scanner.RAW_DIRS_PATH) / "2026-12-22 at 14_32_05 @2K"
+        roll.mkdir()
+        (roll / scanner.scan_transfer.MARKER).write_text(json.dumps(dict(id="a" * 32, target="usb:1234")))
+        state.continue_dir = state.draining = True
+        state.raw_count = 2
+        self.assertTrue(state._hold_scan_lock())
+        with patch.multiple(scanner, storage_location=1, _usb_checked=lambda: True), \
+                patch.object(scanner.scan_transfer.Destination, "_query",
+                             return_value=json.dumps(dict(numbers=[0, 1], copies={}))), \
+                patch.object(scanner.os, "sync") as sync:
+            scanner._poll_transfer()
+            state.flush.join(timeout=2)
+            self.send(cmd.START_SCAN, 3)
+            self.assertTrue(state.scanning)
+            request = self.camera.capture_request.return_value
+            self.settled_camera(request)
+            request.save_dng.side_effect = lambda out, name: out.write(fixture()[0])
+            self.send(cmd.SHOOT_RAW, 3)
+            (roll / "00000002.dng").unlink()
+            self.send(cmd.STOP_SCAN, 4)
+            scanner._poll_transfer()
+            self.assertIsNotNone(state.scan_lock)
+            state.flush.join(timeout=2)
+            self.assertEqual(sync.call_count, 2)
+            scanner._poll_transfer()
+            self.assertIsNone(state.scan_lock)
 
     def test_pending_roll_blocks_sensor_ready_start_sleep_and_switch_until_flush(self):
         cmd = scanner.Command
@@ -918,7 +990,7 @@ class Capture(unittest.TestCase):
                             _render_scan_overlay=MagicMock(), _apply_overlay_if_ready=MagicMock(),
                             _switch_lsyncd_config=MagicMock(), set_lamp_off=MagicMock(),
                             _selected_route=lambda: 0, say_ready=MagicMock()), \
-                patch.object(state, "set_raws_path"), patch.object(scanner.threading, "Thread") as thread:
+                patch.object(state, "set_raws_path"), patch.object(scanner, "_TransferSync") as thread:
             self.send(cmd.START_SCAN, 1)
             self.assertTrue(state.scanning)
             frame.touch()
@@ -942,10 +1014,30 @@ class Capture(unittest.TestCase):
                 scanner.switch_lsyncd_config(1)
                 scanner._switch_lsyncd_config.assert_not_called()
             thread.return_value.is_alive.return_value = False
+            thread.return_value.successful = True
             scanner._poll_transfer()
             self.assertFalse(state.draining)
             self.assertIsNone(state.scan_lock)
             self.assertEqual(scanner.current_screen, "ready-to-scan-net")
+
+    def test_failed_sync_keeps_lock_until_retry_succeeds(self):
+        state = scanner.state
+        state.draining = True
+        self.assertTrue(state._hold_scan_lock())
+        with patch.object(scanner.os, "sync", side_effect=[OSError("sync failed"), None]) as sync:
+            with self.assertLogs(level="ERROR"):
+                scanner._poll_transfer()
+                state.flush.join(timeout=2)
+                scanner._poll_transfer()
+            self.assertTrue(state.draining)
+            self.assertIsNotNone(state.scan_lock)
+            scanner.show_screen.assert_called_with("storage-error")
+            scanner._poll_transfer()
+            state.flush.join(timeout=2)
+            scanner._poll_transfer()
+            self.assertEqual(sync.call_count, 2)
+            self.assertFalse(state.draining)
+            self.assertIsNone(state.scan_lock)
 
     def test_startup_recovery_holds_original_network_target_and_allows_resume(self):
         state = scanner.state
@@ -963,6 +1055,29 @@ class Capture(unittest.TestCase):
             self.assertTrue(state._claim_storage(scanner.Command.ABORT_SCAN))
             self.assertFalse(state.draining)
             self.assertIsNotNone(state.scan_lock)
+
+    def test_camera_error_keeps_pending_count_visible_until_sync_finishes(self):
+        state = scanner.state
+        frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
+        overlay = np.zeros((480, 640, 4), dtype=np.uint8)
+        with patch.multiple(scanner, storage_location=1, show_screen=real_screen,
+                            overlay_cache={name: overlay for name in scanner.SCREEN_DEFINITIONS},
+                            _render_scan_overlay=MagicMock(), set_lamp_off=MagicMock()), \
+                patch.object(scanner, "_draw_text_badge") as badge, \
+                patch.object(scanner.os, "sync"):
+            frame.write_bytes(b"pending")
+            state.stop_scan()
+            scanner.show_screen("dng-error")
+            self.assertNotEqual(badge.call_args.args[1], "USB · 0")
+            scanner._poll_transfer()
+            self.assertEqual(badge.call_args.args[1], "USB · 1")
+            frame.unlink()
+            scanner._poll_transfer()
+            state.flush.join(timeout=2)
+            scanner._poll_transfer()
+            self.assertFalse(state.draining)
+            self.assertEqual(scanner.current_screen, "dng-error")
+            self.assertIs(self.camera.set_overlay.call_args.args[0], overlay)
 
     def test_unchecked_mount_cannot_start(self):
         with patch.multiple(scanner, storage_location=1, shutter_speed=10000, say_ready=MagicMock()), \

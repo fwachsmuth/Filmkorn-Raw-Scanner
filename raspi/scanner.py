@@ -623,9 +623,9 @@ class State:
             if self.continue_dir:
                 folder = target.resume(queue, _resolution_suffix(), self.raw_count)
             else:
-                remove_empty_dirs()
                 name = datetime.now().strftime("%Y-%m-%d at %H_%M_%S") + _resolution_suffix()
                 folder = target.reserve(queue, name)
+                remove_empty_dirs(keep=folder)
         except (OSError, ValueError, scan_transfer.Conflict) as exc:
             logging.error("Cannot open the scan folder: %s", exc)
             self.stop_scan()
@@ -781,6 +781,9 @@ class State:
         if not self._hold_scan_lock():
             _end_transport(reject, self.token)
             return False
+        # A sync that started before this continuation cannot cover its new frames.
+        self.flush = None
+        self.pending_count = 0
         self.draining = False
         return True
 
@@ -828,10 +831,10 @@ class State:
         self.disk_wait = None
         self.last_progress = None
         self.reset_gate()
-        self.continue_dir = False
         with _target_lock:
-            self.draining = self.draining or _ramdisk_has_files() or bool(
+            self.draining = self.draining or (self.scanning and self.continue_dir) or _ramdisk_has_files() or bool(
                 self.raws_path and (Path(self.raws_path).parent / scan_transfer.MARKER).exists())
+            self.continue_dir = False
             self.scanning = False
             if not self.draining:
                 self._release_scan_lock()
@@ -3258,7 +3261,7 @@ def _set_overlay(overlay):
     if state.draining and preview_size:
         image = Image.fromarray(overlay.copy(), "RGBA") if overlay is not None else Image.new("RGBA", preview_size)
         route = "USB" if storage_location == 1 else "Ethernet"
-        label = f"{route} · {state.pending_count}"
+        label = f"{route} · {state.pending_count or '…'}"
         try:
             pending = scan_transfer.ERROR.read_text().splitlines()
             if pending:
@@ -3967,8 +3970,10 @@ def _check_roll_conflict():
             state.stop_scan()
         if not _menu_active() and current_screen != "roll-conflict":
             show_screen("roll-conflict")
-    elif current_screen == "roll-conflict" and not _transfer_busy():
+        return True
+    if not state.scanning and current_screen == "roll-conflict" and not _transfer_busy():
         show_ready_to_scan()
+    return False
 
 
 def _selected_route():
@@ -3997,33 +4002,55 @@ def _transfer_busy():
     return state.draining or _ramdisk_has_files()
 
 
+class _TransferSync(threading.Thread):
+    successful = False
+
+    def run(self):
+        try:
+            os.sync()
+        except OSError:
+            logging.exception("Final sync failed. Keeping the scan lock until the next attempt.")
+        else:
+            self.successful = True
+
+
 def _poll_transfer():
     if state.scanning or sleep_mode or shutting_down:
         return
+    count = 0
+    conflict = False
     try:
-        count = sum(1 for _ in _pending_files())
+        for name in _pending_files():
+            if name == scan_transfer.CONFLICT:
+                conflict = True
+            else:
+                count += 1
     except OSError:
         show_screen("storage-error")
         return
-    if count:
+    if count or conflict:
         state.draining = True
         state._hold_scan_lock()
         state.pending_count = count
         state.flush = None
-        if not _menu_active() and current_screen not in SCAN_BLOCKING_SCREENS:
-            show_screen("waiting-for-files-to-sync")
+        if not _menu_active():
+            show_screen(current_screen if current_screen in SCAN_BLOCKING_SCREENS else "waiting-for-files-to-sync")
         return
     if not state.draining:
         return
     state.pending_count = 0
     if state.flush is None:
         # Keep polling the controller while the kernel finishes writing.
-        if current_screen == "waiting-for-files-to-sync":
+        if current_screen == "waiting-for-files-to-sync" or current_screen in SCAN_BLOCKING_SCREENS:
             show_screen(current_screen)
-        state.flush = threading.Thread(target=os.sync, daemon=True)
+        state.flush = _TransferSync(daemon=True)
         state.flush.start()
         return
     if state.flush.is_alive():
+        return
+    if not state.flush.successful:
+        state.flush = None
+        show_screen("storage-error")
         return
     with _target_lock:
         state.flush = None
@@ -4034,6 +4061,8 @@ def _poll_transfer():
             state.recovering = False
             state.target_failed = True
             threading.Thread(target=switch_lsyncd_config, args=(route,), daemon=True).start()
+        elif not _menu_active() and current_screen in SCAN_BLOCKING_SCREENS:
+            show_screen(current_screen)
         elif not _menu_active() and current_screen == "waiting-for-files-to-sync":
             if last_status_screen == "insert-film":
                 show_screen("insert-film")
@@ -4643,9 +4672,9 @@ def _resolution_suffix() -> str:
         return " @2K"
     return " @4K"
 
-def remove_empty_dirs():
+def remove_empty_dirs(*, keep=None):
     for folder in Path(RAW_DIRS_PATH).iterdir():
-        if folder.is_symlink() or not folder.is_dir():
+        if folder == keep or folder.is_symlink() or not folder.is_dir():
             continue
         entries = list(folder.iterdir())
         marker = folder / scan_transfer.MARKER
@@ -5837,6 +5866,9 @@ def say_ready():
             return False
     if shutting_down or power_warning_active or state.needs_setup:
         state.stop_scan()
+        return False
+    # A conflict or Stop can arrive while we write frame zero or resume after a pause.
+    if _check_roll_conflict() or _send_remote_button(stop_only=True) or state.stop_requested:
         return False
     return _transport_write(Command.READY_FRAME, state.token, struct.pack("<H", state.frame_sequence))
 
