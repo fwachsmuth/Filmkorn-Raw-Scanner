@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -128,7 +129,12 @@ class Resources(unittest.TestCase):
         app = self.drive / usb.MAC / usb.PAIR / "Contents"
         self.assertTrue(os.access(app / "MacOS/InstallRemoteScanning", os.X_OK))
         self.assertTrue(os.access(app / "Resources/install/install_remote_scanning.command", os.X_OK))
-        self.assertTrue((app / "Resources/install/helper/pair.sh").is_file())
+        helper = app / "Resources/install/helper"
+        self.assertTrue((helper / "pair.sh").is_file())
+        # Exercise only the files on the drive, without starting discovery.
+        result = subprocess.run([sys.executable, "-B", "-E", "-s", str(helper / "scanners.py"), "--help"],
+                                cwd=self.drive, text=True, capture_output=True, check=True, timeout=10)
+        self.assertIn("resume", result.stdout)
         self.assertFalse((app.parent / "Icon\r").exists())
 
     def test_cleanup_respects_edits_and_symlinks(self):
