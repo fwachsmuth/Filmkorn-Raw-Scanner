@@ -623,6 +623,16 @@ class State:
         self.flat_capture = None
         self.flat_dng = None
 
+    def continue_on_start(self, next_frame):
+        self.raw_count = next_frame
+        self.continue_dir = True
+        self.warmup_needed = True
+
+    def frame_saved(self):
+        self.raw_count += 1
+        self.last_progress = time.monotonic()
+        self.frame_sequence = (self.frame_sequence + 1) & 0xffff
+
     def set_raws_path(self):
         queue = Path(RAW_DIRS_PATH)
         self.raws_path = None
@@ -686,8 +696,7 @@ class State:
             _target_lock.release()
 
     def _prepare_roll_camera(self):
-        # START and a pending shot after restart can precede the idle GPIO
-        # poll. Resolve the switch before choosing a roll or using a flat.
+        # START can precede the idle GPIO poll. Check before using a flat.
         if no_camera:
             logging.warning("start_scan: blocked - no camera connected")
             return False
@@ -5228,10 +5237,8 @@ def shoot_raw(arg_bytes):
     finally:
         if request is not None:
             request.release()
-    state.raw_count += 1
-    state.last_progress = time.monotonic()
+    state.frame_saved()
     display.advances += 1
-    state.frame_sequence = (state.frame_sequence + 1) & 0xffff
     now = time.time()
     if _last_shoot_raw_end_time is not None:
         elapsed_time = now - _last_shoot_raw_end_time
@@ -5974,6 +5981,85 @@ def _poll_controller():
             func(received[1:])
 # end main control loop
 
+class ServiceCycle:
+    """Run one pass of the scanner service on the controller thread."""
+
+    def __init__(self):
+        self.last_conflict_check = 0.0
+        self.last_usb_check = 0.0
+        self.last_resolution_check = 0.0
+
+    def step(self, now):
+        global idle_since
+        if not state.scanning and not shutting_down:
+            if _poll_sleep_button(now):
+                time.sleep(0.05)
+                return True
+            if sleep_mode:
+                time.sleep(0.1)
+                return True
+        if (
+            not state.scanning
+            and not shutting_down
+            and (
+                current_screen in {
+                    "insert-film",
+                    "ready-to-scan",
+                    "ready-to-scan-local",
+                    "ready-to-scan-net",
+                    "no-drive-connected",
+                    "too-much-power",
+                    "no-usb3-drive",
+                    "no-camera-connected",
+                }
+                or pairing_mode
+            )
+        ):
+            if current_screen in {"no-drive-connected", "no-camera-connected"} and idle_since is None:
+                idle_since = now
+            if (
+                idle_since is not None
+                and (now - idle_since) >= 900.0
+                and current_screen != "too-much-power"
+            ):
+                _enter_sleep_mode()
+                idle_since = None
+                time.sleep(0.1)
+                return True
+        if not shutting_down and now - self.last_conflict_check >= 1.0:
+            self.last_conflict_check = now
+            _check_roll_conflict()
+            _poll_transfer()
+            _poll_target(now)
+        if not state.scanning and not shutting_down and now - self.last_usb_check >= 2.0:
+            self.last_usb_check = now
+            sync_usb_resources(_is_paired())
+        loop()
+        if update_mode or update_session is not None or update_process is not None:
+            _poll_update()
+        _send_remote_button()
+        if not no_camera:
+            _check_usb_power_warning()
+            if (
+                not state.scanning
+                and storage_location == 1
+                and current_screen in {"ready-to-scan-local", "insert-film", "no-usb3-drive"}
+            ):
+                _check_usb3_speed_warning()
+            if not state.scanning and not no_camera and now - self.last_resolution_check >= 0.5:
+                try:
+                    _select_resolution(GPIO.input(17))
+                except Exception:
+                    logging.exception("Cannot switch camera mode")
+                    show_screen("dng-error")
+                self.last_resolution_check = now
+        if shutting_down:
+            _start_shutdown_timer()
+            return False
+        time.sleep(0.01 if state.scanning else 0.1) # less i2c collisions
+        return True
+
+
 if __name__ == '__main__':
     setup()
 
@@ -5987,82 +6073,12 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     if args.continue_at != -1:
-        state.raw_count = args.continue_at
-        state.continue_dir = True
-        state.warmup_needed = True
+        state.continue_on_start(args.continue_at)
 
     try:
-        last_conflict_check = 0.0
-        last_usb_check = 0.0
-        last_resolution_check = 0.0
-        while True:
-            now = time.monotonic()
-            if not state.scanning and not shutting_down:
-                if _poll_sleep_button(now):
-                    time.sleep(0.05)
-                    continue
-                if sleep_mode:
-                    time.sleep(0.1)
-                    continue
-            if (
-                not state.scanning
-                and not shutting_down
-                and (
-                    current_screen in {
-                        "insert-film",
-                        "ready-to-scan",
-                        "ready-to-scan-local",
-                        "ready-to-scan-net",
-                        "no-drive-connected",
-                        "too-much-power",
-                        "no-usb3-drive",
-                        "no-camera-connected",
-                    }
-                    or pairing_mode
-                )
-            ):
-                if current_screen in {"no-drive-connected", "no-camera-connected"} and idle_since is None:
-                    idle_since = now
-                if (
-                    idle_since is not None
-                    and (now - idle_since) >= 900.0
-                    and current_screen != "too-much-power"
-                ):
-                    _enter_sleep_mode()
-                    idle_since = None
-                    time.sleep(0.1)
-                    continue
-            if not shutting_down and now - last_conflict_check >= 1.0:
-                last_conflict_check = now
-                _check_roll_conflict()
-                _poll_transfer()
-                _poll_target(now)
-            if not state.scanning and not shutting_down and now - last_usb_check >= 2.0:
-                last_usb_check = now
-                sync_usb_resources(_is_paired())
-            loop()
-            if update_mode or update_session is not None or update_process is not None:
-                _poll_update()
-            _send_remote_button()
-            if not no_camera:
-                _check_usb_power_warning()
-                if (
-                    not state.scanning
-                    and storage_location == 1
-                    and current_screen in {"ready-to-scan-local", "insert-film", "no-usb3-drive"}
-                ):
-                    _check_usb3_speed_warning()
-                if not state.scanning and not no_camera and now - last_resolution_check >= 0.5:
-                    try:
-                        _select_resolution(GPIO.input(17))
-                    except Exception:
-                        logging.exception("Cannot switch camera mode")
-                        show_screen("dng-error")
-                    last_resolution_check = now
-            if shutting_down:
-                _start_shutdown_timer()
-                break
-            time.sleep(0.01 if state.scanning else 0.1) # less i2c collisions
+        service = ServiceCycle()
+        while service.step(time.monotonic()):
+            pass
     except KeyboardInterrupt:
         print()
         sys.exit(1)

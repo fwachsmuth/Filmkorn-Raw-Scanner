@@ -455,6 +455,27 @@ class Capture(unittest.TestCase):
         req.release.assert_called_once()
         self.camera.capture_request.assert_called_once()
 
+    def test_cancel_during_camera_wait_releases_late_request_once(self):
+        download = scanner.monitor.FrameDownload("2k", scanner.display.context)
+        job = self.camera.capture_request.return_value
+        late = MagicMock()
+
+        def wait(timeout=None):
+            if timeout is None:
+                return late
+            self.assertLessEqual(timeout, .1)
+            download.done.set()
+            raise TimeoutError()
+
+        job.get_result.side_effect = wait
+        with patch.object(scanner.threading, "Thread") as worker, patch.object(scanner, "_send_remote_button") as send:
+            with self.assertRaisesRegex(TimeoutError, "cancelled"):
+                capture_before(download.created + 10, download)
+            send.assert_called_once_with(stop_only=True)
+            worker.return_value.start.assert_called_once()
+            worker.call_args.kwargs["target"](*worker.call_args.kwargs["args"])
+        late.release.assert_called_once()
+
     def test_failed_restore_closes_camera_and_blocks_private_menu(self):
         scanner.preview_zoom = 1
         self.camera.camera_configuration.return_value["transform"] = "scanner"
@@ -468,6 +489,9 @@ class Capture(unittest.TestCase):
             self.assertTrue(scanner.no_camera)
             self.assertFalse(scanner.camera_running)
             self.assertIsNotNone(scanner.idle_since)
+            scanner.shutter_speed = 10000
+            scanner.set_lamp_on()
+            self.assertEqual(scanner.preview_zoom, 0)
             self.assertEqual(scanner.current_screen, "no-camera-connected")
             scanner._remote_menu(scanner.Command.REMOTE_ENTER)
             scanner.RemotePanel.assert_not_called()
@@ -1013,6 +1037,80 @@ class Capture(unittest.TestCase):
             self.assertEqual(sync.call_count, 2)
             scanner._poll_transfer()
             self.assertIsNone(state.scan_lock)
+
+    def test_service_roll_drains_before_next_start(self):
+        cmd = scanner.Command
+        service = scanner.ServiceCycle()
+        state = scanner.state
+        frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
+        state.raws_path = str(frame.parent / "{:08d}.dng")
+        self.settled_camera(self.camera.capture_request.return_value)
+        events = []
+        def poll(now, command, seq, delay):
+            self.sequence = seq
+            self.flags = {cmd.START_SCAN: 39, cmd.SHOOT_RAW: 71, cmd.STOP_SCAN: 9}.get(command, 1)
+            events.clear()
+            with patch.object(scanner, "ask_arduino", side_effect=lambda:
+                              events.append('panel') or [command.value, seq, 0, 0]):
+                self.assertTrue(service.step(now))
+            self.assertLess(events.index("panel"), events.index("remote"))
+            self.assertEqual(events[-1], delay)
+
+        state.needs_setup = True
+        with patch.multiple(scanner, _poll_sleep_button=lambda now: False, _poll_target=MagicMock(),
+                            _configure_controller=MagicMock(), _notify_ready=MagicMock(),
+                            _is_paired=lambda: False, _check_usb_power_warning=MagicMock(),
+                            _send_remote_button=lambda **kw: events.append('remote'),
+                            _check_usb3_speed_warning=MagicMock(), sync_usb_resources=MagicMock(),
+                            storage_location=1, _usb_checked=lambda: True, _TransferSync=MagicMock(),
+                            save_scan_dng=lambda request, name: Path(name).touch()), \
+                patch.object(scanner.time, "sleep", side_effect=events.append), patch.object(state, "set_raws_path"):
+            self.assertTrue(service.step(1))
+            scanner._notify_ready.assert_not_called()
+            scanner._configure_controller.side_effect = lambda: setattr(state, "needs_setup", False)
+            self.assertTrue(service.step(2))
+            scanner._notify_ready.assert_called_once()
+            poll(3, cmd.IDLE, 0, .1)
+            poll(4, cmd.START_SCAN, 1, .01)
+            poll(4.1, cmd.SHOOT_RAW, 1, .01)
+            self.assertTrue(frame.exists())
+            self.assertEqual(state.raw_count, 2)
+            poll(4.2, cmd.STOP_SCAN, 1, .1)
+            self.assertTrue(state.draining)
+            poll(5, cmd.START_SCAN, 2, .1)
+            frame.unlink()
+            poll(6, cmd.IDLE, 0, .1)
+            self.assertIsNotNone(state.scan_lock)
+            state.flush.is_alive.return_value = False
+            state.flush.successful = True
+            poll(7, cmd.IDLE, 0, .1)
+            self.assertIsNone(state.scan_lock)
+            poll(8, cmd.START_SCAN, 2, .01)
+            self.assertEqual(state.raw_count, 1)
+
+    def test_service_missing_camera_sleep_wake_and_shutdown(self):
+        service = scanner.ServiceCycle()
+        with patch.multiple(scanner, _poll_sleep_button=MagicMock(return_value=False), idle_since=None,
+                            current_screen="no-camera-connected", no_camera=True, sleep_mode=False,
+                            _enter_sleep_mode=MagicMock(), _poll_target=MagicMock(), _is_paired=lambda: False,
+                            _check_usb_power_warning=MagicMock(), sync_usb_resources=MagicMock(),
+                            _start_shutdown_timer=MagicMock(), shutting_down=False, ask_arduino=MagicMock(return_value=None)), \
+                patch.object(scanner.time, "sleep") as pause:
+            self.assertTrue(service.step(2))
+            self.assertEqual(scanner.idle_since, 2)
+            self.assertTrue(service.step(902))
+            scanner._enter_sleep_mode.assert_called_once()
+            scanner.sleep_mode = True
+            self.assertTrue(service.step(903))
+            pause.assert_called_with(.1)
+            scanner._poll_sleep_button.return_value = True
+            self.assertTrue(service.step(904))
+            pause.assert_called_with(.05)
+            scanner.ask_arduino.assert_called_once()
+            scanner._check_usb_power_warning.assert_not_called()
+            scanner.shutting_down = True
+            self.assertFalse(service.step(905))
+            scanner._start_shutdown_timer.assert_called_once()
 
     def test_pending_roll_blocks_sensor_ready_start_sleep_and_switch_until_flush(self):
         cmd = scanner.Command
