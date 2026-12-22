@@ -2360,10 +2360,10 @@ def _cancel_pairing_mode(redraw=True):
             manage._revoke_otp(pairing_session)
         except (OSError, subprocess.SubprocessError):
             logging.error("Could not stop temporary pairing access")
-            if redraw:
+            if not shutting_down:
                 pairing_deadline = time.monotonic() + 2
                 _show_access_screen([_("pairing.failed"), _("pairing.revoke-error")])
-                return
+            return
     pairing_mode = False
     pairing_session = pairing_deadline = None
     _reset_sleep_button_state()
@@ -2618,6 +2618,10 @@ def _menu_active():
 def _discard_menu():
     global menu_mode, remote_panel, update_mode, active_setting, pending_overlay
     global target_mode, unpair_mode, unpair_confirmation_mode, logs_mode
+    _cancel_pairing_mode(redraw=False)
+    if pairing_mode:
+        # Keep the error visible until the loop can verify revocation.
+        return False
     _reset_update_selection()
     menu_mode = False
     remote_panel = None
@@ -2625,10 +2629,10 @@ def _discard_menu():
     unpair_mode = unpair_confirmation_mode = False
     active_setting = None
     target_mode = logs_mode = False
-    _cancel_pairing_mode(redraw=False)
     if wifi_mode:
         _wifi_cancel(redraw=False)
     state.overlay_retry = pending_overlay = None
+    return True
 
 
 def _recover_stale_menu():
@@ -2650,8 +2654,8 @@ def _exit_menu_mode():
     if target_mode and target_validation_error:
         _target_cancel()
         return
-    _discard_menu()
-    show_ready_to_scan()
+    if _discard_menu():
+        show_ready_to_scan()
 
 
 def _menu_prev():
@@ -3082,6 +3086,11 @@ def _show_tty_warning(text: str):
 
 def _reset_panel():
     global current_screen, menu_mode, target_mode, preview_zoom, raw_preview, pending_overlay
+    if _menu_active():
+        if not _discard_menu():
+            return False
+        state.displayed_panel = None
+        current_screen = None
     display.controls.ready = False
     display.controls.reset()
     state.panel = state.setup_request = None
@@ -3091,13 +3100,10 @@ def _reset_panel():
         raw_preview = None
         if camera_running:
             _apply_zoom()
-    if _menu_active():
-        _discard_menu()
-        state.displayed_panel = None
-        current_screen = None
     # A rejected destination still needs a decision after a reset.
     if target_validation_error:
         menu_mode = target_mode = True
+    return True
 
 
 def _enter_sleep_mode():
@@ -3107,7 +3113,8 @@ def _enter_sleep_mode():
             or (state.target_probe and state.target_probe.is_alive())):
         logging.info("Sleep deferred until file transfer finishes")
         return
-    _reset_panel()
+    if not _reset_panel():
+        return
     state.displayed_panel = None
     state.target_probe = None
     state.target_failed = True

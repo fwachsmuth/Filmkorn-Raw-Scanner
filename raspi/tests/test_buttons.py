@@ -353,6 +353,25 @@ class Buttons(ControllerFixture):
         self.assertGreater(self.board.ticks - before, 3000 * 64)
         self.assertEqual(self.board.motor, 0)
 
+    def test_stop_and_sleep_keep_failed_pairing_revocation_visible(self):
+        for action in (lambda: self.press("stop"), pi._enter_sleep_mode):
+            self.settings(5)
+            self.press("ok")
+            with patch.multiple(pi, pairing_session="a"*32, pairing_deadline=pi.time.monotonic() + 120), \
+                    patch.object(pi.manage, "_revoke_otp", side_effect=[OSError(), None]) as revoke:
+                with self.assertLogs(level="ERROR"):
+                    action()
+                self.assertTrue(pi.pairing_mode)
+                self.assertFalse(pi.sleep_mode)
+                self.assertEqual(pi.display.mode, pi.monitor.PAIRING_SCREEN)
+                pi._poll_access(pi.pairing_deadline)
+                pi.loop()
+                self.assertFalse(pi.pairing_mode)
+                self.assertEqual(revoke.call_count, 2)
+                self.main(5)
+                self.press("stop")
+                self.idle()
+
     def test_deferred_pairing_exit_retries(self):
         self.settings(5)
         self.press("ok")
