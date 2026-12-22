@@ -1,0 +1,290 @@
+"""Install a confirmed release while holding the scanner's maintenance lock."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+
+SCANNER = "filmkorn-scanner.service"
+SYNC = "filmkorn-lsyncd.service"
+WORK = Path("/var/lib/filmkorn/update")
+LOCK = Path("/tmp/filmkorn-scan.lock")
+HOOKS = Path("raspi/ota-updating")
+UNIT = Path("/etc/systemd/system")
+WIFI = ("hostapd.service", "dnsmasq.service")
+FIRMWARE = ["python3", "-B", "raspi/controller_firmware.py", "--power-on"]
+
+
+def run(*command, **kwargs):
+    print("Running", *command, flush=True)
+    subprocess.run(command, check=True, **kwargs)
+
+
+def output(*command):
+    return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+
+
+def git(*args):
+    return output("sudo", "-u", "pi", "git", *args)
+
+
+def verify_storage():
+    if not os.path.samefile(9, LOCK):
+        raise RuntimeError("The updater needs the scan lock")
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    run("sudo", "-u", "pi", "python3", "-B", "raspi/storage_guard.py", "update")
+
+
+def clean():
+    if git("status", "--porcelain"):
+        raise RuntimeError("The scanner checkout has local changes")
+
+
+def fetch(tag, revision):
+    if (not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9._-]+)?", tag)
+            or not re.fullmatch("[0-9a-f]{40}", revision)):
+        raise ValueError("Invalid release or revision")
+    ref = f"refs/tags/{tag}"
+    url = git("remote", "get-url", "origin")
+    if url.startswith("git@github.com:") and not any(Path("/home/pi/.ssh").glob("id_filmkorn-scanner-dev_ed25519*")):
+        url = "https://github.com/" + url.split(":", 1)[1]
+    git("fetch", "--no-tags", "--no-recurse-submodules", "--", url, ref)
+    if git("rev-parse", "--verify", "FETCH_HEAD^{commit}") != revision:
+        raise RuntimeError("The selected release changed. Choose a version again.")
+    # Older installers can unmount the RAM disk and start the scanner without a health check.
+    git("cat-file", "-e", revision + ":raspi/controller_firmware.py")
+    git("cat-file", "-e", revision + ":raspi/systemd/storage-guard.sh")
+    unit = git("show", revision + ":raspi/systemd/" + SCANNER)
+    if "Type=notify" not in unit.splitlines():
+        raise RuntimeError("This release cannot confirm startup")
+    return git("rev-parse", "--verify", "FETCH_HEAD"), git("tag", "--list", tag, "--format=%(objectname)")
+
+
+def active(unit):
+    return output("systemctl", "show", "--property=ActiveState", "--value", unit)
+
+
+def stop():
+    run("systemctl", "stop", SCANNER)
+    if active(SCANNER) != "inactive":
+        raise RuntimeError("Scanner still running")
+
+
+def start():
+    # Type=notify reports ready only after the controller has accepted its settings.
+    run("systemctl", "reset-failed", SCANNER)
+    run("systemctl", "start", SCANNER)
+    identity = None
+    for _ in range(6):
+        props = output("systemctl", "show", "-p", "Type,ActiveState,InvocationID,NRestarts", SCANNER)
+        values = dict(line.split("=", 1) for line in props.splitlines())
+        if (values["Type"] != "notify" or values["ActiveState"] != "active"
+                or not values["InvocationID"] or values["NRestarts"] != "0"
+                or (identity and values["InvocationID"] != identity)):
+            raise RuntimeError("Scanner failed during startup")
+        identity = values["InvocationID"]
+        time.sleep(1)
+    if active(SCANNER) != "active" or active(SYNC) != "active":
+        raise RuntimeError("Scanner or file transfer service failed")
+
+
+def installed_files():
+    for name in ("filmkorn-create-ramdisk.sh", "mount-largest-usb.sh", "filmkorn-sleep.sh",
+                 "filmkorn-wake.sh", "filmkorn-otp", "filmkorn-otp-revoke.sh", "filmkorn-otp-schedule.sh"):
+        yield Path("/usr/local/sbin") / name
+    for name in (SCANNER, SYNC, "filmkorn-ramdisk.service", "filmkorn-sleep.service",
+                 "filmkorn-wake.service", "filmkorn-otp-schedule.service", "lsyncd.service",
+                 "filmkorn-wifi@.service", "usb-mount-largest@.service", "usb-umount@.service"):
+        yield UNIT / name
+        yield UNIT / "multi-user.target.wants" / name
+    yield UNIT / "ssh.service.d/filmkorn-otp.conf"
+    yield Path("/etc/udev/rules.d/99-usb-mount-largest.rules")
+    yield Path("/etc/polkit-1/rules.d/50-filmkorn-network-manager.rules")
+    yield Path("/etc/avahi/avahi-daemon.conf")
+    yield Path("/etc/avahi/services/filmkorn.service")
+
+
+def service_files(restore=False):
+    for path in installed_files():
+        saved = WORK / "files" / path.relative_to("/")
+        src, dest = (saved, path) if restore else (path, saved)
+        if os.path.lexists(src):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            run("cp", "-a", "--remove-destination", src, dest)
+        elif restore:
+            path.unlink(missing_ok=True)
+    if restore:
+        run("systemctl", "daemon-reload")
+        run("udevadm", "control", "--reload-rules")
+        run("systemctl", "try-restart", "avahi-daemon.service")
+        run("systemctl", "restart", SYNC)
+
+
+def wifi_state(unit):
+    # is-enabled prints disabled and masked with a nonzero exit status.
+    result = subprocess.run(["systemctl", "is-enabled", unit], text=True, stdout=subprocess.PIPE)
+    state = result.stdout.strip()
+    if not state and output("systemctl", "show", "--property=LoadState", "--value", unit) == "not-found":
+        return "not-found"
+    if state not in ("enabled", "disabled", "masked", "masked-runtime", "not-found"):
+        raise RuntimeError(f"Unknown service state for {unit}")
+    return state
+
+
+def save(state, stage):
+    print(f"Update stage: {stage}", flush=True)
+    state["stage"] = stage
+    temp = WORK / "status.tmp"
+    with temp.open("w") as file:
+        json.dump(state, file)
+        file.flush()
+        os.fsync(file.fileno())
+    temp.replace(WORK / "status.json")
+
+
+def mask_wifi(state):
+    for unit in WIFI:
+        enabled = wifi_state(unit)
+        if enabled not in ("enabled", "disabled"):
+            continue
+        state["wifi"][unit] = (enabled, active(unit))
+        save(state, "mask " + unit)
+        run("systemctl", "disable", "--now", unit)
+        run("systemctl", "mask", "--runtime", unit)
+
+
+def restore_wifi(state, rollback=False):
+    for unit, (enabled, status) in state["wifi"].items():
+        # Only units that were initially unmasked appear here. Restrict
+        # cleanup to /run even if a persistent mask has since been added.
+        if wifi_state(unit) in ("masked", "masked-runtime"):
+            run("systemctl", "unmask", "--runtime", unit)
+        if rollback:
+            if enabled == "enabled":
+                run("systemctl", "enable", unit)
+            if status == "active":
+                run("systemctl", "start", unit)
+        if wifi_state(unit) != (enabled if rollback else "disabled"):
+            raise RuntimeError(f"Cannot restore {unit}")
+
+
+def rollback(state):
+    save(state, "rollback")
+    if state.get("starting"):
+        stop()
+    elif active(SCANNER) != "inactive":
+        if not state.get("checkout") and active(SCANNER) == "active":
+            return  # Failed stop. Nothing has been installed.
+        raise RuntimeError("Cannot confirm scanner shutdown")
+    if state.get("checkout"):
+        if git("rev-parse", "HEAD") != state["previous"] or state.get("branch"):
+            git("checkout", "--no-overwrite-ignore", state["branch"] or state["previous"])
+        if git("rev-parse", "HEAD") != state["previous"]:
+            raise RuntimeError("Could not restore the previous checkout")
+        clean()
+    if state.get("tag_changed"):
+        ref = "refs/tags/" + state["tag"]
+        if state["old_tag"]:
+            git("update-ref", ref, state["old_tag"], state["new_tag"])
+        else:
+            git("update-ref", "-d", ref, state["new_tag"])
+    if state.get("installing"):
+        service_files(restore=True)
+    if state.get("programming"):
+        run(*FIRMWARE)
+    start()
+
+
+def install(state):
+    save(state, "stop")
+    stop()
+    verify_storage()
+    clean()
+    if git("rev-parse", "HEAD") != state["previous"]:
+        raise RuntimeError("The checkout changed during admission")
+    state["checkout"] = True
+    save(state, "checkout")
+    git("checkout", "--detach", "--no-overwrite-ignore", state["revision"])
+    if git("rev-parse", "HEAD") != state["revision"]:
+        raise RuntimeError("The installed revision does not match the confirmed release")
+    if state["new_tag"] != state["old_tag"]:
+        git("update-ref", "refs/tags/" + state["tag"], state["new_tag"], state["old_tag"])
+        state["tag_changed"] = True
+    save(state, "preflight")
+    run("bash", HOOKS / "preflight.sh", "--managed", pass_fds=(9,))
+    mask_wifi(state)
+    verify_storage()
+    if active(SCANNER) != "inactive":
+        raise RuntimeError("Scanner restarted before programming")
+    state["programming"] = True
+    save(state, "controller")
+    run(*FIRMWARE)
+    save(state, "postflight")
+    run("bash", HOOKS / "postflight.sh", "--managed", pass_fds=(9,))
+    restore_wifi(state)
+    state["installing"] = True
+    save(state, "services")
+    run("bash", "raspi/systemd/install_services.sh", pass_fds=(9,))
+    verify_storage()
+    state["starting"] = True
+    save(state, "startup")
+    start()
+    save(state, "complete")
+
+
+def update(tag, revision):
+    verify_storage()
+    if WORK.exists():
+        raise RuntimeError(f"An interrupted update needs recovery. Check {WORK}")
+    clean()
+    previous = git("rev-parse", "--verify", "HEAD")
+    branch = git("branch", "--show-current")
+    new_tag, old_tag = fetch(tag, revision)
+    if active(SCANNER) != "active":
+        raise RuntimeError("Scanner is not ready for update")
+    verify_storage()
+    WORK.mkdir(mode=0o700, parents=True)
+    state = dict(tag=tag, revision=revision, previous=previous, branch=branch,
+                 new_tag=new_tag, old_tag=old_tag, wifi={})
+    try:
+        save(state, "snapshot")
+        service_files()
+    except Exception:
+        shutil.rmtree(WORK)
+        raise
+    try:
+        install(state)
+    except Exception as exc:
+        state["failure"] = f'{state["stage"]}: {exc}'
+        errors = []
+        for fn in (lambda: restore_wifi(state, rollback=True), lambda: rollback(state)):
+            try:
+                fn()
+            except Exception as error:
+                errors.append(str(error))
+        if errors:
+            state["errors"] = errors
+            save(state, "recovery required")
+            raise RuntimeError(f"Recovery required. Check {WORK}. {errors}") from exc
+        save(state, "rolled back")
+        shutil.rmtree(WORK)
+        raise
+    shutil.rmtree(WORK)
+
+
+def interrupt(signum, frame):
+    signal.signal(signum, signal.SIG_IGN)
+    raise InterruptedError("Update interrupted")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGINT, interrupt)
+    update(*sys.argv[1:])

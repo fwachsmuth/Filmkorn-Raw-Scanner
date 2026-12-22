@@ -1,0 +1,234 @@
+"""Run full OTA transitions against two local Git repositories and a simulated Pi."""
+
+from contextlib import ExitStack
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch, MagicMock
+
+from test_capture import scanner
+
+spec = importlib.util.spec_from_file_location(
+    "ota", Path(__file__).resolve().parents[1] / "ota-updating/install.py")
+ota = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ota)
+
+
+class Upgrade(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.repo = root / "repo"
+        self.origin = root / "origin"
+        self.origin.mkdir()
+        self.tag = "v1.3.0"
+        self.git("init", "-b", "scanner", origin=True)
+        for key, value in (("user.name", "Operator"), ("user.email", "test@example.org"),
+                           ("commit.gpgsign", "false"), ("tag.gpgsign", "false")):
+            self.git("config", key, value, origin=True)
+        (self.origin / "raspi/systemd").mkdir(parents=True)
+        (self.origin / "raspi/controller_firmware.py").touch()
+        (self.origin / "raspi/systemd/storage-guard.sh").touch()
+        (self.origin / "raspi/systemd" / ota.SCANNER).write_text("Type=notify\n")
+        self.before = self.commit("previous")
+        self.git("clone", "-q", ".", str(self.repo), origin=True)
+        self.after = self.commit("target")
+        self.git("tag", "-a", self.tag, "-m", "annotated", origin=True)
+        self.service = root / "services/old.service"
+        self.service.parent.mkdir()
+        self.service.write_text("before")
+        self.extra = root / "services/new.service"
+        self.services = {ota.SCANNER: "active", ota.SYNC: "active",
+                         ota.WIFI[0]: "active", ota.WIFI[1]: "inactive"}
+        self.wifi = dict(zip(ota.WIFI, ("enabled", "disabled")))
+        self.firmware = self.before
+        self.actions = []
+        self.failures = set()
+        self.pending = False
+        self.health_reads = 0
+        self.running = dict(ActiveState="active", Type="notify", NRestarts="0", InvocationID="new")
+        stack.enter_context(patch.multiple(
+            ota, WORK=root / "recovery", git=self.git, run=self.run_command,
+            output=self.output, installed_files=lambda: [self.service, self.extra],
+            verify_storage=self.storage, wifi_state=self.wifi.get))
+        stack.enter_context(patch.object(ota.time, "sleep"))
+        self.log = stack.enter_context(patch("sys.stdout", new_callable=io.StringIO))
+
+    def git(self, *args, origin=False):
+        if "fetch" in args:
+            self.step("fetch")
+        if "checkout" in args:
+            self.step("checkout" if "--detach" in args else "revert")
+        repo = self.origin if origin else self.repo
+        return subprocess.run(["git", *args], text=True, capture_output=True,
+                              cwd=repo, check=True).stdout.strip()
+
+    def commit(self, label):
+        (self.origin / "version").write_text(label)
+        self.git("add", ".", origin=True)
+        self.git("commit", "-m", label, origin=True)
+        return self.git("rev-parse", "HEAD", origin=True)
+
+    def storage(self):
+        self.step("storage")
+        if self.pending:
+            raise ValueError("Frames waiting")
+
+    def step(self, name):
+        self.actions.append(name)
+        if name in self.failures:
+            self.failures.remove(name)
+            raise RuntimeError(name)
+
+    def run_command(self, command, *args, **kwargs):
+        if command == "cp":
+            shutil.copyfile(args[-2], args[-1])
+        elif command == "bash":
+            self.assertEqual(kwargs["pass_fds"], (9,))
+            name = Path(args[0]).stem
+            if name == "install_services":
+                self.service.write_text("after")
+                self.extra.touch()
+            self.step(name)
+        elif command == "python3":
+            self.firmware = self.git("rev-parse", "HEAD")
+            self.step("flash" if self.firmware == self.after else "restore firmware")
+        elif command == "systemctl":
+            action, unit = args[0], args[-1]
+            if unit in ota.WIFI:
+                if action == "disable":
+                    self.wifi[unit] = "disabled"
+                    self.services[unit] = "inactive"
+                elif action == "enable":
+                    self.wifi[unit] = "enabled"
+                elif action in ("mask", "unmask"):
+                    self.assertIn("--runtime", args)
+                    self.wifi[unit] = "masked-runtime" if action == "mask" else "disabled"
+                elif action == "start":
+                    self.services[unit] = "active"
+                self.step(action + " " + unit)
+            elif unit == ota.SCANNER:
+                self.step(action)
+                self.services[unit] = "inactive" if action == "stop" else "active"
+            else:
+                self.step(action)
+        elif command == "udevadm":
+            self.step("reload")
+        else:
+            raise AssertionError(command)
+
+    def output(self, command, *args):
+        self.assertEqual(command, "systemctl")
+        if "--value" in args:
+            return self.services[args[-1]]
+        self.health_reads += 1
+        if self.health_reads == 4 and "delayed" in self.failures:
+            self.actions.append("delayed")
+            return "Type=notify\nActiveState=active\nInvocationID=changed\nNRestarts=1"
+        return "\n".join(f"{key}={value}" for key, value in self.running.items())
+
+    def assert_restored(self):
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.before)
+        self.assertEqual(self.git("branch", "--show-current"), "scanner")
+        self.assertEqual(self.firmware, self.before)
+        self.assertEqual(self.service.read_text(), "before")
+        self.assertFalse(self.extra.exists())
+        self.assertEqual(self.services[ota.SCANNER], "active")
+        self.assertEqual(self.wifi, dict(zip(ota.WIFI, ("enabled", "disabled"))))
+        self.assertEqual(self.services[ota.WIFI[0]], "active")
+        self.assertFalse(ota.WORK.exists())
+
+    def test_choice_reaches_verified_checkout(self):
+        with patch.multiple(scanner, create=True, repo_root=self.repo, _has_dev_keys=lambda: False,
+                            update_process=None, update_in_progress=False, update_mode=True,
+                            update_choice=None, update_confirmation_mode=False, update_session=None,
+                            update_deadline=None, shutting_down=False, sleep_mode=False,
+                            state=MagicMock(scanning=False, draining=False),
+                            update_selected=0, update_tags=(), update_confirmation_selected=0,
+                            _show_update_selection=MagicMock(), show_update_screen=MagicMock(),
+                            _update_ready=lambda: True):
+            scanner.update_tags = scanner._list_tags(remote=True)
+            scanner._update_confirm()
+            scanner._update_next()
+            scanner._update_confirm()
+            with patch.object(scanner.subprocess, "Popen") as launch, \
+                    patch.object(scanner.time, "monotonic", return_value=scanner.update_deadline):
+                scanner._poll_update()
+            release = launch.call_args.args[0][-2:]
+            self.assertEqual(release, [self.tag, self.after])
+            ota.update(*release)
+            self.assertEqual(scanner._list_tags()[0], scanner.Release(*release))
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.after)
+        self.assertEqual(self.firmware, self.after)
+        self.assertEqual(self.service.read_text(), "after")
+        self.assertEqual(self.health_reads, 6)
+        self.assertEqual(set(self.wifi.values()), {"disabled"})
+        self.assertFalse(ota.WORK.exists())
+
+    def test_moved_deleted_dirty_and_pending_refused_before_stop(self):
+        self.git("tag", "-f", self.tag, self.before, origin=True)
+        with self.assertRaises(RuntimeError):
+            ota.update(self.tag, self.after)
+        self.git("tag", "-d", self.tag, origin=True)
+        with self.assertRaises(subprocess.CalledProcessError):
+            ota.update(self.tag, self.after)
+        (self.repo / "version").write_text("keep")
+        with self.assertRaises(RuntimeError):
+            ota.update(self.tag, self.after)
+        self.pending = True
+        with self.assertRaises(ValueError):
+            ota.update(self.tag, self.after)
+        self.assertEqual((self.repo / "version").read_text(), "keep")
+        self.assertNotIn("stop", self.actions)
+        self.assert_restored()
+
+    def test_failures_restore_matching_software_services_and_firmware(self):
+        cases = {"fetch": "stop", "stop": "checkout", "checkout": "preflight",
+                 "preflight": "flash", "flash": "postflight", "postflight": "install_services",
+                 "install_services": "delayed", "start": "delayed", "delayed": "complete"}
+        for failure, forbidden in cases.items():
+            with self.subTest(failure=failure):
+                self.actions.clear()
+                self.health_reads = 0
+                self.failures = {failure}
+                with self.assertRaisesRegex(RuntimeError, failure if failure != "delayed" else "startup"):
+                    ota.update(self.tag, self.after)
+                self.assertIn(failure, self.actions)
+                self.assertNotIn(forbidden, self.actions)
+                self.assert_restored()
+
+    def test_failed_restore_leaves_persistent_recovery_record_and_stops(self):
+        self.failures = {"install_services", "revert"}
+        with self.assertRaisesRegex(RuntimeError, "Recovery required"):
+            ota.update(self.tag, self.after)
+        record = json.loads((ota.WORK / "status.json").read_text())
+        self.assertEqual(record["stage"], "recovery required")
+        self.assertIn("services", record["failure"])
+        self.assertEqual(record["previous"], self.before)
+        self.assertNotIn("start", self.actions)
+        with self.assertRaisesRegex(RuntimeError, "recovery"):
+            ota.update(self.tag, self.after)
+
+    def test_preexisting_masks_and_absent_services_are_untouched(self):
+        self.wifi.update(zip(ota.WIFI, ("masked", "not-found")))
+        ota.update(self.tag, self.after)
+        self.assertFalse(any(action.startswith(("unmask", "disable", "mask")) for action in self.actions))
+
+
+class ServiceStates(unittest.TestCase):
+    def test_disabled_and_masked_are_valid_even_with_nonzero_exit(self):
+        with patch.object(ota.subprocess, "run") as call:
+            for value in ("disabled", "masked", "not-found"):
+                call.return_value = subprocess.CompletedProcess("is-enabled", 1, value + "\n")
+                self.assertEqual(ota.wifi_state("hostapd"), value)
+            call.return_value = subprocess.CompletedProcess("is-enabled", 1, "")
+            with patch.object(ota, "output", return_value="not-found"):
+                self.assertEqual(ota.wifi_state("hostapd"), "not-found")
+            with patch.object(ota, "output", return_value="error"), self.assertRaises(RuntimeError):
+                ota.wifi_state("hostapd")

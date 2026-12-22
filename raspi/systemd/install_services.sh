@@ -69,7 +69,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable "${SERVICE_NAME}"
 
 # Restart if already running
-sudo systemctl try-restart "${SERVICE_NAME}" || true
+sudo systemctl try-restart "${SERVICE_NAME}"
 
 echo
 echo "${SERVICE_NAME} installed and restarted (if it was running)"

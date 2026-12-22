@@ -120,9 +120,13 @@ If the folder or a frame conflicts, the scanner stops and keeps pending frames i
 
 ### Updates and manual service installation
 
-The scanner checks the transfer queue at confirmation and again after the five-second warning. If files are pending, wait for the transfer to finish and confirm the update again.
+The confirmation screen shows the tag and commit. Back cancels the five-second warning. The scanner checks the transfer queue at confirmation and again before launch. The installer holds the exclusive scan lock, verifies the fetched commit and refuses local changes. It stops the scanner before checkout. The RAM disk stays mounted.
 
-The updater takes the exclusive scan lock and checks the RAM disk before stopping the scanner. It holds the lock through checkout, flashing, installation and rollback. Older updaters first run the new check in `preflight.sh`, after checkout and before flashing. The service installer starts and verifies the RAM disk before restarting other services. An existing mount stays in place.
+The programmer reads the connected ATmega328P at each startup. Before a chip erase it saves EEPROM under `/var/lib/filmkorn/controller`, programs EESAVE if needed and reads back the fuse. A failed read or changed EEPROM stops startup. Keep `pending.eep` if recovery is needed.
+
+An update succeeds once the scanner confirms its controller settings and both scanner and transfer services stay up. On failure the installer restores the previous checkout, firmware and installed service files. If recovery fails, inspect `/var/lib/filmkorn/update/status.json` and the saved files alongside it before another update.
+
+Older updaters first run the new checks in `preflight.sh`, after checkout and before flashing. That hook checks for a stopped scanner, pending files and EEPROM protection. The older installer still controls rollback. The new installer refuses downgrades that lack the storage checks or cannot confirm startup.
 
 ---
 

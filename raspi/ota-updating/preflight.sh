@@ -20,6 +20,10 @@ log "preflight: starting"
 # An older updater runs this hook from the new checkout before flashing.
 source "$(dirname "${BASH_SOURCE[0]}")/../systemd/storage-guard.sh"
 storage_guard update
+if [[ $(systemctl show --property=ActiveState --value filmkorn-scanner.service) != inactive ]]; then
+    echo "The scanner must stop before updating." >&2
+    exit 1
+fi
 
 # --- WiFi Captive Portal Dependencies ---
 # Install packages required for the WiFi setup captive portal feature
@@ -53,28 +57,19 @@ else
     log "preflight: WiFi portal packages already installed"
 fi
 
-# Disable hostapd and dnsmasq by default - we start them on-demand from the portal
-# These services should not run automatically at boot
-for svc in hostapd dnsmasq; do
-    svc_state=$(systemctl is-enabled "$svc" 2>/dev/null || echo "unknown")
-    case "$svc_state" in
-        enabled)
-            log "preflight: disabling and masking $svc (started on-demand by portal)"
-            systemctl disable --now "$svc" 2>/dev/null || true
-            systemctl mask "$svc" 2>/dev/null || true
-            ;;
-        disabled)
-            # Disabled but not masked - mask it
-            log "preflight: masking $svc (already disabled)"
-            systemctl mask "$svc" 2>/dev/null || true
-            ;;
-        masked)
-            # Already masked, nothing to do
-            ;;
-        *)
-            # Unknown state or service doesn't exist yet
-            ;;
-    esac
-done
+# A legacy updater supplies no arguments and does its own unconditional
+# chip erase. Leave no temporary masks for that updater to clean up.
+if [[ ${1:-} != --managed ]]; then
+    for svc in hostapd dnsmasq; do
+        state=$(systemctl is-enabled "$svc") || :
+        case "$state" in
+            enabled|disabled) systemctl disable --now "$svc" ;;
+            masked|masked-runtime|not-found) ;;
+            *) echo "Cannot check $svc" >&2; exit 1 ;;
+        esac
+    done
+    storage_guard update
+    python3 -B raspi/controller_firmware.py --power-on --prepare
+fi
 
 log "preflight: completed"
