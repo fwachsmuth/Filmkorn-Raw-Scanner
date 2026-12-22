@@ -2,6 +2,7 @@
 """Raspi-side Scan Control Glue communicating between Raspi, Arduino and the Raspi HQ Cam"""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from time import sleep
 from typing import NamedTuple, Optional
 import argparse
@@ -591,6 +592,7 @@ class State:
         self.token = None
         self.needs_setup = False
         self.startup_confirmed = False
+        self.wake_deadline = None
         self.panel = None
         self.displayed_panel = None
         self.setup_request = None
@@ -1327,6 +1329,27 @@ def _build_update_overlay(lines, footer_left=None, footer_right=None, button_lab
     rgba[..., 3] = 255
     return rgba
 
+
+@lru_cache(maxsize=3)
+def _menu_font(size, symbols=False):
+    name = "noto/NotoSansSymbols2-Regular.ttf" if symbols else "dejavu/DejaVuSans.ttf"
+    try:
+        return ImageFont.truetype("/usr/share/fonts/truetype/" + name, size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+@lru_cache(maxsize=256)
+def _menu_glyph(ch):
+    # Reuse the same mask on both sides of the highlight. Never cache a menu page.
+    font = _menu_font(28, ch in "⏪⏩⏺⏹")
+    left, top, right, bottom = font.getbbox(ch)
+    mask = Image.new("L", (right - left, bottom - top))
+    if mask.width and mask.height:
+        ImageDraw.Draw(mask).text((-left, -top), ch, font=font, fill=255)
+    return left, top, mask
+
+
 def _build_menu_overlay(lines, button_labels=None, scroll_offset=0, highlighted_line=None):
     """Build a left-aligned menu overlay with optional button labels at the bottom.
     
@@ -1338,43 +1361,14 @@ def _build_menu_overlay(lines, button_labels=None, scroll_offset=0, highlighted_
         return None
     base = Image.new("RGBA", preview_size, (0, 0, 0, 255))
     draw = ImageDraw.Draw(base)
-    try:
-        symbol_font = ImageFont.truetype("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf", 28)
-    except OSError:
-        symbol_font = ImageFont.load_default()
-    try:
-        text_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 28)
-    except OSError:
-        text_font = ImageFont.load_default()
-    try:
-        label_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
-    except OSError:
-        label_font = ImageFont.load_default()
-    symbol_chars = {"\u23ea", "\u23e9", "\u23fa", "\u23f9"}
-
-    def _measure_mixed(text: str):
-        width = 0
-        height = 0
-        for ch in text:
-            font = symbol_font if ch in symbol_chars else text_font
-            if hasattr(draw, "textbbox"):
-                bbox = draw.textbbox((0, 0), ch, font=font)
-                w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
-            else:
-                w, h = draw.textsize(ch, font=font)
-            width += w
-            height = max(height, h)
-        return width, height
+    label_font = _menu_font(24)
 
     def _draw_mixed(text: str, x: int, y: int, fill=(255, 255, 255, 255)):
         for ch in text:
-            font = symbol_font if ch in symbol_chars else text_font
-            draw.text((x, y), ch, font=font, fill=fill)
-            if hasattr(draw, "textbbox"):
-                bbox = draw.textbbox((0, 0), ch, font=font)
-                x += bbox[2] - bbox[0]
-            else:
-                x += draw.textsize(ch, font=font)[0]
+            left, top, mask = _menu_glyph(ch)
+            if mask.width and mask.height:
+                draw.bitmap((x + left, y + top), mask, fill=fill)
+            x += mask.width
 
     # Get logo height to avoid overlapping
     logo_height = _get_logo_height()
@@ -1390,14 +1384,9 @@ def _build_menu_overlay(lines, button_labels=None, scroll_offset=0, highlighted_
         else:
             button_area_height = draw.textsize("Test", font=label_font)[1] + 20
 
-    # Calculate metrics for all lines
-    metrics = []
-    for line in lines:
-        line_w, line_h = _measure_mixed(line)
-        metrics.append((line, line_w, line_h))
-    
+    metrics = [(line, max((_menu_glyph(ch)[2].height for ch in line), default=0)) for line in lines]
     spacing = 20
-    total_height = sum(h for _, _, h in metrics) + spacing * (len(metrics) - 1)
+    total_height = sum(h for _, h in metrics) + spacing * (len(metrics) - 1)
 
     # Calculate available height: screen - logo - button labels
     available_height = preview_size[1] - logo_height - logo_margin - button_area_height
@@ -1432,8 +1421,7 @@ def _build_menu_overlay(lines, button_labels=None, scroll_offset=0, highlighted_
     # Draw visible lines starting below logo
     y = start_y
     left_margin = 20  # Left margin for menu alignment
-    for render_idx, metric in enumerate(visible_metrics):
-        line, h = metric[0], metric[2]
+    for render_idx, (line, h) in enumerate(visible_metrics):
         # Only draw if it fits in available space
         if y + h <= preview_size[1] - button_area_height:
             abs_line_idx = scroll_offset + render_idx
@@ -3190,6 +3178,8 @@ def _exit_sleep_mode():
         logging.exception("Cannot power the controller")
         display.screen(mode="Asleep")
         return
+    # Give the AVR bootloader the same startup window as after programming.
+    state.wake_deadline = time.monotonic() + 2.0
     if not no_camera and camera is not None:
         if preview_started:
             try:
@@ -3831,7 +3821,7 @@ class TransportStatus(NamedTuple):
     empty_gate = property(lambda self: bool(self.flags & 128))
 
 
-def _read_transport_status(*, attempts=3):
+def _read_transport_status(*, attempts=3, quiet=False):
     reg = Command.TRANSPORT_STATUS.value
     for _ in range(attempts):
         try:
@@ -3840,7 +3830,8 @@ def _read_transport_status(*, attempts=3):
                 return TransportStatus(*struct.unpack("<BBBIHH", bytes(data[1:-1])))
         except OSError:
             pass
-    logging.error("No valid controller status")
+    if not quiet:
+        logging.error("No valid controller status")
     return None
 
 
@@ -3978,9 +3969,15 @@ def _configure_controller():
     if globals().get("arduino") is None or globals().get("arduino_i2c_address") is None:
         show_screen("controller-error")
         return
+    if state.wake_deadline is not None and time.monotonic() < state.wake_deadline:
+        status = _read_transport_status(attempts=1, quiet=True)
+        if not status:
+            return
+    else:
+        status = _read_transport_status()
+    state.wake_deadline = None
     duty = _load_motor_calib()
     mode = FILMEND_OPTIONS[filmend_stored_idx][1]
-    status = _read_transport_status()
     if status and (status.scanning or status.stopping):
         # A restarted service must never inherit an unknown roll.
         _end_transport(Command.ABORT_SCAN, status.token)
@@ -5940,7 +5937,11 @@ class ServiceCycle:
         if shutting_down:
             _start_shutdown_timer()
             return False
-        time.sleep(0.01 if state.scanning else 0.1) # less i2c collisions
+        # The controller waits for HDMI acknowledgement before accepting a submenu key.
+        if state.scanning:
+            time.sleep(0.01)
+        else:
+            time.sleep(0.02 if _menu_active() else 0.1)
         return True
 
 

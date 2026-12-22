@@ -241,6 +241,39 @@ class Buttons(ControllerFixture):
         self.press("stop")
         self.idle()
 
+    def test_highlight_reuses_glyphs_without_changing_published_pixels(self):
+        self.patch(pi, _get_logo_height=lambda: 0, _stamp_logo=lambda image: image)
+        labels = ["English", "Deutsch"]
+        first = pi._build_menu_overlay(labels, highlighted_line=0)
+        published = first.copy()
+        with patch.object(pi.ImageDraw.ImageDraw, "text", side_effect=AssertionError("Rebuilt a glyph")):
+            second = pi._build_menu_overlay(labels, highlighted_line=1)
+            restored = pi._build_menu_overlay(labels, highlighted_line=0)
+        self.assertFalse(np.array_equal(first, second))
+        np.testing.assert_array_equal(first, published)
+        np.testing.assert_array_equal(restored, published)
+
+    def test_fast_settings_wait_for_each_displayed_selection(self):
+        self.settings()
+        service = pi.ServiceCycle()
+        self.patch(pi, _poll_sleep_button=lambda now: False, _check_usb_power_warning=MagicMock())
+        for key, page, row in (("down", pi.Page.MAIN, 1), ("up", pi.Page.MAIN, 0),
+                               ("ok", pi.Page.LOCALE, 0), ("down", pi.Page.LOCALE, 0),
+                               ("up", pi.Page.LOCALE, 0), ("back", pi.Page.MAIN, 0)):
+            pi.camera.set_overlay.reset_mock()
+            self.board.key(key)
+            self.assertTrue(service.step(.1))
+            self.assertLessEqual(pi.time.sleep.call_args.args[0], .025)
+            pi.camera.set_overlay.assert_called_once()
+            panel = pi._read_panel_status()
+            self.assertEqual((panel.page, panel.row, panel.event), (page, row, 0))
+            self.assertEqual(pi.state.displayed_panel, (page, row))
+            self.assertTrue(pi.display.controls.ready)
+        self.board.key("stop")
+        self.assertTrue(service.step(.1))
+        self.idle()
+        self.assertEqual(pi.time.sleep.call_args.args[0], .1)
+
     def test_two_arrows_before_poll(self):
         self.settings()
         self.board.key("down")
@@ -486,6 +519,48 @@ class Buttons(ControllerFixture):
         for _ in range(3):
             pi.loop()
         self.assertTrue(pi.display.controls.ready)
+
+    def test_wake_waits_for_controller_without_showing_an_error(self):
+        pi._enter_sleep_mode()
+        with patch.object(pi.time, "monotonic", return_value=10) as clock:
+            pi._exit_sleep_mode()
+            with patch.object(self.board, "read_i2c_block_data", side_effect=OSError()) as read, \
+                    self.assertNoLogs(level="ERROR"):
+                for t in (10.1, 10.5, 11.5):
+                    clock.return_value = t
+                    pi.loop()
+                    self.assertTrue(pi.state.needs_setup)
+                    self.assertIsNone(pi.state.panel)
+                    self.assertFalse(pi.display.controls.ready)
+                    self.assertNotEqual(pi.current_screen, "controller-error")
+                self.assertEqual(read.call_count, 3)
+            for _ in range(3):
+                pi.loop()
+            self.idle()
+            self.assertTrue(pi.display.controls.ready)
+
+    def test_wake_reports_missing_controller_and_bad_panel(self):
+        with patch.object(pi.time, "monotonic", return_value=10) as clock:
+            pi._enter_sleep_mode()
+            pi._exit_sleep_mode()
+            clock.return_value = 13
+            with patch.object(self.board, "read_i2c_block_data", side_effect=OSError()), \
+                    self.assertLogs(level="ERROR"):
+                pi.loop()
+            self.assertEqual(pi.current_screen, "controller-error")
+            self.assertFalse(pi.display.controls.ready)
+            self.assertTrue(pi.state.needs_setup)
+            for _ in range(3):
+                pi.loop()
+            self.assertTrue(pi.display.controls.ready)
+            pi._enter_sleep_mode()
+            pi._exit_sleep_mode()
+            self.board.bad_status = True
+            with self.assertLogs(level="ERROR"):
+                pi.loop()
+            self.assertEqual(pi.current_screen, "controller-error")
+            self.assertFalse(pi.display.controls.ready)
+            self.assertTrue(pi.state.needs_setup)
 
     def test_wake_orders_service_controller_camera(self):
         for failure in (None, 1, FileNotFoundError()):
