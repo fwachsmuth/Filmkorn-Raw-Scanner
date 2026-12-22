@@ -10,7 +10,8 @@ Conflicts=getty@tty1.service
 After=getty@tty1.service
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStartSec=180
 User=pi
 WorkingDirectory=/home/pi/Filmkorn-Raw-Scanner/raspi
 Environment=PYTHONUNBUFFERED=1

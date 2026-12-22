@@ -29,12 +29,16 @@ class Maintenance(unittest.TestCase):
         self.mount = stack.enter_context(patch.object(Path, "is_mount", return_value=True))
         self.run = stack.enter_context(patch.object(scanner.subprocess, "run"))
         self.run.return_value = MagicMock(stdout="tmpfs /\n", returncode=0)
-        self.timer = stack.enter_context(patch.object(scanner.threading, "Timer"))
+        self.clock = stack.enter_context(patch.object(scanner.time, "monotonic", return_value=1.0))
+        self.launch = stack.enter_context(patch.object(scanner.subprocess, "Popen"))
+        self.release = scanner.Release("v1.1.0", "1" * 40)
         self.screen = MagicMock()
         stack.enter_context(patch.multiple(
             scanner, create=True, state=MagicMock(scanning=False, draining=False), logs_in_progress=False,
-            menu_mode=False, update_mode=True, update_in_progress=False, update_timer=None,
-            update_tags=["vTest"], update_selected=0, update_confirmation_mode=True,
+            menu_mode=False, update_mode=True, update_in_progress=False, update_deadline=None,
+            update_process=None, update_session=None, update_choice=self.release, sleep_mode=False,
+            update_error=None, update_current_tag=None, unpair_in_progress=False,
+            update_tags=(self.release,), update_selected=0, update_confirmation_mode=True,
             update_confirmation_selected=1, shutting_down=False, show_update_screen=self.screen,
             clear_overlay=MagicMock(), show_ready_to_scan=MagicMock(),
             MCU_HEX_HASH_FILE=str(root / "hash")))
@@ -84,7 +88,7 @@ class Maintenance(unittest.TestCase):
                 guard.check()
             with self.assertLogs(level="ERROR"):
                 scanner._update_confirm()
-        self.timer.assert_not_called()
+        self.assertIsNone(scanner.update_deadline)
         self.screen.assert_called_once()
 
     def test_update_refused_without_automatic_retry(self):
@@ -92,7 +96,7 @@ class Maintenance(unittest.TestCase):
         with self.assertLogs(level="WARNING"):
             scanner._update_confirm()
         self.frame.unlink()
-        self.timer.assert_not_called()
+        self.assertIsNone(scanner.update_deadline)
         self.screen.assert_called_once()
         self.assertFalse(scanner.update_in_progress)
         self.assertEqual(self.cache.read_text(), "old")
@@ -102,41 +106,125 @@ class Maintenance(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_SH)
             with self.assertLogs(level="WARNING"):
                 scanner._update_confirm()
-            self.timer.assert_not_called()
+            self.assertIsNone(scanner.update_deadline)
             fcntl.flock(lock, fcntl.LOCK_EX)
             with self.assertRaises(BlockingIOError):
                 scanner._export_logs()
 
     def test_recheck_after_warning(self):
         scanner._update_confirm()
-        seconds, callback = self.timer.call_args.args
-        self.assertEqual(seconds, 5)
+        self.assertEqual(scanner.update_deadline, 6.0)
         self.frame.write_bytes(b"late")
+        self.clock.return_value = 6.0
         with self.assertLogs(level="WARNING"):
-            callback()
+            scanner._poll_update()
         self.assertFalse(scanner.update_in_progress)
-        self.assertFalse(any("systemd-run" in c.args[0] for c in self.run.call_args_list))
+        self.launch.assert_not_called()
         self.assertEqual(self.frame.read_bytes(), b"late")
 
-    def test_cancel_during_warning_invalidates_callback(self):
+    def test_cancel_during_warning(self):
         scanner._update_confirm()
-        callback = self.timer.call_args.args[1]
         scanner._update_cancel()
-        callback()
-        self.timer.return_value.cancel.assert_called_once()
+        self.clock.return_value = 6.0
+        scanner._poll_update()
+        self.assertIsNone(scanner.update_deadline)
         self.assertFalse(scanner.update_in_progress)
-        self.assertFalse(any("systemd-run" in c.args[0] for c in self.run.call_args_list))
+        self.launch.assert_not_called()
+
+    def test_sleep_shutdown_and_scan_prevent_handoff(self):
+        for owner, attr in ((scanner, "sleep_mode"), (scanner, "shutting_down"),
+                            (scanner.state, "scanning"), (scanner.state, "draining")):
+            self.clock.return_value = 1.0
+            scanner.update_choice = self.release
+            scanner.update_confirmation_mode = True
+            scanner._update_confirm()
+            with patch.object(owner, attr, True):
+                self.clock.return_value = 6.0
+                scanner._poll_update()
+            scanner._poll_update()
+            self.assertIsNone(scanner.update_deadline)
+            self.launch.assert_not_called()
 
     def test_privileged_refusal_releases_menu_and_preserves_cache(self):
         scanner._update_confirm()
-        self.run.return_value.returncode = 75
-        self.timer.call_args.args[1]()
-        args = self.run.call_args.args[0]
+        self.clock.return_value = 6.0
+        scanner._poll_update()
+        args = self.launch.call_args.args[0]
         self.assertIn("systemd-run", args)
         self.assertIn("--wait", args)
+        self.assertEqual(args[-2:], list(self.release))
+        self.assertTrue(scanner.update_in_progress)
+        self.launch.return_value.poll.return_value = 75
+        scanner._poll_update()
         self.assertFalse(scanner.update_in_progress)
         self.assertEqual(self.cache.read_text(), "old")
         self.screen.assert_called_with([scanner._("update.busy"), scanner._("update.retry")])
+
+    def test_local_launch_failure_releases_reservation(self):
+        self.launch.side_effect = OSError
+        scanner._update_confirm()
+        self.clock.return_value = 6.0
+        with self.assertLogs(level="ERROR"):
+            scanner._poll_update()
+        self.assertIsNone(scanner.update_deadline)
+        self.assertFalse(scanner.update_in_progress)
+
+    def visit(self, new):
+        with patch.object(scanner, "_list_tags", side_effect=[(self.release,), new]), \
+                patch.object(scanner, "_get_current_tag", return_value=None), \
+                patch.object(scanner.threading, "Thread") as thread, \
+                patch.object(scanner, "_show_update_selection"):
+            scanner._enter_update_mode()
+            scanner._update_confirm()
+            scanner._update_next()
+            thread.call_args.kwargs["target"]()
+            self.assertEqual(scanner.update_tags, (self.release,))
+            self.assertTrue(scanner.update_confirmation_mode)
+
+    def test_confirmation_keeps_revision_and_single_warning_deadline(self):
+        self.visit((self.release, scanner.Release("v1.2.0", "2" * 40)))
+        scanner._poll_update()
+        with patch.multiple(scanner, _build_menu_overlay=MagicMock(), preview_started=True,
+                            _apply_overlay_if_ready=MagicMock(), current_screen=None, pending_overlay=None), \
+                patch.object(scanner.threading, "Timer"):
+            scanner._show_update_selection()
+            lines = scanner._build_menu_overlay.call_args.args[0]
+            self.assertIn(self.release.tag, lines)
+            self.assertIn(self.release.revision[:12], lines)
+        scanner._update_confirm()
+        self.clock.return_value = 5
+        scanner._update_confirm()
+        scanner._poll_update()
+        self.launch.assert_not_called()
+        self.clock.return_value = 6
+        scanner._poll_update()
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[0][-2:], list(self.release))
+
+    def test_removed_changed_or_unavailable_tag_requires_another_choice(self):
+        for result in ((), (scanner.Release(self.release.tag, "3" * 40),), OSError()):
+            with self.subTest(result=result), patch.object(scanner, "_show_update_selection"):
+                self.visit(result)
+                scanner._poll_update()
+                self.assertFalse(scanner.update_confirmation_mode)
+                scanner._update_confirm()
+                self.assertIsNone(scanner.update_deadline)
+                self.launch.assert_not_called()
+
+    def test_completion_cannot_cross_sleep_or_another_visit(self):
+        with patch.object(scanner, "_show_update_selection") as draw:
+            self.visit(())
+            scanner.sleep_mode = True
+            scanner._poll_update()
+            scanner.sleep_mode = False
+            self.assertIsNone(scanner.update_session)
+            self.visit(())
+            old = scanner.update_session
+            self.visit((self.release,))
+            self.assertIsNot(old, scanner.update_session)
+            scanner._poll_update()
+            self.assertEqual(scanner.update_tags, (self.release,))
+            draw.assert_not_called()
 
 
 class ServiceInstallation(unittest.TestCase):

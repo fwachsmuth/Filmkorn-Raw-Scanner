@@ -12,6 +12,7 @@ import math
 import subprocess
 import sys
 import signal
+import socket
 import time
 import os
 import os.path
@@ -76,8 +77,6 @@ DISK_SPACE_ABORT_THRESHOLD = 30_000_000  # 30 MB
 FPS_AVG_WINDOW = 0  # 0 = all frames in scan, >0 = rolling window size
 USB_POWER_CHECK_INTERVAL_S = 30.0
 USB3_CHECK_INTERVAL_S = 5.0
-MCU_HEX_HASH_CACHE_ENABLED = True  # Enable/disable .mcu_hex_hash caching to skip verification
-
 SHUTTER_SPEED_RANGE = 300, 500_000  # 300µs to 0.5s. This defines the range of the exposure potentiometer
 EXPOSURE_VAL_FACTOR = math.log(SHUTTER_SPEED_RANGE[1] / SHUTTER_SPEED_RANGE[0]) / 1024
 EXPOSURE_LOCK_FILE = os.path.join(os.path.dirname(__file__), ".exposure_lock")
@@ -129,13 +128,22 @@ dmesg_since = None
 # OTA updates: only consider tags that start with this prefix (e.g. "v" for v0.9.2). Use "" to allow any semver tag.
 OTA_TAG_PREFIX = "v"
 
+
+class Release(NamedTuple):
+    tag: str
+    revision: str
+
+
 update_mode = False
-update_tags = []
+update_tags = ()
 update_selected = 0
 update_scroll_offset = 0
 update_current_tag = None
 update_in_progress = False
-update_timer = None
+update_session = None
+update_choice = None
+update_deadline = None
+update_process = None
 update_error = None
 update_confirmation_mode = False
 update_confirmation_selected = 0  # 0 = No, 1 = Yes
@@ -224,18 +232,7 @@ _translations: dict = {}
 
 current_version_label = None
 mcu_flash_in_progress = False
-mcu_flash_checked = False
-mcu_flash_error = None
 MCU_FLASH_SCRIPT = os.path.join(repo_root, "scan-controller", "bootstrap", "flash-atmega328.sh")
-MCU_HEX_PATH = os.path.join(
-    repo_root,
-    "scan-controller",
-    "build",
-    "arduino.avr.pro",
-    "scan-controller.ino.with_bootloader.hex",
-)
-MCU_AVRDUDE = "/usr/local/bin/avrdude"
-MCU_AVRDUDE_CONF = os.path.join(repo_root, "scan-controller", "avrdude_gpio.conf")
 MCU_HEX_HASH_FILE = os.path.join(os.path.dirname(__file__), ".mcu_hex_hash")
 
 # EEPROM dotfile backup layout (ATmega328P, 1024 bytes total)
@@ -660,7 +657,8 @@ class State:
             if _end_transport(Command.SCAN_REJECTED, status.token):
                 _recover_stale_menu()
             return
-        if shutting_down or power_warning_active or not _target_lock.acquire(blocking=False):
+        if (shutting_down or power_warning_active or update_deadline or update_in_progress
+                or not _target_lock.acquire(blocking=False)):
             _end_transport(Command.SCAN_REJECTED, status.token)
             return
         self.token = status.token
@@ -1472,11 +1470,12 @@ def show_update_screen(lines, footer_left=None, footer_right=None, button_labels
     if pending_overlay is not None:
         threading.Timer(0.2, _apply_overlay_if_ready).start()
 
-def _git(*args):
+def _git(*args, timeout=None):
     logging.info("update: git %s", " ".join(args))
     return subprocess.run(
         ["git", *args],
         cwd=repo_root,
+        timeout=timeout,
         capture_output=True,
         text=True,
         check=False,
@@ -1492,49 +1491,6 @@ def _get_version_label() -> Optional[str]:
         return None
     return sha_result.stdout.strip() or None
 
-def _fetch_tags() -> bool:
-    # Mirror update.sh: convert SSH remote to HTTPS so fetch works without SSH keys
-    # (SSH keys are stripped from distributed images for security)
-    url_result = _git("config", "--get", "remote.origin.url")
-    if url_result.returncode == 0:
-        remote_url = url_result.stdout.strip()
-        if remote_url.startswith("git@github.com:") and not _has_dev_keys():
-            https_url = "https://github.com/" + remote_url[len("git@github.com:"):]
-            logging.info("update: switching origin to HTTPS (%s)", https_url)
-            _git("remote", "set-url", "origin", https_url)
-    result = _git("fetch", "--tags", "--prune", "--force")
-    if result.returncode != 0:
-        logging.error(
-            "update: git fetch failed (code=%s) stderr=%s",
-            result.returncode,
-            result.stderr.strip(),
-        )
-        return False
-    remote_tags = set()
-    remote_result = _git("ls-remote", "--tags", "origin")
-    if remote_result.returncode == 0:
-        for line in remote_result.stdout.splitlines():
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            ref = parts[1]
-            if ref.endswith("^{}"):
-                ref = ref[:-3]
-            if ref.startswith("refs/tags/"):
-                remote_tags.add(ref[len("refs/tags/"):])
-        local_result = _git("tag", "--list")
-        if local_result.returncode == 0:
-            local_tags = {line.strip() for line in local_result.stdout.splitlines() if line.strip()}
-            stale_tags = sorted(local_tags - remote_tags)
-            for tag in stale_tags:
-                logging.info("update: deleting stale local tag %s", tag)
-                _git("tag", "-d", tag)
-    else:
-        logging.info("update: ls-remote --tags failed: %s", remote_result.stderr.strip())
-    if result.stdout.strip():
-        logging.info("update: git fetch stdout=%s", result.stdout.strip())
-    return True
-
 def _has_dev_keys() -> bool:
     """Return True if ~/.ssh/id_filmkorn-scanner-dev_ed25519* keys are present."""
     ssh_dir = os.path.expanduser("~/.ssh")
@@ -1547,30 +1503,29 @@ def _has_dev_keys() -> bool:
         return False
 
 
-def _list_tags() -> list:
-    result = _git("tag", "--list", "--sort=v:refname")
-    if result.returncode != 0:
-        logging.error(
-            "update: git tag failed (code=%s) stderr=%s",
-            result.returncode,
-            result.stderr.strip(),
-        )
-        return []
-    tags = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    if OTA_TAG_PREFIX:
-        if _has_dev_keys():
-            # Dev keys present: also include bare X.Y.Z tags (no prefix)
-            bare_semver = re.compile(r"^\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$")
-            tags = [t for t in tags if t.startswith(OTA_TAG_PREFIX) or bare_semver.match(t)]
-            logging.info("update: dev keys found, including un-prefixed tags")
-        else:
-            tags = [t for t in tags if t.startswith(OTA_TAG_PREFIX)]
-    tag_pattern = re.compile(r"^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$")
-    filtered = [tag for tag in tags if tag_pattern.match(tag)]
-    logging.info("update: found %d tags, %d installable", len(tags), len(filtered))
-    if filtered:
-        logging.info("update: installable tags: %s", ", ".join(filtered))
-    return filtered
+def _list_tags(*, remote=False):
+    # Read the refs without changing the working scanner's tags or its origin.
+    dev = _has_dev_keys()
+    if remote:
+        url = _git("remote", "get-url", "origin").stdout.strip()
+        if url.startswith("git@github.com:") and not dev:
+            url = "https://github.com/" + url.split(":", 1)[1]
+        result = _git("ls-remote", "--sort=v:refname", "--tags", "--", url, timeout=30)
+    else:
+        result = _git("tag", "--list", "--sort=v:refname",
+                      "--format=%(objectname) %(refname)%0a%(*objectname) %(refname)^{}")
+    if result.returncode:
+        raise OSError(result.stderr.strip())
+    refs = {}
+    for line in result.stdout.splitlines():
+        # Prefer the peeled commit of an annotated tag.
+        match = re.fullmatch(r"([0-9a-f]{40})\s+refs/tags/(v?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9._-]+)?)(\^\{\})?", line)
+        if match:
+            revision, tag, peeled = match.groups()
+            if (tag.startswith(OTA_TAG_PREFIX) or dev) and (peeled or tag not in refs):
+                refs[tag] = revision
+    return tuple(Release(tag, sha) for tag, sha in refs.items())
+
 
 def _get_current_tag() -> Optional[str]:
     result = _git("describe", "--tags", "--exact-match")
@@ -1582,8 +1537,8 @@ def _get_current_tag() -> Optional[str]:
 
 def _show_update_selection():
     global current_screen, pending_overlay, overlay_ready, update_confirmation_mode, update_confirmation_selected, update_scroll_offset, preview_started
-    if update_confirmation_mode:
-        lines = [_("update.confirm-title"), "", ""]
+    if update_confirmation_mode and update_choice:
+        lines = [_("update.confirm-title"), update_choice.tag, update_choice.revision[:12]]
         lines.append(_("update.no"))
         lines.append(_("update.yes"))
         lines.append("")
@@ -1613,8 +1568,8 @@ def _show_update_selection():
         return
 
     lines = [_("update.title"), "", ""]
-    for tag in update_tags:
-        lines.append(tag)
+    for release in update_tags:
+        lines.append(release.tag)
     lines.append("")
     if update_current_tag:
         lines.append(_("update.current", tag=update_current_tag))
@@ -1648,61 +1603,82 @@ def _show_update_selection():
     if pending_overlay is not None:
         threading.Timer(0.2, _apply_overlay_if_ready).start()
 
+def _reset_update_selection():
+    global update_session, update_choice, update_deadline, update_confirmation_mode
+    update_session = update_choice = update_deadline = None
+    update_confirmation_mode = False
+
+
 def _enter_update_mode():
-    global update_mode, update_tags, update_selected, update_current_tag, update_error, update_confirmation_mode
-    logging.info("update: entering update mode")
+    global update_mode, update_tags, update_selected, update_current_tag, update_error, update_session
+    if update_in_progress or update_deadline or sleep_mode or shutting_down:
+        return
+    _reset_update_selection()
     update_mode = True
     update_error = None
-    update_confirmation_mode = False
-    
-    # Show menu immediately with cached tags (if any) for instant feedback
+    update_current_tag = None
+    update_tags = ()
     try:
-        update_tags = _list_tags()  # Get cached tags first
+        update_tags = _list_tags()
         update_current_tag = _get_current_tag()
-        if update_tags:
-            update_selected = len(update_tags) - 1
-        else:
-            update_selected = 0
-        _show_update_selection()  # Show menu immediately
-    except Exception as exc:
-        logging.exception("update: failed to show cached tags: %s", exc)
-        update_tags = []
-        update_selected = 0
-        update_current_tag = None
-        _show_update_selection()
-    
-    # Then fetch tags in background and update menu when done
-    def _fetch_and_update():
-        global update_tags, update_selected, update_current_tag, update_error
+    except OSError:
+        logging.exception("Cannot read local releases")
+    update_selected = max(0, len(update_tags) - 1)
+    _show_update_selection()
+
+    # Each visit owns its own mailbox. A late worker can only write to its own.
+    mailbox = update_session = deque()
+
+    def refresh():
         try:
-            if not _fetch_tags():
-                update_error = "Fetch failed"
-                update_tags = []
-                update_selected = 0
-                update_current_tag = None
+            mailbox.append(_list_tags(remote=True))
+        except (OSError, subprocess.SubprocessError):
+            logging.exception("Cannot refresh releases")
+            mailbox.append(None)
+
+    threading.Thread(target=refresh, daemon=True).start()
+
+
+def _poll_update():
+    global update_tags, update_selected, update_error, update_in_progress, update_process
+    if shutting_down or sleep_mode or (not update_mode and update_process is None):
+        _reset_update_selection()
+        return
+    if update_process is not None:
+        status = update_process.poll()
+        if status is not None:
+            # Successful installation stops this process. A surviving scanner
+            # must let the operator retry after a refused or failed launch.
+            update_process = None
+            update_in_progress = False
+            if status == 75:
+                show_update_screen([_("update.busy"), _("update.retry")])
             else:
-                update_tags = _list_tags()
-                update_current_tag = _get_current_tag()
-                if update_tags:
-                    update_selected = len(update_tags) - 1
-                else:
-                    update_selected = 0
-        except Exception as exc:
-            logging.exception("update: fetch failed: %s", exc)
-            update_error = "Unexpected error"
-            update_tags = []
-            update_selected = 0
-            update_current_tag = None
-        if update_mode and not update_timer and not update_in_progress:
+                logging.error("Update ended before scanner shutdown (%s)", status)
+                show_update_screen([_("update.failed"), _("update.could-not-start")])
+        return
+    if update_session:
+        releases = update_session.popleft()
+        previous = update_tags[update_selected] if update_tags else None
+        update_tags = releases or ()
+        update_selected = (update_tags.index(previous) if previous in update_tags
+                           else max(0, len(update_tags) - 1))
+        if releases is None:
+            update_error = _("update.could-not-start")
+        if update_choice and update_choice not in update_tags:
+            _reset_update_selection()
+        if not update_choice:
             _show_update_selection()
-    
-    # Start fetch in background thread
-    threading.Thread(target=_fetch_and_update, daemon=True).start()
+    if update_deadline is not None and time.monotonic() >= update_deadline:
+        choice = update_choice
+        _reset_update_selection()
+        if choice and choice in update_tags and _update_ready():
+            _start_update(choice)
+
 
 def _update_prev(_args=None):
     global update_selected, update_confirmation_mode, update_confirmation_selected
-    if not update_mode:
-        _show_update_selection()
+    if not update_mode or update_deadline or update_in_progress:
         return
     if update_confirmation_mode:
         # Navigate confirmation menu
@@ -1719,8 +1695,7 @@ def _update_prev(_args=None):
 
 def _update_next(_args=None):
     global update_selected, update_confirmation_mode, update_confirmation_selected
-    if not update_mode:
-        _show_update_selection()
+    if not update_mode or update_deadline or update_in_progress:
         return
     if update_confirmation_mode:
         # Navigate confirmation menu
@@ -1737,7 +1712,8 @@ def _update_next(_args=None):
 
 def _update_ready():
     try:
-        if state.scanning or state.draining or logs_in_progress:
+        if (state.scanning or state.draining or logs_in_progress or unpair_in_progress
+                or shutting_down or sleep_mode or not update_mode or update_in_progress):
             raise ValueError("Scanner busy")
         storage_guard.require_tmpfs()
         with manage.idle():
@@ -1751,108 +1727,63 @@ def _update_ready():
     return False
 
 
-def _start_update(tag: str):
-    global update_in_progress
-    if not _update_ready():
-        return
-    update_in_progress = True
-    logging.info("update: starting update to %s", tag)
-    show_update_screen([_("update.updating", tag=tag), _("update.please-wait")])
+def _start_update(choice):
+    global update_in_progress, update_process
+    logging.info("update: starting %s at %s", *choice)
+    show_update_screen([_("update.updating", tag=choice.tag), _("update.please-wait")])
     update_script = os.path.join(os.path.dirname(__file__), "ota-updating", "update.sh")
+    if shutting_down or sleep_mode or state.scanning or state.draining or not update_mode:
+        return
     try:
-        subprocess.run(
-            ["sudo", "systemctl", "reset-failed", "filmkorn-update.service"],
-            check=False,
-        )
-        # On success the updater stops this service. If it refuses the update,
-        # the timer thread can return control to the menu.
-        result = subprocess.run(
-            ["sudo", "systemd-run", "--unit=filmkorn-update", "--collect",
-             "--wait", "--no-ask-password", "/bin/bash", update_script, tag],
+        update_process = subprocess.Popen(
+            ["sudo", "-n", "systemd-run", "--unit=filmkorn-update", "--collect",
+             "--wait", "--no-ask-password", "/bin/bash", update_script, *choice],
             cwd=repo_root,
         )
-        if result.returncode:
-            update_in_progress = False
-            if result.returncode == 75:
-                show_update_screen([_("update.busy"), _("update.retry")])
-            else:
-                show_update_screen([_("update.failed"), _("update.could-not-start")])
-    except OSError as exc:
-        update_in_progress = False
-        logging.exception("update: failed to launch update script: %s", exc)
+        update_in_progress = True
+    except OSError:
+        logging.exception("Could not launch the updater")
         show_update_screen([_("update.failed"), _("update.could-not-start")])
 
 
-def _confirm_update_after_delay(tag: str):
-    global update_timer
-    if not _update_ready():
-        return
-    show_update_screen([_("update.warning1"), _("update.warning2")])
-
-    def _start():
-        global update_timer
-        if update_timer is not timer or not update_mode or shutting_down:
-            return
-        update_timer = None
-        clear_overlay()
-        _start_update(tag)
-
-    timer = threading.Timer(5.0, _start)
-    update_timer = timer
-    timer.start()
-
-
 def _update_confirm(_args=None):
-    global update_confirmation_mode, update_confirmation_selected
-    if not update_mode or update_timer or update_in_progress:
+    global update_choice, update_confirmation_mode, update_confirmation_selected, update_deadline
+    if not update_mode or update_deadline or update_in_progress or shutting_down or sleep_mode:
         return
     if update_confirmation_mode:
-        # In confirmation menu - handle Yes/No selection
-        if update_confirmation_selected == 1:  # Yes selected
-            selected = update_tags[update_selected]
-            logging.info("update: confirmed tag %s", selected)
-            update_confirmation_mode = False
-            _confirm_update_after_delay(selected)
-        else:  # No selected - go back to tag selection
-            logging.info("update: confirmation cancelled")
-            update_confirmation_mode = False
-            _show_update_selection()
-        return
-    if not update_tags:
-        _show_update_selection()
-        return
-    # Show confirmation menu
-    selected = update_tags[update_selected]
-    logging.info("update: show confirmation for tag %s", selected)
-    update_confirmation_mode = True
-    update_confirmation_selected = 0  # Default to "No"
+        update_confirmation_mode = False
+        if update_confirmation_selected == 1 and update_choice in update_tags:
+            if _update_ready():
+                update_deadline = time.monotonic() + 5.0
+                show_update_screen([_("update.warning1"), _("update.warning2")])
+                return
+            update_choice = None
+            return
+        update_choice = None
+    elif update_tags:
+        update_choice = update_tags[update_selected]
+        update_confirmation_mode = True
+        update_confirmation_selected = 0
     _show_update_selection()
 
+
 def _update_cancel(_args=None):
-    global update_mode, menu_mode, update_confirmation_mode, update_timer
+    global update_mode, update_choice, update_confirmation_mode
     if not update_mode or update_in_progress:
         return
-    if update_timer:
-        update_timer.cancel()
-        update_timer = None
     if update_confirmation_mode:
-        # Cancel confirmation - go back to tag selection
-        logging.info("update: confirmation cancelled")
         update_confirmation_mode = False
+        update_choice = None
         _show_update_selection()
         return
-    logging.info("update: canceled by user")
+    _reset_update_selection()
     update_mode = False
-    update_confirmation_mode = False
-    # Clear update screen first
     clear_overlay()
-    # If we came from menu, show menu (will be cleared if MENU_EXIT follows)
-    # If Arduino exits menu completely (STOP pressed), it will send CMD_MENU_EXIT
-    # next, which will call _exit_menu_mode() to clear menu_mode and hide menu
     if menu_mode:
         _show_menu_screen()
     else:
         show_ready_to_scan()
+
 
 # --- AWB Menu ---
 
@@ -2971,7 +2902,7 @@ def _menu_active():
 
 
 def _recover_stale_menu():
-    global menu_mode, remote_panel, update_mode, update_confirmation_mode, awb_mode, update_timer
+    global menu_mode, remote_panel, update_mode, awb_mode
     global target_mode, locale_mode, filmend_mode, unpair_mode, unpair_confirmation_mode, logs_mode
     global pairing_mode, pairing_exit_pending
     # Keep active jobs and mandatory destination selection on screen.
@@ -2980,13 +2911,11 @@ def _recover_stale_menu():
     if target_mode and target_validation_error:
         tell_arduino(Command.TARGET_REENTER)
         return
-    if update_timer:
-        update_timer.cancel()
-        update_timer = None
+    _reset_update_selection()
     logging.warning("Rejected scan after missed menu exit")
     menu_mode = False
     remote_panel = None
-    update_mode = update_confirmation_mode = False
+    update_mode = False
     unpair_mode = unpair_confirmation_mode = False
     awb_mode = locale_mode = filmend_mode = target_mode = logs_mode = False
     # A deferred PAIRING_EXIT would put the controller back in the main menu.
@@ -3560,9 +3489,11 @@ def _enter_sleep_mode():
     global sleep_mode, preview_started, camera_running, pairing_mode, current_screen, pairing_exit_pending
     global preview_zoom, raw_preview, shutter_speed
     global remote_panel, menu_mode
-    if state.scanning or logs_in_progress or _transfer_busy() or (state.target_probe and state.target_probe.is_alive()):
+    if (update_in_progress or state.scanning or logs_in_progress or _transfer_busy()
+            or (state.target_probe and state.target_probe.is_alive())):
         logging.info("Sleep deferred until file transfer finishes")
         return
+    _reset_update_selection()
     if remote_panel is not None:
         remote_panel = None
         current_screen = None
@@ -3658,7 +3589,7 @@ def _exit_sleep_mode():
         # If we were in the menu, restore the menu screen
         threading.Timer(0.5, _show_menu_screen).start()
     elif update_mode:
-        threading.Timer(0.5, _show_update_selection).start()
+        _show_update_selection()
     elif awb_mode:
         threading.Timer(0.5, _show_awb_selection).start()
     elif target_mode:
@@ -4832,128 +4763,36 @@ def _read_host_path() -> Optional[str]:
     except Exception:
         return None
 
-def _compute_hex_hash() -> str:
-    """Compute SHA256 hash of the MCU HEX file."""
-    import hashlib
-    sha256 = hashlib.sha256()
-    with open(MCU_HEX_PATH, "rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
-            sha256.update(chunk)
-    return sha256.hexdigest()
-
-def _get_stored_hex_hash() -> str:
-    """Get the stored hash of the last verified/flashed HEX file."""
-    if not MCU_HEX_HASH_CACHE_ENABLED:
-        return ""
-    if os.path.isfile(MCU_HEX_HASH_FILE):
-        try:
-            with open(MCU_HEX_HASH_FILE, "r") as f:
-                return f.read().strip()
-        except Exception:
-            pass
-    return ""
-
-def _save_hex_hash(hex_hash: str):
-    """Save the hash of the current HEX file."""
-    if not MCU_HEX_HASH_CACHE_ENABLED:
-        return
-    try:
-        with open(MCU_HEX_HASH_FILE, "w") as f:
-            f.write(hex_hash)
-    except Exception as e:
-        logging.warning("mcu: failed to save hex hash: %s", e)
-
-def _verify_mcu_firmware() -> bool:
-    global mcu_flash_checked, mcu_flash_error
-    if mcu_flash_checked:
-        return False
-    mcu_flash_checked = True
-    
-    if not os.path.isfile(MCU_HEX_PATH):
-        mcu_flash_error = f"missing hex: {MCU_HEX_PATH}"
-        logging.error("mcu: %s", mcu_flash_error)
-        return False
-    
-    # Check if HEX file has changed since last verification
-    current_hash = _compute_hex_hash()
-    stored_hash = _get_stored_hex_hash()
-    if current_hash == stored_hash:
-        logging.info("mcu: hex file unchanged (hash match), skipping avrdude verify")
-        return False
-    
-    logging.info("mcu: hex file changed, starting firmware verify")
-    if not os.path.isfile(MCU_AVRDUDE_CONF):
-        mcu_flash_error = f"missing avrdude config: {MCU_AVRDUDE_CONF}"
-        logging.error("mcu: %s", mcu_flash_error)
-        return False
-    if not os.path.isfile(MCU_AVRDUDE):
-        mcu_flash_error = f"missing avrdude: {MCU_AVRDUDE}"
-        logging.error("mcu: %s", mcu_flash_error)
-        return False
-    result = subprocess.run(
-        [
-            MCU_AVRDUDE,
-            "-C",
-            MCU_AVRDUDE_CONF,
-            "-p",
-            "atmega328p",
-            "-c",
-            "raspberry_pi_gpio",
-            "-P",
-            "gpiochip0",
-            "-U",
-            f"flash:v:{MCU_HEX_PATH}:i",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    if result.returncode == 0:
-        logging.info("mcu: firmware already matches expected hex")
-        _save_hex_hash(current_hash)  # Save hash on successful verify
-        sleep(2)  # avrdude resets the controller even on a successful verify.
-        return False
-    else:
-        logging.warning("mcu: firmware mismatch detected (code=%s)", result.returncode)
-        if result.stderr:
-            logging.info("mcu: verify stderr: %s", result.stderr.strip())
-        return True
-
-def _run_mcu_flash_if_needed():
-    global mcu_flash_in_progress, mcu_flash_error
-    if mcu_flash_in_progress:
-        return
-    if not os.path.isfile(MCU_FLASH_SCRIPT):
-        mcu_flash_error = f"missing flash script: {MCU_FLASH_SCRIPT}"
-        logging.error("mcu: %s", mcu_flash_error)
-        return
+def _ensure_controller_firmware():
+    global mcu_flash_in_progress
+    # Retire the old on-card cache. A replacement board can have different firmware.
+    Path(MCU_HEX_HASH_FILE).unlink(missing_ok=True)
+    command = ["bash", MCU_FLASH_SCRIPT]
     mcu_flash_in_progress = True
-    logging.info("mcu: flashing start")
-    show_screen("updating-ino")
-    result = subprocess.run(
-        ["bash", MCU_FLASH_SCRIPT],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    if result.stdout:
-        logging.info("mcu: flash stdout: %s", result.stdout.strip())
-    if result.stderr:
-        logging.info("mcu: flash stderr: %s", result.stderr.strip())
-    if result.returncode == 0:
-        logging.info("mcu: flashing completed")
-        # Save hash after successful flash
-        try:
-            _save_hex_hash(_compute_hex_hash())
-        except Exception as e:
-            logging.warning("mcu: failed to save hex hash after flash: %s", e)
-    else:
-        logging.error("mcu: flashing failed (code=%s)", result.returncode)
-    mcu_flash_in_progress = False
-    if last_status_screen:
-        show_screen(last_status_screen)
-    else:
-        show_ready_to_scan()
+    try:
+        result = subprocess.run([*command, "--check"])
+        if result.returncode == 3:  # A complete read found different firmware.
+            show_screen("updating-ino")
+            subprocess.run(command, check=True)
+        else:
+            result.check_returncode()
+        sleep(2)  # The programmer resets the controller even on a read.
+        if _read_transport_status() is None:
+            raise RuntimeError("The controller did not return a valid transport status")
+    finally:
+        mcu_flash_in_progress = False
+
+
+def _notify_ready():
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+        channel.sendto(b"READY=1", address)
+    os.environ.pop("NOTIFY_SOCKET")
+
 
 def _usb_checked():
     if not os.path.ismount("/mnt/usb"):
@@ -5462,7 +5301,7 @@ def shoot_raw(arg_bytes):
         status = _read_transport_status()
         if not status or not status.shooting or sequence != status.sequence:
             return
-        if (not state.continue_dir or shutting_down or power_warning_active
+        if (not state.continue_dir or shutting_down or power_warning_active or update_deadline or update_in_progress
                 or not state._prepare_roll_camera()):
             _end_transport(Command.ABORT_SCAN, status.token)
             return
@@ -5834,9 +5673,7 @@ def setup():
     arduino_i2c_address = 42 # This is the Arduino's i2c arduinoI2cAddress
 
     # The first EEPROM read needs checked replies, including on an upgrade.
-    if _verify_mcu_firmware():
-        _run_mcu_flash_if_needed()
-        sleep(2)  # Wait for the bootloader and the controller's startup delay.
+    _ensure_controller_firmware()
 
     # Restore any dotfiles missing from the filesystem from EEPROM backup,
     # then sync all currently present dotfiles back to EEPROM.
@@ -5973,6 +5810,8 @@ def loop():
         return
     if state.needs_setup:
         _configure_controller()
+        if not state.needs_setup:
+            _notify_ready()
         return
     _check_pairing_file_mtimes()
     poll_ssh_subprocess()
@@ -6115,7 +5954,7 @@ def loop():
             if command == Command.UPDATE_CANCEL:
                 _update_cancel(received[1:])
                 return
-            if update_timer or update_in_progress:
+            if update_deadline or update_in_progress:
                 return
             func = {
                 Command.UPDATE_PREV: _update_prev,
@@ -6344,6 +6183,8 @@ if __name__ == '__main__':
                 last_usb_check = now
                 sync_usb_resources(_is_paired())
             loop()
+            if update_mode or update_session is not None or update_process is not None:
+                _poll_update()
             _send_remote_button()
             if not no_camera:
                 _check_usb_power_warning()
