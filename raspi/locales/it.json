@@ -138,6 +138,7 @@
   "pairing.code-title": "Codice di abbinamento",
   "pairing.code-hint": "Password valida 2 minuti",
   "pairing.failed": "Abbinamento fallito",
+  "pairing.revoke-error": "Abbinamento ancora attivo. Nuovo tentativo\u2026",
   "pairing.ssh-error": "Impossibile abilitare SSH",
 
   "gpio5.error.title": "Host non raggiungibile",

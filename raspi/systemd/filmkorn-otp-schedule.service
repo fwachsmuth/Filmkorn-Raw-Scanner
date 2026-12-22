@@ -1,10 +1,11 @@
 [Unit]
-Description=Filmkorn OTP expiry scheduler
-After=network.target
+Description=Lock any pairing password left by older Filmkorn software
+Before=ssh.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/filmkorn-otp-schedule.sh
+RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target

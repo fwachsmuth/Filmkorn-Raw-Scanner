@@ -138,6 +138,7 @@
   "pairing.code-title": "Pairing-Code",
   "pairing.code-hint": "Passwort läuft in 2 Min. ab",
   "pairing.failed": "Pairing fehlgeschlagen",
+  "pairing.revoke-error": "Pairing noch aktiv. Neuer Versuch…",
   "pairing.ssh-error": "SSH nicht aktivierbar",
 
   "gpio5.error.title": "Host nicht erreichbar",

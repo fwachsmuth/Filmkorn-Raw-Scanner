@@ -148,7 +148,8 @@ update_error = None
 update_confirmation_mode = False
 update_confirmation_selected = 0  # 0 = No, 1 = Yes
 pairing_mode = False
-pairing_exit_pending = False
+pairing_session = None
+pairing_deadline = None
 logs_mode = False
 logs_in_progress = False
 unpair_in_progress = False
@@ -2501,137 +2502,62 @@ def _monitor_wifi_portal():
 
 # --- End WiFi Setup Menu ---
 
-def _run_otp_scheduler() -> bool:
-    candidates = [
-        "/usr/local/sbin/filmkorn-otp-schedule.sh",
-        os.path.join(repo_root, "raspi", "scanner-helpers", "filmkorn-otp-schedule.sh"),
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            schedule = subprocess.run(
-                ["sudo", path],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if schedule.returncode == 0:
-                logging.info("pairing: expiry scheduled via %s", path)
-                return True
-            logging.error(
-                "pairing: failed to schedule OTP expiry via %s: %s",
-                path,
-                schedule.stderr.strip(),
-            )
-            return False
-    logging.error("pairing: OTP scheduler script not found")
-    return False
+def _set_private_overlay(overlay):
+    display.controls.local_only = True
+    display.screen(mode="Use the scanner display")
+    camera.set_overlay(overlay)
 
-def _enable_pairing_password(code: str, expires_at: int) -> bool:
-    config_lines = "PasswordAuthentication yes\nKbdInteractiveAuthentication yes\n"
+
+def _show_access_screen(lines):
+    global current_screen, pending_overlay
+    pending_overlay = None
+    current_screen = "pairing" if pairing_mode else "wifi-portal"
+    overlay = _build_update_overlay(lines, button_labels={2: _("btn.back")})
+    _set_private_overlay(overlay)
+
+
+def _enable_pairing_password(code, session):
     try:
-        result = subprocess.run(
-            [
-                "sudo",
-                "/bin/sh",
-                "-c",
-                "mkdir -p /etc/ssh/sshd_config.d && "
-                "printf '%s' \"$1\" | tee /etc/ssh/sshd_config.d/filmkorn-password.conf >/dev/null",
-                "_",
-                config_lines,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            logging.error("pairing: failed to enable password auth: %s", result.stderr.strip())
-            return False
-        logging.info("pairing: password authentication enabled")
-        expiry_result = subprocess.run(
-            [
-                "sudo",
-                "/bin/sh",
-                "-c",
-                "mkdir -p /var/lib/filmkorn && printf '%s\\n' \"$1\" | tee /var/lib/filmkorn/otp_expires_at >/dev/null",
-                "_",
-                str(expires_at),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if expiry_result.returncode != 0:
-            logging.error("pairing: failed to write OTP expiry: %s", expiry_result.stderr.strip())
-            return False
-        logging.info("pairing: expiry timestamp written")
-        passwd_result = subprocess.run(
-            ["sudo", "/bin/sh", "-c", "echo \"pi:$1\" | chpasswd", "_", code],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if passwd_result.returncode != 0:
-            logging.error("pairing: failed to set pi password: %s", passwd_result.stderr.strip())
-            return False
-        logging.info("pairing: pi password set")
-        if not _run_otp_scheduler():
-            return False
-        restart = subprocess.run(
-            ["sudo", "/bin/sh", "-c", "systemctl reload ssh || systemctl restart ssh"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if restart.returncode != 0:
-            logging.error("pairing: failed to reload ssh: %s", restart.stderr.strip())
-            return False
-        logging.info("pairing: ssh reloaded")
+        subprocess.run(["sudo", "-n", manage.OTP_HELPER, "activate", session],
+                       input=code + "\n", text=True, capture_output=True, check=True, timeout=15)
         return True
-    except Exception as exc:
-        logging.exception("pairing: enable password auth failed: %s", exc)
+    except (OSError, subprocess.SubprocessError):
+        logging.error("Could not start temporary pairing access")
         return False
 
-def _exit_pairing_mode_screen():
-    global pairing_mode, pairing_exit_pending
-    if not pairing_mode:
-        return
-    logging.info("pairing: auto-leaving pairing screen")
-    pairing_mode = False
-    if state.scanning:
-        logging.info("pairing: forcing scan state to stopped")
-        state.stop_scan()
-    pairing_exit_pending = True
-    if not sleep_mode:
-        show_ready_to_scan()
-    _reset_sleep_button_state()
 
-def _cancel_pairing_mode():
-    global pairing_mode, menu_mode
+def _cancel_pairing_mode(redraw=True):
+    global pairing_mode, pairing_session, pairing_deadline
     if not pairing_mode:
         return
-    logging.info("pairing: canceled by controller")
+    if pairing_session:
+        try:
+            manage._revoke_otp(pairing_session)
+        except (OSError, subprocess.SubprocessError):
+            logging.error("Could not stop temporary pairing access")
+            if redraw:
+                pairing_deadline = time.monotonic() + 2
+                _show_access_screen([_("pairing.failed"), _("pairing.revoke-error")])
+                return
     pairing_mode = False
-    global pairing_exit_pending
-    pairing_exit_pending = True
-    if state.scanning:
-        logging.info("pairing: forcing scan state to stopped")
-        state.stop_scan()
-    # If we came from menu, go back to menu; otherwise show ready screen
-    if menu_mode:
-        _show_menu_screen()
-    else:
-        show_ready_to_scan()
+    pairing_session = pairing_deadline = None
     _reset_sleep_button_state()
+    if redraw:
+        if menu_mode:
+            _show_menu_screen()
+        else:
+            show_ready_to_scan()
+
+
+def _poll_access(now):
+    if pairing_mode and pairing_deadline is not None and now >= pairing_deadline:
+        _cancel_pairing_mode()
+
 
 def _enter_pairing_mode():
-    global pairing_mode
-    logging.info("pairing: entering pairing mode")
-    logging.info(
-        "pairing: enter state sleep_mode=%s current_screen=%s update_mode=%s",
-        sleep_mode,
-        current_screen,
-        update_mode,
-    )
+    global pairing_mode, pairing_session, pairing_deadline
+    if pairing_mode:
+        return
     pairing_mode = True
     try:
         unit = scanner_identity.short_id()
@@ -2639,19 +2565,18 @@ def _enter_pairing_mode():
             ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub", "-E", "sha256"],
             text=True, timeout=3).split()[1]
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        logging.exception("Cannot identify the scanner for pairing")
-        show_update_screen([_("pairing.failed"), _("pairing.ssh-error")], button_labels={2: _("btn.back")})
+        logging.error("Cannot identify the scanner for pairing")
+        _show_access_screen([_("pairing.failed"), _("pairing.ssh-error")])
         return
     code = f"{secrets.randbelow(1000000):06d}"
-    expires_at = int(time.time()) + 120
-    if not _enable_pairing_password(code, expires_at):
-        show_update_screen([_("pairing.failed"), _("pairing.ssh-error")], button_labels={2: _("btn.back")})
+    pairing_session = secrets.token_hex(16)
+    if not _enable_pairing_password(code, pairing_session):
+        _show_access_screen([_("pairing.failed"), _("pairing.ssh-error")])
         return
-    logging.info("pairing: otp code generated")
-    show_update_screen([f"Filmkorn {unit}", _("pairing.code-title"), code,
-                        _("pairing.code-hint"), fingerprint[:17] + "…"],
-                       button_labels={2: _("btn.back")})
-    threading.Timer(120.0, _exit_pairing_mode_screen).start()
+    pairing_deadline = time.monotonic() + 120
+    _show_access_screen([f"Filmkorn {unit}", _("pairing.code-title"), code,
+                         _("pairing.code-hint"), fingerprint[:17] + "…"])
+
 
 def _export_logs() -> str:
     export_script = os.path.join(os.path.dirname(__file__), "scanner-helpers", "export-logs.sh")
@@ -2904,7 +2829,6 @@ def _menu_active():
 def _recover_stale_menu():
     global menu_mode, remote_panel, update_mode, awb_mode
     global target_mode, locale_mode, filmend_mode, unpair_mode, unpair_confirmation_mode, logs_mode
-    global pairing_mode, pairing_exit_pending
     # Keep active jobs and mandatory destination selection on screen.
     if update_in_progress or unpair_in_progress or logs_in_progress:
         return
@@ -2918,11 +2842,7 @@ def _recover_stale_menu():
     update_mode = False
     unpair_mode = unpair_confirmation_mode = False
     awb_mode = locale_mode = filmend_mode = target_mode = logs_mode = False
-    # A deferred PAIRING_EXIT would put the controller back in the main menu.
-    pairing_exit_pending = False
-    if pairing_mode:
-        pairing_mode = False
-        _reset_sleep_button_state()
+    _cancel_pairing_mode(redraw=False)
     if wifi_mode:
         _wifi_cancel()
     else:
@@ -3486,7 +3406,7 @@ def _show_tty_warning(text: str):
 
 
 def _enter_sleep_mode():
-    global sleep_mode, preview_started, camera_running, pairing_mode, current_screen, pairing_exit_pending
+    global sleep_mode, preview_started, camera_running, current_screen
     global preview_zoom, raw_preview, shutter_speed
     global remote_panel, menu_mode
     if (update_in_progress or state.scanning or logs_in_progress or _transfer_busy()
@@ -3513,10 +3433,8 @@ def _enter_sleep_mode():
     raw_preview = None
     logging.info("Entering sleep mode")
     if pairing_mode:
-        logging.info("pairing: exiting pairing screen due to sleep")
-        pairing_mode = False
+        _cancel_pairing_mode(redraw=False)
         current_screen = None
-        pairing_exit_pending = True
     try:
         GPIO.output(UC_POWER_GPIO, GPIO.LOW)
     except Exception:
@@ -3552,8 +3470,7 @@ def _exit_sleep_mode():
     display.controls.reset()
     idle_since = None
     if pairing_mode:
-        logging.info("pairing: clearing pairing mode on wake")
-        pairing_mode = False
+        _cancel_pairing_mode(redraw=False)
     subprocess.run(
         ["sudo", "systemctl", "start", "filmkorn-wake.service"],
         check=False,
@@ -4588,15 +4505,16 @@ def _request_shutdown(_signum=None, _frame=None):
     shutting_down = True
     shutdown_requested_at = time.monotonic()
 
-def _force_exit():
-    logging.error("Shutdown timed out; forcing exit")
-    os._exit(0)
+def _force_exit(status):
+    logging.error("Shutdown timed out")
+    os._exit(status)
 
 def _start_shutdown_timer(timeout_s: float = 5.0):
     global shutdown_timer
     if shutdown_timer is not None:
         return
-    shutdown_timer = threading.Timer(timeout_s, _force_exit)
+    status = 1 if sys.exc_info()[0] else 0
+    shutdown_timer = threading.Timer(timeout_s, _force_exit, args=(status,))
     shutdown_timer.daemon = True
     shutdown_timer.start()
 
@@ -5813,6 +5731,7 @@ def loop():
         if not state.needs_setup:
             _notify_ready()
         return
+    _poll_access(time.monotonic())
     _check_pairing_file_mtimes()
     poll_ssh_subprocess()
 
@@ -6133,12 +6052,6 @@ if __name__ == '__main__':
         last_resolution_check = 0.0
         while True:
             now = time.monotonic()
-            if pairing_exit_pending and not sleep_mode:
-                try:
-                    tell_arduino(Command.PAIRING_EXIT)
-                    pairing_exit_pending = False
-                except Exception as exc:
-                    logging.warning("pairing: failed to notify controller to exit pairing mode: %s", exc)
             if not state.scanning and not shutting_down:
                 if _poll_sleep_button(now):
                     time.sleep(0.05)
@@ -6211,6 +6124,7 @@ if __name__ == '__main__':
     finally:
         shutting_down = True
         _start_shutdown_timer()
+        _cancel_pairing_mode(redraw=False)
         if state.scanning:
             state.stop_scan()
         if shutdown_requested_at is not None:

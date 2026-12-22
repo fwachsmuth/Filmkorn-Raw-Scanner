@@ -15,8 +15,10 @@ the scanner and SD card before setting up a new pairing.
 
 Adding a scanner
 1. Choose Pair and follow the prompts for Remote Login and Homebrew rsync.
-   Pairing gives the scanner SSH access to your Mac account. Use a trusted
-   network. For external drives, check the permissions under System Settings
+   Use the current app and scanner software on a trusted network. Each device
+   can run commands on the other over SSH. The Mac signs in as pi. The scanner
+   uses your Mac account and can access files outside the scan folder.
+   For external drives, check the permissions under System Settings
    → General → Sharing → Remote Login.
 2. Give the scanner a name and drag an existing folder into Terminal.
    Give each scanner its own folder, even when both use the same drive.

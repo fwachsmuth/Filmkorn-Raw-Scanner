@@ -117,8 +117,10 @@ class Pairing(unittest.TestCase):
         return self.call(operation, **{**values, **kwargs})
 
     def test_pair_transfer_retry_and_unpair(self):
-        manage.OTP.touch()
-        state = self.prepare()
+        session = "a" * 32
+        manage.OTP.write_text(session)
+        with patch.dict(os.environ, FILMKORN_OTP_SESSION=session):
+            state = self.prepare()
         self.assertEqual(self.prepare(), state)
         self.assertTrue(state["pending"])
         self.assertEqual(state["control_key"], KEY)
@@ -141,8 +143,7 @@ class Pairing(unittest.TestCase):
         self.assertEqual(list(self.folder.iterdir()), [])
         self.assertIn(f"UserKnownHostsFile={self.pin}", manage.active_ssh_options())
         self.assertNotIn("expiry-time", self.auth.read_text())
-        self.assertIn(("passwd", "-l", "pi"), self.services)
-        self.assertIn(("systemctl", "reload", "ssh"), self.services)
+        self.assertIn(("-n", manage.OTP_HELPER, "revoke", session), self.services)
         with self.assertRaises(ValueError):
             self.call("unpair", host_key=OTHER)
         self.assertEqual(active, self.call("status"))

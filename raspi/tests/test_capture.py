@@ -162,8 +162,8 @@ class Capture(unittest.TestCase):
         with patch.object(scanner.scanner_identity, "short_id", return_value="ABCDEF"), \
                 patch.object(scanner.subprocess, "check_output", return_value="256 SHA256:1234567890ABC x"), \
                 patch.object(scanner, "_enable_pairing_password", return_value=True), \
-                patch.object(scanner, "pairing_mode", False), patch.object(scanner.threading, "Timer"), \
-                patch.object(scanner, "show_update_screen") as screen:
+                patch.multiple(scanner, pairing_mode=False, pairing_session=None, pairing_deadline=None), \
+                patch.object(scanner, "_show_access_screen") as screen:
             scanner._enter_pairing_mode()
             lines = screen.call_args.args[0]
             self.assertIn("Filmkorn ABCDEF", lines)
@@ -2013,12 +2013,12 @@ class Capture(unittest.TestCase):
         for flag in ("menu_mode", "update_mode", "pairing_mode", "awb_mode", "locale_mode",
                      "filmend_mode", "target_mode", "wifi_mode", "unpair_mode", "logs_mode"):
             with self.subTest(flag=flag), patch.multiple(
-                    scanner, **{flag: True}, show_ready_to_scan=MagicMock(), pairing_exit_pending=False):
+                    scanner, **{flag: True}, show_ready_to_scan=MagicMock(), pairing_session=None):
                 scanner._end_transport.reset_mock()
                 self.send(scanner.Command.START_SCAN, 2)
                 scanner._end_transport.assert_called_once_with(scanner.Command.SCAN_REJECTED, self.token)
                 self.assertFalse(getattr(scanner, flag))
-                self.assertFalse(scanner.pairing_exit_pending)
+                self.assertIsNone(scanner.pairing_session)
                 self.assertFalse(scanner.state.scanning)
                 scanner.arduino.write_i2c_block_data.assert_not_called()
                 scanner.show_ready_to_scan.assert_called_once()

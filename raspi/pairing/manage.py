@@ -24,7 +24,8 @@ from scanner_identity import scanner_id
 SSH = Path.home() / ".ssh"
 LOCK = Path("/tmp/filmkorn-scan.lock")
 RAMDISK = Path("/mnt/ramdisk")
-OTP = Path("/var/lib/filmkorn/otp_expires_at")
+OTP = Path("/run/filmkorn-otp.session")
+OTP_HELPER = "/usr/local/sbin/filmkorn-otp"
 IDENTITY = "id_filmkorn-scanner_ed25519"
 RSYNC = ("/opt/homebrew/bin/rsync", "/usr/local/bin/rsync")
 COMMAND = "python3 ~/Filmkorn-Raw-Scanner/raspi/pairing/manage.py"
@@ -189,13 +190,11 @@ def _write(path, data):
             temp.unlink(missing_ok=True)
 
 
-def _revoke_otp():
-    # Leave existing SSH settings alone when changing a destination without a code.
-    if OTP.exists():
-        _run("sudo", "passwd", "-l", "pi")
-        _run("sudo", "rm", "-f", "/etc/ssh/sshd_config.d/filmkorn-password.conf")
-        _run("sudo", "systemctl", "reload", "ssh")
-        _run("sudo", "rm", "-f", str(OTP))
+def _revoke_otp(session=None):
+    if session is None:
+        session = _read(OTP)
+    if session:
+        _run("sudo", "-n", OTP_HELPER, "revoke", session)
 
 
 def _apply(changes, *, restart=False, refresh=False):
@@ -288,7 +287,8 @@ def _prepare(identifier, request, key):
             return
         raise ValueError("Another pairing is in progress. Cancel it or wait ten minutes.")
     expires = int(time.time()) + 600
-    state = dict(id=identifier, host_key=key, user_host=host, server_key=server_key, expires=expires)
+    state = dict(id=identifier, host_key=key, user_host=host, server_key=server_key, expires=expires,
+                 otp=os.environ.get("FILMKORN_OTP_SESSION", ""))
     stamp = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(expires))
     entry = (f'restrict,expiry-time="{stamp}",command="{COMMAND} pending" '
              f'{key} filmkorn-pending-{identifier}')
@@ -343,7 +343,7 @@ def _commit(identifier, request, key):
     changes[SSH / "filmkorn_revision"] = revision.encode()
     changes[SSH / "filmkorn_change"] = None
     changes[SSH / "filmkorn_unpaired"] = None
-    _revoke_otp()
+    _revoke_otp(pending.get("otp", ""))
     _apply(changes, restart=True, refresh=True)
 
 
@@ -422,8 +422,8 @@ def dispatch(operation, request):
                 if _pending(identifier).get("host_key") != key:
                     raise ValueError("This Mac has no pending pairing.")
                 _, changes = _authorized(identifier)
+                _revoke_otp(_pending(identifier).get("otp", ""))
                 _apply({**changes, **_clear_pending()})
-                _revoke_otp()
             elif operation == "unpair":
                 _unpair(identifier, key)
             else:

@@ -138,6 +138,7 @@
   "pairing.code-title": "Code d\u2019appairage",
   "pairing.code-hint": "Mot de passe valide 2 min.",
   "pairing.failed": "Appairage \u00e9chou\u00e9",
+  "pairing.revoke-error": "Appairage toujours actif. Nouvel essai\u2026",
   "pairing.ssh-error": "Impossible d\u2019activer SSH",
 
   "gpio5.error.title": "H\u00f4te inaccessible",

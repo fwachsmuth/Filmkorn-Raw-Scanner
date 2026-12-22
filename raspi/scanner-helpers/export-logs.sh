@@ -1,130 +1,59 @@
 #!/bin/bash
 set -euo pipefail
-umask 0002
+umask 0077
 
 OUT_DIR="/mnt/ramdisk"
-if [ ! -d "$OUT_DIR" ]; then
-  echo "export-logs: ${OUT_DIR} not found" >&2
+if [[ ! -d "$OUT_DIR" || ! -w "$OUT_DIR" ]]; then
+  echo "export-logs: cannot write to the RAM disk" >&2
   exit 1
 fi
 
-if [ ! -w "$OUT_DIR" ]; then
-  echo "export-logs: ${OUT_DIR} is not writable" >&2
-  exit 1
-fi
-
-if ! command -v zip >/dev/null 2>&1; then
-  echo "export-logs: zip not installed" >&2
-  exit 1
-fi
-
+tmpdir="$(mktemp -d "$OUT_DIR/.diagnostics.XXXXXXXX")"
+trap 'rm -rf "$tmpdir"' EXIT
 timestamp="$(date +%Y%m%d-%H%M)"
 outfile="${OUT_DIR}/scan-log-${timestamp}.zip"
-tmpdir="$(mktemp -d)"
 
-cleanup() {
-  rm -rf "$tmpdir"
-}
-trap cleanup EXIT
-
-scanner_log="/home/pi/Filmkorn-Raw-Scanner/raspi/scanner.log"
-if [ -f "$scanner_log" ]; then
-  cp "$scanner_log" "${tmpdir}/scanner.log"
-fi
-
-journalctl -b -o short-iso --no-pager > "${tmpdir}/journalctl-boot.log"
+# Older boots can include passwords in sudo invocations and arbitrary paths
+# in exception messages. Export counts only, even for known services.
+for unit in filmkorn-scanner filmkorn-lsyncd ssh; do
+  {
+    echo "$unit"
+    systemctl show "$unit.service" --property=ActiveState,SubState,Result,NRestarts \
+      | grep -E '^(ActiveState|SubState|Result|NRestarts)=[a-z0-9-]+$' || true
+    journalctl -b --no-pager -u "$unit.service" -p warning -o cat \
+      | awk '/[Pp]airing/{p++} /[Ww]i[Ff]i/{w++} /[Uu][Ss][Bb]/{u++} /[Cc]amera/{c++}
+             END {printf "Warning and error lines %d, pairing %d, WiFi %d, USB %d, camera %d\n",NR,p,w,u,c}' || true
+    echo
+  } >> "$tmpdir/services.txt"
+done
 
 {
-  echo "Timestamp: $(date --iso-8601=seconds)"
-  echo "Uptime:"
+  date -u
   uptime
-  echo
-  echo "Version:"
-  (
-    cd /home/pi/Filmkorn-Raw-Scanner \
-      && git describe --tags --exact-match 2>/dev/null \
-      || git rev-parse --short HEAD 2>/dev/null \
-      || true
-  )
-  echo
-  if [ -f /home/pi/Filmkorn-Raw-Scanner/raspi/.host_path ]; then
-    echo ".host_path:"
-    cat /home/pi/Filmkorn-Raw-Scanner/raspi/.host_path
-    echo
-  fi
-  if [ -f /home/pi/Filmkorn-Raw-Scanner/raspi/.scan_destination ]; then
-    echo ".scan_destination:"
-    cat /home/pi/Filmkorn-Raw-Scanner/raspi/.scan_destination
-    echo
-  fi
-  if [ -f /home/pi/Filmkorn-Raw-Scanner/raspi/.user_and_host ]; then
-    echo ".user_and_host:"
-    cat /home/pi/Filmkorn-Raw-Scanner/raspi/.user_and_host
-    echo
-  fi
-  if [ -f /proc/device-tree/model ]; then
-    echo "Model:"
+  git -C /home/pi/Filmkorn-Raw-Scanner rev-parse --short HEAD 2>/dev/null || true
+  if [[ -f /proc/device-tree/model ]]; then
     tr -d '\0' < /proc/device-tree/model
     echo
   fi
-  if [ -f /sys/class/thermal/thermal_zone0/temp ]; then
-    temp_c="$(awk '{printf "%.1f", $1/1000}' /sys/class/thermal/thermal_zone0/temp)"
-    echo "Temperature: ${temp_c}C"
-    echo
-  elif command -v vcgencmd >/dev/null 2>&1; then
-    echo "Temperature: $(vcgencmd measure_temp | sed 's/^temp=//')"
-    echo
-  fi
-  echo "Memory:"
-  free -h
-  echo
-  echo "Kernel:"
-  uname -a
-  echo
-  echo "Disk usage:"
-  df -h
-  echo
-  echo "Block devices:"
-  lsblk -f
-  echo
-  if command -v lsusb >/dev/null 2>&1; then
-    echo "USB:"
-    lsusb -tv
-    echo
-  fi
-  echo "Network:"
-  ip -br a
-  if command -v nmcli >/dev/null 2>&1; then
-    echo
-    echo "Network (nmcli):"
-    nmcli dev status
-  elif command -v iwconfig >/dev/null 2>&1; then
-    echo
-    echo "Wireless (iwconfig):"
-    iwconfig
+  if [[ -f /sys/class/thermal/thermal_zone0/temp ]]; then
+    awk '{printf "Temperature %.1f C\n", $1/1000}' /sys/class/thermal/thermal_zone0/temp
   fi
   if command -v vcgencmd >/dev/null 2>&1; then
-    echo
-    echo "Throttling:"
     vcgencmd get_throttled
   fi
-  echo
-  echo "Service status:"
-  systemctl --no-pager --full status filmkorn-scanner.service || true
-  systemctl --no-pager --full status filmkorn-lsyncd.service || true
-  systemctl --no-pager --full status ssh.service || true
-  echo
-  echo "Kernel warnings:"
-  dmesg --level=err,warn || true
-  if [ -f /tmp/filmkorn-nmcli-connect.err ]; then
-    echo
-    echo "WiFi captive portal / nmcli connect log:"
-    echo "---"
-    cat /tmp/filmkorn-nmcli-connect.err
-    echo "---"
+  uname -srmo
+  free -h
+  df -h --output=size,used,avail,pcent / "$OUT_DIR"
+  lsblk -o NAME,TYPE,SIZE,FSTYPE
+  if command -v nmcli >/dev/null 2>&1; then
+    LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE dev status \
+      | grep -E '^(wlan0|eth0):(wifi|ethernet):[a-z ]+$' || true
   fi
-} > "${tmpdir}/system-info.txt"
+} > "$tmpdir/system-info.txt"
 
-(cd "$tmpdir" && zip -q -r "$outfile" .)
-chown pi:pi "$outfile" || true
+# Never update a previous archive in place. It could contain old log entries.
+(cd "$tmpdir" && zip -q report.zip services.txt system-info.txt)
+chown pi:pi "$tmpdir/report.zip"
+mv -n "$tmpdir/report.zip" "$outfile"
+[[ ! -e "$tmpdir/report.zip" ]]
 echo "$outfile"

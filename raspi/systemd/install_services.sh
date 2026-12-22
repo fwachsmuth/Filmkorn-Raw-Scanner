@@ -51,6 +51,29 @@ sudo udevadm trigger --subsystem-match=block --action=add
 echo "USB auto-mount installed and retriggered."
 
 ###
+### OTP pairing expiry helper
+###
+echo "Installing OTP pairing expiry helpers"
+
+sudo install -m 0755 "${SCRIPT_DIR}/../scanner-helpers/filmkorn_otp.py" \
+  /usr/local/sbin/filmkorn-otp
+sudo install -m 0755 "${SCRIPT_DIR}/../scanner-helpers/filmkorn-otp-revoke.sh" \
+  /usr/local/sbin/filmkorn-otp-revoke.sh
+sudo install -m 0755 "${SCRIPT_DIR}/../scanner-helpers/filmkorn-otp-schedule.sh" \
+  /usr/local/sbin/filmkorn-otp-schedule.sh
+
+sudo install -m 0644 "${SCRIPT_DIR}/filmkorn-otp-schedule.service" \
+  /etc/systemd/system/filmkorn-otp-schedule.service
+
+sudo install -D -m 0644 "${SCRIPT_DIR}/filmkorn-otp.conf" \
+  /etc/systemd/system/ssh.service.d/filmkorn-otp.conf
+
+sudo /usr/local/sbin/filmkorn-otp migrate
+sudo systemctl daemon-reload
+sudo systemctl enable filmkorn-otp-schedule.service
+sudo systemctl start filmkorn-otp-schedule.service
+
+###
 ### filmkorn-scanner.service
 ###
 SERVICE_NAME=filmkorn-scanner.service
@@ -107,23 +130,6 @@ sudo install -m 0644 "${SCRIPT_DIR}/filmkorn-wake.service" \
 
 sudo systemctl daemon-reload
 sudo systemctl disable --now filmkorn-sleep.service filmkorn-wake.service || true
-
-###
-### OTP pairing expiry helper
-###
-echo "Installing OTP pairing expiry helpers"
-
-sudo install -m 0755 "${SCRIPT_DIR}/../scanner-helpers/filmkorn-otp-revoke.sh" \
-  /usr/local/sbin/filmkorn-otp-revoke.sh
-sudo install -m 0755 "${SCRIPT_DIR}/../scanner-helpers/filmkorn-otp-schedule.sh" \
-  /usr/local/sbin/filmkorn-otp-schedule.sh
-
-sudo install -m 0644 "${SCRIPT_DIR}/filmkorn-otp-schedule.service" \
-  /etc/systemd/system/filmkorn-otp-schedule.service
-
-sudo systemctl daemon-reload
-sudo systemctl enable filmkorn-otp-schedule.service
-sudo systemctl restart filmkorn-otp-schedule.service || true
 
 ###
 ### Polkit: allow pi to control NetworkManager (for WiFi captive portal)

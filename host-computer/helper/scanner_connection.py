@@ -22,14 +22,14 @@ def _remote(endpoint, command, pin, identity, data=""):
     if endpoint.hostname != name:
         raise ValueError("The scanner name and ID do not match.")
     bootstrap = identity is None
-    args = ["/usr/bin/ssh", "-T", "-F", "/dev/null", "-o", endpoint.proxy,
+    args = ["/usr/bin/ssh", "-T", "-F", "/dev/null", "-o", endpoint.ssh_proxy(2222 if bootstrap else 22),
             "-o", "HostKeyAlias=" + name, "-o", "HostKeyAlgorithms=ssh-ed25519",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
             "-o", "HashKnownHosts=no", "-o", 'UserKnownHostsFile="' + str(pin) + '"',
             "-o", "ConnectTimeout=6", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"]
     if bootstrap:
         args += ["-o", "StrictHostKeyChecking=ask", "-o", "PubkeyAuthentication=no",
-                 "-o", "PreferredAuthentications=password,keyboard-interactive",
+                 "-o", "PreferredAuthentications=password",
                  "-o", "NumberOfPasswordPrompts=1"]
     else:
         args += ["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-i", str(identity)]
@@ -39,7 +39,7 @@ def _remote(endpoint, command, pin, identity, data=""):
     if result.returncode:
         if result.returncode == 255:
             if bootstrap:
-                raise ValueError("Check the fingerprint and the two-minute password on the scanner.")
+                raise ValueError("Use the current pairing app and scanner software. Check the fingerprint and two-minute password.")
             raise ValueError("Cannot verify the scanner over Ethernet. Check the cable and pairing. "
                              "If you replaced the SD card, verify the scanner before pairing again.")
         if command == MONITOR:

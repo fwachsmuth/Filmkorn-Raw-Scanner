@@ -174,6 +174,9 @@ def perform(reg, unit, device, args):
     if not device:
         raise ValueError("This scanner is offline. Check its Ethernet connection.")
     link = Connection(reg, device)
+    if action in ("import", "pair", "resume"):
+        print("Pair only devices you trust. Your Mac can run commands as pi on the scanner.")
+        print("The scanner can run commands as you on this Mac, including outside the scan folder.")
     if action == "import":
         if yes("Verify the old SSH keys and add this scanner to your list?"):
             imported = link.import_existing(mac_login(), label)
@@ -189,7 +192,6 @@ def perform(reg, unit, device, args):
         print(f"\nOn scanner {unit[-6:].upper()}, open Settings → SSH / Pairing.")
         print("Check the ID and the start of the SHA256 fingerprint on its display.")
         print("Only type yes if both match. Then enter the six-digit password.")
-        print("This gives the scanner SSH access to your Mac account for transfers.")
         link.pair(mac_login(), destination, label, path, SERVER_KEY.read_text())
         print("Paired. The scanner will restart.")
     elif action == "unpair":

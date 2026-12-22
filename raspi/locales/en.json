@@ -138,6 +138,7 @@
   "pairing.code-title": "Pairing code",
   "pairing.code-hint": "This password expires in 2 minutes",
   "pairing.failed": "Pairing failed",
+  "pairing.revoke-error": "Could not end pairing. Retrying\u2026",
   "pairing.ssh-error": "Could not enable SSH",
 
   "gpio5.error.title": "Host Computer Unreachable",

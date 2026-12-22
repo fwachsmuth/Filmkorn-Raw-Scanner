@@ -25,7 +25,10 @@ class Endpoint:
 
     @property
     def proxy(self):
-        return f"ProxyCommand=/usr/bin/nc -4 -b {self.port} -G 5 {self.address} 22"
+        return self.ssh_proxy(22)
+
+    def ssh_proxy(self, port):
+        return f"ProxyCommand=/usr/bin/nc -4 -b {self.port} -G 5 {self.address} {port}"
 
 
 def wired(interface):

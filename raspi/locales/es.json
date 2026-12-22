@@ -138,6 +138,7 @@
   "pairing.code-title": "C\u00f3digo de emparejamiento",
   "pairing.code-hint": "Contrase\u00f1a v\u00e1lida 2 minutos",
   "pairing.failed": "Emparejamiento fallido",
+  "pairing.revoke-error": "El emparejamiento sigue activo. Reintentando\u2026",
   "pairing.ssh-error": "No se pudo activar SSH",
 
   "gpio5.error.title": "Host inaccesible",
