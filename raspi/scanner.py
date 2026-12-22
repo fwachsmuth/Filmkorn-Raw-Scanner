@@ -115,7 +115,6 @@ preview_zoom = 0  # Lamp off
 raw_preview = None
 overlay_supported = True
 overlay_retry_count = 0
-overlay_retry_timer = None
 last_usb_health_check = 0.0
 usb_speed_warning_logged = False
 usb_power_warning_logged = False
@@ -516,6 +515,9 @@ class Command(enum.Enum):
     TELL_BOARD_REV = 139  # Pi → Arduino: request board revision
     REMOTE_BUTTON = 140
     NEEDS_SETUP = 82
+    PANEL_EVENT = 83
+    PANEL_STATUS = 147
+    PANEL_ACK = 148
     READY_FRAME = 141
     TRANSPORT_STATUS = 142
     CONFIGURE = 143
@@ -588,6 +590,10 @@ class State:
         self.recovering = False
         self.token = None
         self.needs_setup = False
+        self.panel = None
+        self.displayed_panel = None
+        self.setup_request = None
+        self.overlay_retry = None
         self.manual_pot = None
         self.disk_wait = None
         self.last_progress = None
@@ -1126,10 +1132,12 @@ def show_screen(message):
         return
     if update_mode or pairing_mode or menu_mode:
         return
-    if power_warning_active and not sleep_mode and message != "too-much-power":
-        return
-    if usb3_warning_active and not sleep_mode and message not in {"no-usb3-drive", "too-much-power"}:
-        return
+    if message in ("no-drive-connected", "usb-check-failed") or storage_location != 1:
+        _clear_usb_speed_warning()
+    if power_warning_active and not sleep_mode:
+        message = "too-much-power"
+    elif usb3_warning_active and message in ("insert-film", "ready-to-scan-local"):
+        message = "no-usb3-drive"
 
     if message == "no-drive-connected" and Path("/run/filmkorn-usb.failed").exists():
         message = "usb-check-failed"
@@ -1471,8 +1479,6 @@ def show_update_screen(lines, footer_left=None, footer_right=None, button_labels
             logging.error("Update screen: failed to start preview: %s", exc)
     overlay_ready = True
     _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _git(*args, timeout=None):
     logging.info("update: git %s", " ".join(args))
@@ -1558,8 +1564,6 @@ def _show_update_selection():
                 logging.error("Update confirm screen: failed to start preview: %s", exc)
         overlay_ready = True
         _apply_overlay_if_ready()
-        if pending_overlay is not None:
-            threading.Timer(0.2, _apply_overlay_if_ready).start()
         return
     
     if update_error:
@@ -1604,8 +1608,6 @@ def _show_update_selection():
             logging.error("Update screen: failed to start preview: %s", exc)
     overlay_ready = True
     _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _reset_update_selection():
     global update_session, update_choice, update_deadline, update_confirmation_mode
@@ -1782,7 +1784,7 @@ def _update_cancel(_args=None):
         return
     _reset_update_selection()
     update_mode = False
-    clear_overlay()
+    update_confirmation_mode = False
     if menu_mode:
         _show_menu_screen()
     else:
@@ -1838,8 +1840,6 @@ def _show_awb_selection():
             logging.error("AWB screen: failed to start preview: %s", exc)
     overlay_ready = True
     _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _enter_awb_mode():
     global awb_mode, awb_selected, awb_stored_idx
@@ -1877,10 +1877,7 @@ def _awb_confirm(_args=None):
         if preview_zoom > 1 and not no_camera:
             camera.set_controls(_focus_controls())
     awb_mode = False
-    try:
-        tell_arduino(Command.AWB_EXIT)
-    except Exception as exc:
-        logging.warning("awb: failed to notify controller to exit AWB mode: %s", exc)
+    _legacy_exit(Command.AWB_EXIT)
     # If we came from menu, go back to menu; otherwise show ready screen
     if menu_mode:
         _show_menu_screen()
@@ -1893,10 +1890,7 @@ def _awb_cancel(_args=None):
         return
     logging.info("awb: canceled by user")
     awb_mode = False
-    try:
-        tell_arduino(Command.AWB_EXIT)
-    except Exception as exc:
-        logging.warning("awb: failed to notify controller to exit AWB mode: %s", exc)
+    _legacy_exit(Command.AWB_EXIT)
     # If we came from menu, go back to menu; otherwise show ready screen
     if menu_mode:
         _show_menu_screen()
@@ -1957,8 +1951,6 @@ def _show_target_selection():
             logging.error("Target selection: failed to start preview: %s", exc)
     overlay_ready = True
     _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _enter_target_mode():
     global target_mode, target_selected, target_stored_idx
@@ -2042,8 +2034,6 @@ def _show_target_validation_error():
             logging.error("Target validation error: failed to start preview: %s", exc)
     overlay_ready = True
     _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _target_confirm(_args=None):
     global target_mode, target_stored_idx, target_selected, menu_mode, target_validation_error, target_validation_failures
@@ -2057,8 +2047,6 @@ def _target_confirm(_args=None):
         # Ensure target_mode is still True (should be, but make it explicit)
         target_mode = True
         logging.info("target: returning to target selection from validation error (via confirm)")
-        # Don't send any command to Arduino - it should still be in target mode
-        # The Arduino's targetMode flag should still be true
         _show_target_selection()
         return
     
@@ -2092,10 +2080,7 @@ def _target_confirm(_args=None):
     target_mode = False
     target_validation_error = False
     target_validation_failures = []
-    try:
-        tell_arduino(Command.TARGET_EXIT)
-    except Exception as exc:
-        logging.warning("target: failed to notify controller to exit target mode: %s", exc)
+    _legacy_exit(Command.TARGET_EXIT)
     
     state.target_probe = None
     state.retry_target_at = 0
@@ -2123,8 +2108,6 @@ def _target_cancel(_args=None):
         # Ensure target_mode is still True (should be, but make it explicit)
         target_mode = True
         logging.info("target: returning to target selection from validation error")
-        # Don't send TARGET_EXIT to Arduino - it should still be in target mode
-        # The Arduino's targetMode flag should still be true from when we entered
         _show_target_selection()
         return
     
@@ -2132,10 +2115,7 @@ def _target_cancel(_args=None):
     target_mode = False
     target_validation_error = False
     target_validation_failures = []
-    try:
-        tell_arduino(Command.TARGET_EXIT)
-    except Exception as exc:
-        logging.warning("target: failed to notify controller to exit target mode: %s", exc)
+    _legacy_exit(Command.TARGET_EXIT)
     # If we came from menu, go back to menu; otherwise show ready screen
     if menu_mode:
         _show_menu_screen()
@@ -2224,8 +2204,6 @@ def _show_wifi_menu():
             logging.error("WiFi menu: failed to start preview: %s", exc)
     overlay_ready = True
     _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _enter_wifi_mode():
     """Enter the WiFi setup menu."""
@@ -2239,7 +2217,7 @@ def _enter_wifi_mode():
 def _wifi_prev(_args=None):
     """Navigate up in the WiFi menu."""
     global wifi_selected
-    if not wifi_mode or wifi_portal_process or wifi_result_until:
+    if no_camera or not overlay_supported or not wifi_mode or wifi_portal_process or wifi_result_until:
         return
     networks = _load_wifi_networks()
     menu_count = 1 + len(networks)  # "Start Setup" + configured networks
@@ -2250,7 +2228,7 @@ def _wifi_prev(_args=None):
 def _wifi_next(_args=None):
     """Navigate down in the WiFi menu."""
     global wifi_selected
-    if not wifi_mode or wifi_portal_process or wifi_result_until:
+    if no_camera or not overlay_supported or not wifi_mode or wifi_portal_process or wifi_result_until:
         return
     networks = _load_wifi_networks()
     menu_count = 1 + len(networks)
@@ -2260,7 +2238,7 @@ def _wifi_next(_args=None):
 
 def _wifi_confirm(_args=None):
     global wifi_portal_process
-    if not wifi_mode or wifi_portal_process or wifi_result_until:
+    if no_camera or not overlay_supported or not wifi_mode or wifi_portal_process or wifi_result_until:
         return
     if wifi_selected:
         networks = _load_wifi_networks()
@@ -2340,12 +2318,6 @@ def _poll_wifi(now):
         _show_access_screen([_("wifi.heading"), _("wifi.connect-failed")])
 
 
-def _set_private_overlay(overlay):
-    display.controls.local_only = True
-    display.screen(mode="Use the scanner display")
-    camera.set_overlay(overlay)
-
-
 def _show_access_screen(lines):
     global current_screen, pending_overlay
     pending_overlay = None
@@ -2395,7 +2367,7 @@ def _poll_access(now):
 
 def _enter_pairing_mode():
     global pairing_mode, pairing_session, pairing_deadline
-    if pairing_mode:
+    if pairing_mode or no_camera or not overlay_supported:
         return
     pairing_mode = True
     try:
@@ -2449,10 +2421,7 @@ def _enter_logs_mode():
     finally:
         logs_in_progress = False
         logs_mode = False
-        try:
-            tell_arduino(Command.LOGS_EXIT)
-        except Exception as exc:
-            logging.warning("logs: failed to notify controller to exit logs mode: %s", exc)
+        _legacy_exit(Command.LOGS_EXIT)
         # If we came from menu, go back to menu; otherwise show ready screen
         if menu_mode:
             _show_menu_screen()
@@ -2488,8 +2457,6 @@ def _show_unpair_confirmation():
             logging.error("Unpair confirm screen: failed to start preview: %s", exc)
     overlay_ready = True
     _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _unpair_prev(_args=None):
     global unpair_confirmation_selected
@@ -2576,15 +2543,7 @@ def _unpair_cancel(_args=None):
     logging.info("unpair: canceled by user")
     unpair_mode = False
     unpair_confirmation_mode = False
-    clear_overlay()
-    # Return to menu if we came from there
-    # Note: Arduino should have already changed state to MENU_MAIN when it sent CMD_UNPAIR_CANCEL
-    # But if we're canceling from Python (e.g., user selected "No"), tell Arduino to go back
     if menu_mode:
-        try:
-            tell_arduino(Command.MENU_EXIT)  # This will be handled as menu back, not full exit
-        except Exception as exc:
-            logging.warning("unpair: failed to notify controller: %s", exc)
         _show_menu_screen()
     else:
         show_ready_to_scan()
@@ -2644,8 +2603,6 @@ def _show_menu_screen():
             logging.error("Menu screen: failed to start preview: %s", exc)
     overlay_ready = True
     _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _enter_menu_mode(item_count):
     global menu_mode, menu_selected, MENU_ITEMS, remote_panel
@@ -2667,17 +2624,10 @@ def _menu_active():
             or target_mode or wifi_mode or unpair_mode or logs_mode)
 
 
-def _recover_stale_menu():
-    global menu_mode, remote_panel, update_mode, awb_mode
+def _discard_menu():
+    global menu_mode, remote_panel, update_mode, awb_mode, pending_overlay
     global target_mode, locale_mode, filmend_mode, unpair_mode, unpair_confirmation_mode, logs_mode
-    # Keep active jobs and mandatory destination selection on screen.
-    if update_in_progress or unpair_in_progress or logs_in_progress:
-        return
-    if target_mode and target_validation_error:
-        tell_arduino(Command.TARGET_REENTER)
-        return
     _reset_update_selection()
-    logging.warning("Rejected scan after missed menu exit")
     menu_mode = False
     remote_panel = None
     update_mode = False
@@ -2685,23 +2635,32 @@ def _recover_stale_menu():
     awb_mode = locale_mode = filmend_mode = target_mode = logs_mode = False
     _cancel_pairing_mode(redraw=False)
     if wifi_mode:
-        _wifi_cancel()
-    else:
-        show_ready_to_scan()
+        _wifi_cancel(redraw=False)
+    state.overlay_retry = pending_overlay = None
+
+
+def _recover_stale_menu():
+    if update_in_progress or unpair_in_progress or logs_in_progress:
+        return
+    if target_mode and target_validation_error:
+        if state.panel:
+            state.needs_setup = True
+        else:
+            _legacy_exit(Command.TARGET_REENTER)
+        return
+    logging.warning("Rejected scan after missed menu exit")
+    _exit_menu_mode()
 
 
 def _exit_menu_mode():
-    global menu_mode, remote_panel
-    remote_panel = None
-    logging.info("menu: exiting menu mode")
-    menu_mode = False
-    try:
-        tell_arduino(Command.MENU_EXIT)
-    except Exception as exc:
-        logging.warning("menu: failed to notify controller to exit menu mode: %s", exc)
-    # Always show the current ready screen based on storage_location, not the cached last_status_screen
-    # This ensures the screen is correct after target changes
+    if update_in_progress or unpair_in_progress or logs_in_progress:
+        return
+    if target_mode and target_validation_error:
+        _target_cancel()
+        return
+    _discard_menu()
     show_ready_to_scan()
+
 
 def _menu_prev():
     global menu_selected
@@ -2736,8 +2695,6 @@ def _show_locale_selection():
     pending_overlay = overlay
     overlay_ready = True
     _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _enter_locale_mode():
     global locale_mode, locale_selected
@@ -2772,10 +2729,7 @@ def _locale_confirm(_args=None):
     _load_locale(new_code)
     overlay_cache.clear()
     locale_mode = False
-    try:
-        tell_arduino(Command.LOCALE_EXIT)
-    except Exception as exc:
-        logging.warning("locale: failed to notify Arduino: %s", exc)
+    _legacy_exit(Command.LOCALE_EXIT)
     _show_menu_screen()
 
 def _locale_cancel(_args=None):
@@ -2784,10 +2738,7 @@ def _locale_cancel(_args=None):
         return
     logging.info("locale: canceled")
     locale_mode = False
-    try:
-        tell_arduino(Command.LOCALE_EXIT)
-    except Exception as exc:
-        logging.warning("locale: failed to notify Arduino: %s", exc)
+    _legacy_exit(Command.LOCALE_EXIT)
     _show_menu_screen()
 
 # --- End Language Selection Submenu ---
@@ -2809,8 +2760,6 @@ def _show_filmend_selection():
     pending_overlay = overlay
     overlay_ready = True
     _apply_overlay_if_ready()
-    if pending_overlay is not None:
-        threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _enter_filmend_mode():
     global filmend_mode, filmend_selected, filmend_stored_idx
@@ -2846,10 +2795,7 @@ def _filmend_confirm(_args=None):
     filmend_stored_idx = filmend_selected
     filmend_mode = False
     _configure_controller()
-    try:
-        tell_arduino(Command.FILMEND_EXIT)
-    except Exception as exc:
-        logging.warning("filmend: failed to notify Arduino: %s", exc)
+    _legacy_exit(Command.FILMEND_EXIT)
     _show_menu_screen()
 
 def _filmend_cancel(_args=None):
@@ -2858,10 +2804,7 @@ def _filmend_cancel(_args=None):
         return
     logging.info("filmend: canceled")
     filmend_mode = False
-    try:
-        tell_arduino(Command.FILMEND_EXIT)
-    except Exception as exc:
-        logging.warning("filmend: failed to notify Arduino: %s", exc)
+    _legacy_exit(Command.FILMEND_EXIT)
     _show_menu_screen()
 
 # --- End Film-end Sensor Submenu ---
@@ -2897,11 +2840,27 @@ def _remote_menu(command):
     else:
         remote_panel.move(1 if command == Command.REMOTE_NEXT else -1)
     # Keep private pixels out of pending_overlay, the HTTP mirror and its cache.
-    camera.set_overlay(remote_panel.render(_))
+    _set_private_overlay(remote_panel.render(_))
+
+
+def _set_private_overlay(overlay):
+    global pending_overlay
+    pending_overlay = None
+    display.controls.suspend()
+    if pairing_mode:
+        display.screen(mode=monitor.PAIRING_SCREEN)
+    elif wifi_mode:
+        display.screen(mode=monitor.WIFI_SCREEN)
+    else:
+        display.screen(mode=monitor.PRIVATE_SCREEN)
+    _apply_hdmi(overlay)
 
 
 def _set_overlay(overlay):
     if remote_panel is not None:
+        return
+    if pairing_mode or wifi_mode:
+        _set_private_overlay(overlay)
         return
     if state.draining and preview_size:
         image = Image.fromarray(overlay.copy(), "RGBA") if overlay is not None else Image.new("RGBA", preview_size)
@@ -2915,51 +2874,62 @@ def _set_overlay(overlay):
             pass
         _draw_text_badge(image, label, "top-right")
         overlay = np.asarray(image)
-    camera.set_overlay(overlay)
     display.controls.local_only = (
         current_screen in ("update", "update_confirm", "unpair_confirm") or
         (current_screen == "menu" and MENU_ITEMS[menu_selected] in (
             "menu.item.calibrate-motor", "menu.item.start-pairing",
-            "menu.item.firmware-update", "menu.item.factory-reset", "menu.item.remote"))
+            "menu.item.firmware-update", "menu.item.factory-reset", "menu.item.setup-wifi", "menu.item.remote"))
     )
-    if pairing_mode:
-        display.screen(mode="Pair on the scanner")
-    elif current_screen:
+    if current_screen:
         display.screen(overlay, "Menu" if menu_mode else "Status", menu_page=current_screen if menu_mode else None)
     else:
         display.screen(overlay, "Scanning" if state.scanning else "Preview")
+    _apply_hdmi(overlay)
 
 
-def _apply_overlay_if_ready():
-    global pending_overlay, overlay_supported, overlay_retry_count, overlay_retry_timer
-    if no_camera:
+def _apply_hdmi(overlay):
+    global overlay_supported, overlay_retry_count
+    # The monitor already has the logical page. Only retry the local pixels,
+    # including a private page or a request to clear the previous overlay.
+    state.overlay_retry = state.displayed_panel = None
+    if no_camera or shutting_down or sleep_mode:
         return
-    if (
-        pending_overlay is None
-        or not overlay_ready
-        or not overlay_supported
-        or shutting_down
-        or not preview_started
-    ):
-        return
-    try:
-        _set_overlay(pending_overlay)
-    except RuntimeError as exc:
-        if "Overlays not supported" in str(exc):
+    if overlay_ready and preview_started and overlay_supported:
+        try:
+            camera.set_overlay(overlay)
+        except RuntimeError as exc:
+            if "Overlays not supported" not in str(exc):
+                raise
             overlay_retry_count += 1
             if overlay_retry_count >= 10:
                 overlay_supported = False
-                pending_overlay = None
-            else:
-                if overlay_retry_timer is None or not overlay_retry_timer.is_alive():
-                    overlay_retry_timer = threading.Timer(0.5, _apply_overlay_if_ready)
-                    overlay_retry_timer.daemon = True
-                    overlay_retry_timer.start()
-            return
+                logging.error("Cannot display scanner controls on HDMI")
         else:
-            raise
-    pending_overlay = None
-    overlay_retry_count = 0
+            overlay_retry_count = 0
+            page = _panel_page()
+            if overlay is not None or page == Page.IDLE:
+                state.displayed_panel = (page, menu_selected if menu_mode else 0)
+            if not (pairing_mode or wifi_mode or remote_panel):
+                if not state.panel or (not state.panel.event and page == state.panel.page):
+                    display.controls.suspended = False
+            return
+    display.controls.suspend()
+    if overlay_supported:
+        state.overlay_retry = (time.monotonic() + 0.5, overlay)
+
+
+def _poll_overlay():
+    if state.overlay_retry and time.monotonic() >= state.overlay_retry[0]:
+        _apply_hdmi(state.overlay_retry[1])
+
+
+def _apply_overlay_if_ready():
+    global pending_overlay
+    if pending_overlay is None or shutting_down or sleep_mode or no_camera:
+        return
+    overlay, pending_overlay = pending_overlay, None
+    _set_overlay(overlay)
+
 
 def clear_overlay():
     global pending_overlay, current_screen
@@ -2967,8 +2937,7 @@ def clear_overlay():
         return
     pending_overlay = None
     current_screen = None
-    if overlay_ready:
-        _set_overlay(None)
+    _set_overlay(None)
 
 
 def _is_ethernet_up() -> bool:
@@ -3130,7 +3099,7 @@ def _draw_text_badge(base_img, text: str, position: str, y_offset: int = 0, *, l
 
 def _render_scan_overlay():
     global pending_overlay
-    if update_mode or pairing_mode:
+    if _menu_active():
         return
     show_shutter = not state.scanning and current_screen in {
         "insert-film",
@@ -3246,19 +3215,35 @@ def _show_tty_warning(text: str):
         logging.error("Failed to write tty1 warning: %s", exc)
 
 
+def _reset_panel():
+    global current_screen, menu_mode, target_mode, preview_zoom, raw_preview, pending_overlay
+    display.controls.ready = False
+    display.controls.reset()
+    state.panel = state.setup_request = None
+    state.overlay_retry = pending_overlay = None
+    if preview_zoom:
+        preview_zoom = 0
+        raw_preview = None
+        if camera_running:
+            _apply_zoom()
+    if _menu_active():
+        _discard_menu()
+        state.displayed_panel = None
+        current_screen = None
+    # A rejected destination still needs a decision after a reset.
+    if target_validation_error:
+        menu_mode = target_mode = True
+
+
 def _enter_sleep_mode():
-    global sleep_mode, preview_started, camera_running, current_screen
+    global sleep_mode, preview_started, camera_running
     global preview_zoom, raw_preview, shutter_speed
-    global remote_panel, menu_mode
     if (update_in_progress or state.scanning or logs_in_progress or _transfer_busy()
             or (state.target_probe and state.target_probe.is_alive())):
         logging.info("Sleep deferred until file transfer finishes")
         return
-    _reset_update_selection()
-    if remote_panel is not None:
-        remote_panel = None
-        current_screen = None
-        menu_mode = False
+    _reset_panel()
+    state.displayed_panel = None
     state.target_probe = None
     state.target_failed = True
     state.retry_target_at = 0
@@ -3273,11 +3258,6 @@ def _enter_sleep_mode():
     preview_zoom = 0
     raw_preview = None
     logging.info("Entering sleep mode")
-    if wifi_mode:
-        _wifi_cancel(redraw=False)
-    if pairing_mode:
-        _cancel_pairing_mode(redraw=False)
-        current_screen = None
     try:
         GPIO.output(UC_POWER_GPIO, GPIO.LOW)
     except Exception:
@@ -3305,29 +3285,26 @@ def _enter_sleep_mode():
     display.screen(mode="Asleep")
 
 def _exit_sleep_mode():
-    global overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, sleep_mode, pairing_mode
-    global power_warning_active, usb3_warning_active, usb_speed_warning_logged, usb_power_warning_logged
-    global last_usb_power_check, last_usb_speed_check, idle_since
+    global overlay_ready, overlay_supported, overlay_retry_count, sleep_mode
+    global last_usb_power_check, idle_since, current_screen
     logging.info("Waking up")
     display.screen(mode="Waking up…")
-    display.controls.reset()
+    _reset_panel()
+    state.needs_setup = True
     idle_since = None
-    if pairing_mode:
-        _cancel_pairing_mode(redraw=False)
-    subprocess.run(
-        ["sudo", "systemctl", "start", "filmkorn-wake.service"],
-        check=False,
-    )
+    # The wake unit owns the optional framebuffer, vcgencmd and backlight.
     try:
-        with open("/sys/class/graphics/fb0/blank", "w") as blank:
-            blank.write("0")
-    except Exception:
-        pass
-    subprocess.run(["/usr/bin/vcgencmd", "display_power", "1"], check=False)
+        result = subprocess.run(["sudo", "systemctl", "start", "filmkorn-wake.service"], check=False)
+        if result.returncode:
+            logging.warning("Wake service exited with status %s", result.returncode)
+    except OSError:
+        logging.exception("Cannot start the wake service")
     try:
         GPIO.output(UC_POWER_GPIO, GPIO.HIGH)
     except Exception:
-        pass
+        logging.exception("Cannot power the controller")
+        display.screen(mode="Asleep")
+        return
     if not no_camera and camera is not None:
         if preview_started:
             try:
@@ -3343,35 +3320,14 @@ def _exit_sleep_mode():
         display.screen(mode="No camera connected")
         _show_tty_warning("No Camera Connected")
     overlay_retry_count = 0
-    overlay_retry_timer = None
-    # Restore appropriate screen after wake
-    if menu_mode:
-        # If we were in the menu, restore the menu screen
-        threading.Timer(0.5, _show_menu_screen).start()
-    elif update_mode:
-        _show_update_selection()
-    elif awb_mode:
-        threading.Timer(0.5, _show_awb_selection).start()
-    elif target_mode:
-        threading.Timer(0.5, _show_target_selection).start()
-    elif unpair_mode:
-        threading.Timer(0.5, _show_unpair_confirmation).start()
-    else:
-        screen_to_show = current_screen
-        if screen_to_show in {"too-much-power", "no-usb3-drive"}:
-            screen_to_show = last_status_screen
-        if screen_to_show or last_status_screen:
-            screen_to_show = screen_to_show or last_status_screen
-            threading.Timer(0.5, show_screen, args=(screen_to_show,)).start()
-        else:
-            threading.Timer(0.5, show_ready_to_scan).start()
+    # The initialization reply supplies the current film and exposure state.
+    current_screen = "no-camera-connected" if no_camera else None
     sleep_mode = False
-    power_warning_active = False
-    usb3_warning_active = False
-    usb_speed_warning_logged = False
-    usb_power_warning_logged = False
+    _clear_usb_speed_warning()
     last_usb_power_check = 0.0
-    last_usb_speed_check = 0.0
+    if power_warning_active:
+        _check_usb_power_warning(after_wake=True)
+
 
 def _poll_sleep_button(now: float) -> bool:
     global last_sleep_button_state, last_sleep_button_change, last_sleep_toggle
@@ -3930,8 +3886,9 @@ def tell_arduino(command: Command) -> bool:
             logging.warning(
                 f"Attempt {attempt + 1}: Got no I2C answer when telling the Arduino something (errno={e.errno})."
             )
-            sleep(retry_delay)
-            retry_delay *= 2  # exponential backoff
+            if attempt + 1 < max_retries:
+                sleep(retry_delay)
+                retry_delay *= 2  # exponential backoff
     logging.error("Failed to communicate with Arduino after several attempts.")
     return False
 
@@ -4000,8 +3957,114 @@ def _end_transport(command, token):
     return False
 
 
+class Page(enum.IntEnum):
+    # MenuState on the controller
+    IDLE, MAIN, UPDATE, PAIRING, AWB, TARGET, WIFI, LOGS, UNPAIR, LOCALE, FILMEND, REMOTE = range(12)
+
+
+def _panel_page():
+    if not menu_mode:
+        return Page.IDLE
+    for active, page in ((update_mode, Page.UPDATE), (pairing_mode, Page.PAIRING),
+                         (awb_mode, Page.AWB), (target_mode, Page.TARGET),
+                         (wifi_mode, Page.WIFI), (logs_mode, Page.LOGS),
+                         (unpair_mode, Page.UNPAIR), (locale_mode, Page.LOCALE),
+                         (filmend_mode, Page.FILMEND), (remote_panel is not None, Page.REMOTE)):
+        if active:
+            return page
+    return Page.MAIN
+
+
+class PanelStatus(NamedTuple):
+    session: int
+    revision: int
+    page: int
+    row: int
+    event: int
+    count: int
+    duty: int
+
+
+def _read_panel_status():
+    reg = Command.PANEL_STATUS.value
+    try:
+        data = arduino.read_i2c_block_data(arduino_i2c_address, reg, 14)
+    except OSError:
+        return None
+    if len(data) != 14 or data[:2] != [reg, 1] or data[-1] != _crc8(data[:-1]):
+        return None
+    panel = PanelStatus(*struct.unpack("<IHBBBBB", bytes(data[2:-1])))
+    if panel.count == len(BASE_MENU_ITEMS) + 1 and panel.row < panel.count and panel.page < len(Page):
+        return panel
+    return None
+
+
+def _panel_command():
+    global menu_selected
+    display.controls.suspend()
+    panel = _read_panel_status()
+    if not panel:
+        return None
+    if state.panel and state.panel.session != panel.session:
+        state.needs_setup = True
+        return None
+    if state.setup_request:
+        # Either the request or the single-use reply went missing.
+        tell_arduino(state.setup_request)
+        return None
+    if not panel.event or panel == state.panel:
+        return None  # Retry the acknowledgement without repeating the action.
+    state.panel = panel
+    if panel.event == Command.NEEDS_SETUP.value:
+        state.needs_setup = True
+        return None
+    if panel.event in (Command.MENU_NEXT.value, Command.MENU_PREV.value):
+        menu_selected = panel.row
+        _show_menu_screen()
+        return None
+    if panel.event == Command.MOTOR_CALIB_RESULT.value:
+        result = [panel.event, panel.duty, panel.duty ^ 255]
+        return result + [_crc8(result)]
+    return [panel.event, panel.count, 0, 0]
+
+
+def _ack_panel():
+    panel = state.panel
+    if not panel or state.needs_setup or state.scanning or sleep_mode or shutting_down:
+        return
+    page = _panel_page()
+    if state.setup_request or state.overlay_retry or not overlay_supported or no_camera or mcu_flash_in_progress:
+        return
+    if panel.event == Command.CALIB_MOTOR_START.value:
+        return  # The controller will send its result after braking.
+    if panel.event or page != panel.page:
+        display.controls.suspended = True
+        row = menu_selected if menu_mode else 0
+        if state.displayed_panel != (page, row):
+            return
+        # The same write is safe after either kind of bus failure. Read
+        # back the new revision even when the OS reported a write error.
+        _transport_write(Command.PANEL_ACK, panel.session, struct.pack("<HBB", panel.revision, page, row))
+        result = _read_panel_status()
+        if (not result or result.session != panel.session or result.event or
+                result.revision != ((panel.revision + 1) & 0xffff) or (result.page, result.row) != (page, row)):
+            return
+        state.panel = result
+        display.controls.suspended = page in (Page.REMOTE, Page.PAIRING, Page.WIFI)
+
+
+def _legacy_exit(command):
+    if state.panel is None and not tell_arduino(command):
+        state.needs_setup = True
+
+
 def _configure_controller():
     state.needs_setup = True
+    display.controls.ready = False
+    display.controls.reset()
+    if globals().get("arduino") is None or globals().get("arduino_i2c_address") is None:
+        show_screen("controller-error")
+        return
     duty = _load_motor_calib()
     mode = FILMEND_OPTIONS[filmend_stored_idx][1]
     status = _read_transport_status()
@@ -4019,10 +4082,19 @@ def _configure_controller():
         status = _read_transport_status()
         if not status or status.armed or (status.token, status.duty, status.mode) != (token, duty, mode):
             continue
+        panel = _read_panel_status()
+        if not panel or panel.session != token or panel.event != Command.NEEDS_SETUP.value:
+            logging.error("Controller did not confirm the panel protocol")
+            continue
         _transport_write(Command.ARM, token)
         status = _read_transport_status()
         if status and status.armed and (status.token, status.duty, status.mode) == (token, duty, mode):
             state.needs_setup = False
+            state.panel = panel
+            state.setup_request = Command.TELL_INITVALUES
+            display.controls.suspended = True
+            if target_mode and target_validation_error:
+                _show_target_validation_error()
             if current_screen == "controller-error":
                 show_ready_to_scan()
             tell_arduino(Command.TELL_INITVALUES)
@@ -4419,59 +4491,64 @@ def _dmesg_power_warning() -> Optional[str]:
     args = ["dmesg"]
     if dmesg_since:
         args.extend(["--since", dmesg_since])
-    result = subprocess.run(
-        args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    try:
+        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return None
     if result.returncode != 0:
         return None
+    warning = None
     for line in result.stdout.splitlines():
         lower = line.lower()
-        if "over-current" in lower:
+        if "over-current" in lower or "insufficient power" in lower:
             return line.strip()
         if "undervoltage" in lower or "under-voltage" in lower:
-            return line.strip()
-        if "insufficient power" in lower:
-            return line.strip()
-    return None
+            warning = line.strip()
+        elif warning and ("voltage normalised" in lower or "voltage normalized" in lower):
+            warning = ""
+    return warning
 
-def _check_usb_power_warning() -> None:
+
+def _check_usb_power_warning(*, after_wake=False) -> None:
     global last_usb_power_check, usb_power_warning_logged, power_warning_active
     now = time.monotonic()
-    if now - last_usb_power_check < USB_POWER_CHECK_INTERVAL_S:
+    if not after_wake and now - last_usb_power_check < USB_POWER_CHECK_INTERVAL_S:
         return
     last_usb_power_check = now
     warning_line = _dmesg_power_warning()
-    if not usb_power_warning_logged and warning_line:
-        logging.warning("Detected USB power warning in dmesg: %s", warning_line)
-        usb_power_warning_logged = True
-        power_warning_active = True
+    # Only an explicit recovery after the last undervoltage clears the
+    # latch on wake. Missing logs and over-current are inconclusive.
+    if after_wake and warning_line == "":
+        power_warning_active = usb_power_warning_logged = False
+    if warning_line:
+        if not usb_power_warning_logged:
+            logging.warning("Detected USB power warning in dmesg: %s", warning_line)
+        usb_power_warning_logged = power_warning_active = True
     if power_warning_active and not sleep_mode:
         if state.scanning:
             state.stop_scan()
         if current_screen != "too-much-power":
             show_screen("too-much-power")
 
+def _clear_usb_speed_warning():
+    global usb3_warning_active, usb_speed_warning_logged, last_usb_speed_check
+    usb3_warning_active = usb_speed_warning_logged = False
+    last_usb_speed_check = 0.0
+
+
 def _check_usb3_speed_warning() -> None:
     global last_usb_speed_check, usb_speed_warning_logged, usb3_warning_active
     now = time.monotonic()
+    if storage_location != 1 or not os.path.ismount("/mnt/usb"):
+        _clear_usb_speed_warning()
+        return
     if now - last_usb_speed_check < USB3_CHECK_INTERVAL_S:
         return
     last_usb_speed_check = now
-    if not os.path.ismount("/mnt/usb"):
-        return
     mount_device = _get_mount_device("/mnt/usb")
-    if not mount_device:
-        return
-    block_device = _get_block_device_name(mount_device)
-    if not block_device:
-        return
-    speed = _find_usb_speed(block_device)
-    if speed is None:
-        return
-    if speed >= 1000.0:
+    block_device = _get_block_device_name(mount_device) if mount_device else None
+    speed = _find_usb_speed(block_device) if block_device else None
+    if speed is None or speed >= 1000.0:
         usb_speed_warning_logged = False
         if usb3_warning_active:
             usb3_warning_active = False
@@ -4526,8 +4603,8 @@ def _ensure_controller_firmware():
         else:
             result.check_returncode()
         sleep(2)  # The programmer resets the controller even on a read.
-        if _read_transport_status() is None:
-            raise RuntimeError("The controller did not return a valid transport status")
+        if _read_transport_status() is None or _read_panel_status() is None:
+            raise RuntimeError("The controller did not confirm the transport and panel protocols")
     finally:
         mcu_flash_in_progress = False
 
@@ -4640,6 +4717,7 @@ def _switch_lsyncd_config(route):
     global storage_location, ethernet_sync_ready
     storage_location = route
     ethernet_sync_ready = False
+    _clear_usb_speed_warning()
     state.target_failed = True
     target_conf = LSYNCD_CONF_LOCAL if route else LSYNCD_CONF_NET
     if (route and not _usb_checked()) or (not route and not _is_paired()):
@@ -4743,7 +4821,13 @@ def _recover_transfer():
 
 # Camera Features
 def set_init_values(arg_bytes):
+    if (arg_bytes[1] << 8 | arg_bytes[0]) > 1023:
+        return
+    if state.setup_request == Command.TELL_INITVALUES:
+        state.setup_request = None
     if _load_board_rev() is None or (display.controls.enabled and not display.controls.ready):
+        if state.panel:
+            state.setup_request = Command.TELL_BOARD_REV
         logging.info("board_rev: requesting revision and remote support")
         tell_arduino(Command.TELL_BOARD_REV)
 
@@ -4814,6 +4898,8 @@ def _show_preview_badge(text, *, locked=False, hint=""):
 
 
 def _show_preview(zoom):
+    if no_camera:
+        return
     global preview_zoom
     state.exposure_notice_until = 0
     camera_start()
@@ -5345,7 +5431,8 @@ def set_exposure(arg_bytes):
 
 def _send_remote_button(stop_only=False):
     button = display.controls.take(display.context, stop_only)
-    if state.scanning and button == monitor.BUTTONS["stop"]:
+    if state.scanning and button in monitor.STOP_CODES:
+        button = monitor.BUTTONS["stop"]
         state.stop_requested = True
     if stop_only and state.stop_requested:
         button = monitor.BUTTONS["stop"]
@@ -5400,7 +5487,7 @@ def _apply_preferences():
 
 
 def setup():
-    global arduino, arduino_i2c_address, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
+    global arduino, arduino_i2c_address, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
     _claim_instance()
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
     
@@ -5505,7 +5592,6 @@ def setup():
         overlay_ready = False
         overlay_supported = True
         overlay_retry_count = 0
-        overlay_retry_timer = None
         raw_size = _raw_size()
         camera_config = _create_camera_config(raw_size)
         camera.configure(camera_config)
@@ -5535,8 +5621,6 @@ def setup():
             _eeprom_pairing_mtimes[path] = os.path.getmtime(path) if os.path.isfile(path) else 0.0
         except OSError:
             _eeprom_pairing_mtimes[path] = 0.0
-
-    tell_arduino(Command.MENU_EXIT)
 
     user_and_host = _read_user_and_host()
     host_path = _read_host_path()
@@ -5578,6 +5662,12 @@ def _check_pairing_file_mtimes() -> None:
 
 
 def loop():
+    _poll_overlay()
+    _poll_controller()
+    _ack_panel()
+
+
+def _poll_controller():
     global target_mode, target_validation_error, target_validation_failures, _scan_idle_since
     if mcu_flash_in_progress:
         time.sleep(0.05)
@@ -5611,6 +5701,7 @@ def loop():
             state.stop_scan()
             show_screen("transport-error")
         state.reset_gate()
+        _reset_panel()
         _configure_controller()
         return
     if received is not None and received[0] == Command.STOP_SCAN.value:
@@ -5631,6 +5722,11 @@ def loop():
     if received is None:
         _cancel_flat()
         return
+    if received[0] == Command.PANEL_EVENT.value:
+        _cancel_flat()
+        received = _panel_command()
+        if received is None:
+            return
     # Log all non-IDLE commands for diagnostics
     if received[0] != Command.IDLE.value:
         logging.debug(f"ask_arduino raw: {received}")
@@ -5679,6 +5775,25 @@ def loop():
         if command == Command.START_SCAN:
             state.start_scan(received[1:])
             return
+        if command == Command.SET_INITVALUES:
+            set_init_values(received[1:])
+            return
+        if command == Command.BOARD_REV:
+            if state.setup_request == Command.TELL_BOARD_REV:
+                state.setup_request = None
+            signature = Command.REMOTE_BUTTON.value
+            display.controls.ready = display.controls.enabled and received[2:4] == [signature, signature ^ 255]
+            letter_byte = received[1] if len(received) > 1 else 0
+            if letter_byte:
+                letter = chr(letter_byte)
+                logging.info("board_rev: received '%s' from Arduino", letter)
+                # The remote capability check also returns an ADC reading.
+                # Only first-time board detection should change the EEPROM backup.
+                if _load_board_rev() is None:
+                    _save_board_rev(letter)
+            else:
+                logging.warning("board_rev: received empty revision from Arduino")
+            return
         # Menu system commands
         if command == Command.MENU_ENTER:
             _enter_menu_mode(received[1])
@@ -5688,7 +5803,7 @@ def loop():
             _remote_menu(command)
             return
         if command == Command.LEGACY_LATENCY_ENTER:
-            tell_arduino(Command.LEGACY_LATENCY_EXIT)
+            _legacy_exit(Command.LEGACY_LATENCY_EXIT)
             return
         if command == Command.MENU_EXIT:
             _exit_menu_mode()
@@ -5788,22 +5903,6 @@ def loop():
             _enter_target_mode()
             return
         if target_mode:
-            # Special handling: if we're in validation error and receive CANCEL, 
-            # we need to re-enter target mode on Arduino since it cleared targetMode
-            if command == Command.TARGET_CANCEL and target_validation_error:
-                # User pressed Back from validation error - go back to target selection
-                # and tell Arduino to re-enter target mode
-                logging.info("target: received CANCEL while in validation error - re-entering target mode")
-                target_validation_error = False
-                target_validation_failures = []
-                target_mode = True
-                # Tell Arduino to re-enter target mode
-                try:
-                    tell_arduino(Command.TARGET_REENTER)
-                except Exception as exc:
-                    logging.warning("target: failed to tell Arduino to re-enter target mode: %s", exc)
-                _show_target_selection()
-                return
             global last_target_unknown_command
             func = {
                 Command.TARGET_PREV: _target_prev,
@@ -5852,21 +5951,6 @@ def loop():
             menu_mode = False
             _motor_calib_result(received)
             return
-        if command == Command.BOARD_REV:
-            signature = Command.REMOTE_BUTTON.value
-            display.controls.ready = display.controls.enabled and received[2:4] == [signature, signature ^ 255]
-            logging.info("Remote buttons available: %s", display.controls.ready)
-            letter_byte = received[1] if len(received) > 1 else 0
-            if letter_byte:
-                letter = chr(letter_byte)
-                logging.info("board_rev: received '%s' from Arduino", letter)
-                # The remote capability check also returns an ADC reading.
-                # Only first-time board detection should change the EEPROM backup.
-                if _load_board_rev() is None:
-                    _save_board_rev(letter)
-            else:
-                logging.warning("board_rev: received empty revision from Arduino")
-            return
         # Using a dict instead of a switch/case, mapping I2C commands to functions
         func = {
             Command.Z1_1: set_lamp_on,
@@ -5879,12 +5963,11 @@ def loop():
             Command.TOGGLE_EXPOSURE: toggle_exposure,
             Command.SHOW_INSERT_FILM: showInsertFilm,
             Command.SHOW_READY_TO_SCAN: showReadyToScan,
-            Command.SET_INITVALUES: set_init_values
         }.get(command, None)
 
         if func is not None:
             # When any menu/submenu is active, ignore scan-time commands that
-            # would overwrite the menu screen (e.g. a stale SET_INITVALUES).
+            # would overwrite the menu screen.
             if _menu_active():
                 logging.debug("Ignoring %s while in menu/submenu mode", command)
                 return

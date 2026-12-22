@@ -13,7 +13,7 @@ SKETCH = HERE.parents[1] / "scan-controller" / "scan-controller.ino"
 
 
 @unittest.skipUnless(shutil.which("c++"), "Requires a C++ compiler")
-class Transport(unittest.TestCase):
+class ControllerFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
@@ -34,6 +34,8 @@ class Transport(unittest.TestCase):
         subprocess.run(["c++", "-std=c++17", "-O2", "-I", build, HERE / "transport.cpp",
                         "-o", cls.binary], check=True)
 
+
+class Transport(ControllerFixture):
     def test_transport(self):
         for case in ("eeprom-bounds", "empty-gate", "wind-scan", "threshold", "first-edge", "partial-abort", "partial-timeout",
                      "direction-change", "held-stop", "ramp", "reverse", "calibration", "menu-reject",

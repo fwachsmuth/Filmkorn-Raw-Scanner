@@ -1,0 +1,509 @@
+"""Drive the sketch and scanner.loop together, with no camera or controller attached."""
+
+import errno
+import json
+import subprocess
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+
+from test_capture import scanner as pi
+from test_transport import ControllerFixture
+
+
+class Board:
+    def __init__(self, binary):
+        self.process = subprocess.Popen([binary, "paired"], text=True,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.fault = None
+        self.bad_status = False
+        self.last = None
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.stdout.close()
+        self.process.wait(timeout=3)
+
+    def transfer(self, *args):
+        print(*args, file=self.process.stdin, flush=True)
+        self.mode, self.row, self.motor, self.command, self.ticks, *data = map(
+            int, self.process.stdout.readline().split())
+        return data
+
+    def read_i2c_block_data(self, address, register, size):
+        reply = self.transfer(-size, register)
+        if self.bad_status and register == 147:
+            reply[9] ^= 1
+        return reply
+
+    def write_i2c_block_data(self, address, register, data):
+        self.last = (len(data) + 1, register, *data)
+        if self.fault != "lost":
+            self.transfer(*self.last)
+        if self.fault:
+            raise OSError(errno.EIO, self.fault)
+
+    def write_byte(self, address, register):
+        self.write_i2c_block_data(address, register, [])
+
+    def key(self, name):
+        a, b = {"up": (50, 0), "back": (140, 0), "down": (0, 310), "ok": (0, 140),
+                "stop": (0, 1023), "release": (0, 0)}[name]
+        self.transfer(0, a, b)
+
+
+class Buttons(ControllerFixture):
+    def setUp(self):
+        self.patch(pi, create=True, arduino_i2c_address=42, arduino=None, camera=MagicMock(),
+                   no_camera=False, state=pi.State(), display=pi.monitor.Monitor(), ssh_subprocess=None,
+                   _check_pairing_file_mtimes=MagicMock(), GPIO=MagicMock(), _scan_idle_since=None,
+                   current_screen="insert-film", idle_since=None, sleep_mode=False,
+                   last_status_screen=None, ready_screen_polling=True, ready_to_scan=False,
+                   overlay_cache={}, overlay_supported=True, pending_overlay=None, overlay_ready=True,
+                   overlay_retry_count=0, preview_started=True, camera_running=True, storage_location=0,
+                   preview_size=(640, 480), shutter_speed=None, last_shutter_value=None,
+                   _load_board_rev=lambda: "F", _load_awb_setting=lambda: 0, _load_target_setting=lambda: 0,
+                   _load_motor_calib=lambda: 100, _load_filmend_setting=lambda: 0, _load_wifi_networks=lambda: [],
+                   preview_zoom=0, raw_preview=None, _get_current_tag=lambda: "v1", _list_tags=lambda: [pi.Release("v2", "2" * 40)], _fetch_tags=lambda: True,
+                   filmend_stored_idx=0, awb_stored_idx=0, target_stored_idx=0, sleep=MagicMock(),
+                   menu_selected=0, menu_scroll_offset=0, remote_panel=None, MENU_ITEMS=pi.BASE_MENU_ITEMS,
+                   menu_mode=False, unpair_mode=False, unpair_confirmation_mode=False, awb_mode=False,
+                   wifi_mode=False, update_mode=False, update_confirmation_mode=False, update_tags=[],
+                   update_selected=0, locale_mode=False, pairing_mode=False, filmend_mode=False,
+                   target_mode=False, target_validation_error=False, usb3_warning_active=False,
+                   power_warning_active=False, last_usb_speed_check=0, usb_speed_warning_logged=False,
+                   last_usb_power_check=0, usb_power_warning_logged=False, pairing_exit_pending=False,
+                   default_scaler_crop=None, _transfer_busy=lambda: False, target_validation_failures=[],
+                   RemotePanel=MagicMock(), _enter_pairing_mode=self.pairing)
+        self.patch(pi.subprocess, run=MagicMock(return_value=MagicMock(returncode=0)))
+        pi.camera.capture_metadata.return_value = {"ScalerCrop": (0, 0, *pi.FULL_RESOLUTION)}
+        self.private = np.full((480, 640, 4), 35, dtype=np.uint8)
+        pi.RemotePanel.return_value.render.return_value = self.private
+        self.patch(errno, create=True, EREMOTEIO=121)
+        self.patch(pi.threading, Thread=MagicMock(), Timer=MagicMock())
+        self.patch(pi.time, sleep=MagicMock())
+        pi.display.controls.enabled = True
+        self.boot()
+
+    def pairing(self):
+        pi.pairing_mode = True
+        pi.show_update_screen(["test password"])
+
+    def patch(self, obj, **kwargs):
+        p = patch.multiple(obj, **kwargs)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def boot(self):
+        self.board = pi.arduino = Board(self.binary)
+        self.addCleanup(self.board.close)
+        for _ in range(5):
+            self.board.key("release")
+            pi.loop()
+
+    def press(self, name):
+        self.board.key(name)
+        pi.loop()
+
+    def settings(self, row=0):
+        self.remote("settings")
+        for _ in range(row):
+            self.press("down")
+        self.main(row)
+
+    def main(self, row):
+        self.assertEqual((pi.current_screen, pi.menu_selected, pi.display.mode), ("menu", row, "Menu"))
+        self.assertEqual((self.board.mode, self.board.row, self.board.motor), (1, row, 0))
+
+    def remote(self, button):
+        display = pi.display
+        controls = display.controls
+        self.assertTrue(controls.press(button, controls.ticket(display.context), display.context))
+        self.assertTrue(pi._send_remote_button())
+        self.press("release")
+
+    def idle(self):
+        self.assertFalse(pi._menu_active())
+        self.assertEqual(pi.display.mode, "Status")
+        self.assertEqual((self.board.mode, self.board.motor), (0, 0))
+
+    def test_reset_back_or_no(self):
+        self.settings(9)
+        for key in ("back", "ok"):
+            self.press("ok")
+            self.assertTrue(pi.unpair_mode)
+            self.press(key)
+            self.main(9)
+        self.press("ok")
+        self.assertTrue(pi.unpair_mode)
+        self.assertEqual(self.board.motor, 0)
+        self.press("stop")
+        self.idle()
+
+    def test_wifi_stop(self):
+        self.settings(4)
+        self.press("ok")
+        self.assertTrue(pi.wifi_mode)
+        self.press("stop")
+        self.idle()
+
+    def test_update_back_twice(self):
+        self.settings(7)
+        self.press("ok")
+        self.press("ok")
+        self.assertTrue(pi.update_confirmation_mode)
+        self.press("back")
+        self.assertTrue(pi.update_mode)
+        self.assertFalse(pi.update_confirmation_mode)
+        self.assertEqual(self.board.mode, 2)
+        self.press("back")
+        self.main(7)
+
+    def test_update_stop(self):
+        self.settings(7)
+        self.press("ok")
+        self.press("ok")
+        self.assertTrue(pi.update_confirmation_mode)
+        self.press("stop")
+        self.idle()
+
+    def test_two_arrows_before_poll(self):
+        self.settings()
+        self.board.key("down")
+        self.press("down")
+        self.main(2)
+        self.remote("back")
+        self.remote("back")
+        self.remote("back")
+        self.main(10)
+        self.press("down")
+        self.main(0)
+
+    def test_lost_reply_cannot_start_calibration(self):
+        self.settings()
+        self.board.key("down")
+        pi.ask_arduino()  # Receiver discarded a completed Wire transaction.
+        before = self.board.ticks
+        self.press("ok")
+        self.assertLess(self.board.ticks - before, 100 * 64)
+        self.main(1)
+        self.assertTrue(pi.display.controls.local_only)
+
+    def test_awb_write_failure(self):
+        self.settings(3)
+        self.press("ok")
+        self.board.fault = "lost"
+        self.press("ok")
+        self.board.fault = None
+        pi.loop()
+        self.main(3)
+        self.press("down")
+        self.main(4)
+
+    def test_reset_drops_menu_and_restores_controls(self):
+        self.settings()
+        self.boot()
+        self.idle()
+        self.assertIsNotNone(pi.shutter_speed)
+        self.assertTrue(pi.display.controls.ready)
+
+    def test_menu_stop_brakes_wind(self):
+        self.press("ok")
+        self.assertNotEqual(self.board.motor, 0)
+        self.board.write_i2c_block_data(42, 140, [69, 186])
+        self.press("release")
+        self.assertEqual(self.board.motor, 0)
+
+    def test_drive_removed_in_settings(self):
+        pi.storage_location = 1
+        self.patch(pi, _usb_checked=lambda: False, _get_mount_device=lambda _: "/dev/sda",
+                   _get_block_device_name=lambda _: "sda", _find_usb_speed=lambda _: 480)
+        with patch.object(pi.os.path, "ismount", return_value=True):
+            pi._check_usb3_speed_warning()
+        self.assertEqual(pi.current_screen, "no-usb3-drive")
+        self.settings()
+        self.press("back")
+        self.idle()
+        self.assertEqual(pi.current_screen, "no-drive-connected")
+
+    def test_unsupported_overlay(self):
+        pi.camera.set_overlay.side_effect = RuntimeError("Overlays not supported")
+        self.remote("settings")
+        self.assertEqual(pi.display.mode, "Menu")
+        self.assertFalse(pi.display.controls.ready)
+
+    def test_write_applied_before_error_and_late_duplicate(self):
+        self.settings(3)
+        self.press("ok")
+        self.board.fault = "applied"
+        self.press("ok")
+        self.board.fault = None
+        self.main(3)
+        previous = self.board.last
+        self.remote("step")
+        self.board.transfer(*previous)
+        self.main(4)
+        self.press("ok")
+        self.assertTrue(pi.wifi_mode)
+        self.assertFalse(pi.display.controls.ready)
+        self.assertFalse(pi.display.controls.press("stop", None, pi.display.context))
+        self.assertNotIn("stopOnly", json.loads(pi.display.snapshot({}, control=True)))
+        self.board.write_i2c_block_data(42, 140, [67, 188])  # Remote Back in a private page
+        self.press("release")
+        self.assertTrue(pi.wifi_mode)
+        self.press("back")
+        self.main(4)
+        self.remote("reverse")
+        self.idle()
+
+    def test_unconfirmed_row_inhibits_ok_until_next_press(self):
+        self.settings()
+        self.board.bad_status = True
+        self.press("down")
+        self.assertEqual(pi.menu_selected, 0)
+        self.assertFalse(pi.display.controls.ready)
+        self.board.bad_status = False
+        self.board.fault = "lost"
+        self.press("release")
+        self.assertEqual(pi.menu_selected, 1)
+        self.assertFalse(pi.display.controls.ready)
+        before = self.board.ticks
+        self.press("ok")
+        self.assertLess(self.board.ticks - before, 100 * 64)
+        self.board.fault = None
+        pi.loop()
+        self.main(1)
+        with patch.object(pi, "_save_motor_calib") as save:
+            self.press("ok")
+            save.assert_called_once_with(255)
+        self.assertGreater(self.board.ticks - before, 3000 * 64)
+        self.assertEqual(self.board.motor, 0)
+
+    def test_deferred_pairing_exit_retries(self):
+        self.settings(5)
+        self.press("ok")
+        self.assertIsNone(pi.display.overlay)
+        self.assertFalse(pi.display.controls.ready)
+        self.board.fault = "lost"
+        pi._cancel_pairing_mode()
+        pi.loop()
+        self.assertFalse(pi.display.controls.ready)
+        self.board.fault = None
+        pi.loop()
+        self.main(5)
+        self.remote("step")
+        self.main(6)
+
+    def test_confirmed_reset_restarts_before_any_other_press(self):
+        self.settings(9)
+        with patch.object(pi, "_reset_settings") as reset, patch.object(pi, "_transfer_busy", return_value=False), \
+                patch.object(pi, "unpair_in_progress", False):
+            self.press("ok")
+            self.press("down")
+            with self.assertRaises(SystemExit) as restart:
+                self.press("ok")
+            self.assertEqual(restart.exception.code, 75)
+            reset.assert_called_once()
+
+    def test_reset_and_wake_from_settings_pages(self):
+        for sleep in (False, True):
+            for row in (None, 0, 2, 3, 4, 5, 6, 7, 9, 10):
+                with self.subTest(sleep=sleep, row=row):
+                    self.settings(row or 0)
+                    if row is not None:
+                        self.press("ok")
+                        self.assertGreater(self.board.mode, 1)
+                    if sleep:
+                        pi._enter_sleep_mode()
+                        self.assertEqual(pi.display.mode, "Asleep")
+                        pi._exit_sleep_mode()
+                        self.assertFalse(pi.sleep_mode)
+                        self.assertFalse(pi.display.controls.ready)
+                    self.boot()
+                    self.idle()
+                    self.assertTrue(pi.display.controls.ready)
+                    self.assertIsNotNone(pi.shutter_speed)
+                    self.assertEqual(self.board.motor, 0)
+
+    def test_init_and_board_requests_retry_after_dropped_replies(self):
+        self.settings(3)
+        self.press("ok")
+        pi.state.needs_setup = True
+        pi._reset_panel()
+        pi.loop()
+        for cmd in (pi.Command.SET_INITVALUES, pi.Command.BOARD_REV):
+            self.assertEqual(pi.ask_arduino()[0], cmd.value)
+            self.press("ok")
+            self.assertEqual(self.board.motor, 0)
+            self.assertFalse(pi.display.controls.ready)
+            pi.loop()
+        self.idle()
+        self.assertTrue(pi.display.controls.ready)
+
+    def test_firmware_mismatch_never_arms(self):
+        pi.state.needs_setup = True
+        self.board.bad_status = True
+        pi.loop()
+        self.assertTrue(pi.state.needs_setup)
+        self.assertFalse(pi._read_transport_status().armed)
+        self.assertFalse(pi.display.controls.ready)
+        self.board.bad_status = False
+        for _ in range(3):
+            pi.loop()
+        self.assertTrue(pi.display.controls.ready)
+
+    def test_wake_orders_service_controller_camera(self):
+        for failure in (None, 1, FileNotFoundError()):
+            with self.subTest(failure=failure):
+                pi._enter_sleep_mode()
+                order = []
+                def wake(args, **kwargs):
+                    self.assertEqual(args[-1], "filmkorn-wake.service")
+                    order.append("service")
+                    if isinstance(failure, FileNotFoundError):
+                        raise failure
+                    return MagicMock(returncode=failure)
+
+                pi.subprocess.run.side_effect = wake
+                pi.GPIO.output.side_effect = lambda pin, value: order.append("controller")
+                pi.camera.start.side_effect = lambda: order.append("camera")
+                pi._exit_sleep_mode()
+                self.assertEqual(order, ["service", "controller", "camera"])
+                pi.subprocess.run.side_effect = None
+                self.assertFalse(pi.display.controls.ready)
+                self.boot()
+                self.idle()
+
+    def test_controller_power_failure_keeps_wake_available(self):
+        pi._enter_sleep_mode()
+        pi.GPIO.output.side_effect = OSError("no power")
+        with self.assertLogs(level="ERROR"):
+            pi._exit_sleep_mode()
+        self.assertTrue(pi.sleep_mode)
+        self.assertEqual(pi.display.mode, "Asleep")
+        self.assertFalse(pi.display.controls.ready)
+        pi.camera.start.assert_not_called()
+
+    def test_target_error_survives_reboot(self):
+        self.settings(6)
+        self.press("ok")
+        pi.target_validation_error = True
+        pi.target_validation_failures = ["ping"]
+        self.boot()
+        self.assertTrue(pi.target_mode)
+        self.assertEqual(self.board.mode, pi.Page.TARGET)
+        self.assertTrue(pi.display.controls.ready)
+        self.press("back")
+        self.assertFalse(pi.target_validation_error)
+        self.assertEqual(self.board.mode, pi.Page.TARGET)
+        self.press("back")
+        self.main(6)
+
+    def test_overlay_retries_without_another_redraw(self):
+        self.settings()
+        pi.camera.set_overlay.side_effect = RuntimeError("Overlays not supported")
+        self.press("down")
+        self.assertTrue(pi.display.controls.local_only)
+        self.assertFalse(pi.display.controls.ready)
+        view = json.loads(pi.display.snapshot({}, control=True))
+        self.assertNotIn("ticket", view)
+        self.assertTrue(view["stopOnly"])
+        self.assertNotIn("stopOnly", json.loads(pi.display.snapshot({})))
+        before = self.board.ticks
+        self.press("ok")
+        self.assertLess(self.board.ticks - before, 100 * 64)
+        for _ in range(3):
+            with patch.object(pi.time, "monotonic", return_value=pi.state.overlay_retry[0]):
+                pi.loop()
+        self.assertEqual(pi.overlay_retry_count, 4)
+        pi.camera.set_overlay.side_effect = None
+        with patch.object(pi.time, "monotonic", return_value=pi.state.overlay_retry[0]):
+            pi.loop()
+        self.main(1)
+        self.assertIsNone(pi.state.overlay_retry)
+        self.assertTrue(pi.display.controls.ready)
+        self.assertTrue(pi.display.controls.local_only)
+
+    def test_private_overlay_retry_never_publishes_secrets(self):
+        self.settings(10)
+        pi.camera.set_overlay.side_effect = RuntimeError("Overlays not supported")
+        self.press("ok")
+        for _ in range(9):
+            self.assertEqual(pi.display.mode, pi.monitor.PRIVATE_SCREEN)
+            self.assertIsNone(pi.display.overlay)
+            self.assertNotIn("ticket", json.loads(pi.display.snapshot({}, control=True)))
+            self.assertFalse(any(value[0] is self.private for value in pi.display._cached.values()))
+            with patch.object(pi.time, "monotonic", return_value=pi.state.overlay_retry[0]):
+                pi.loop()
+        self.assertFalse(pi.overlay_supported)
+        self.assertIsNone(pi.state.overlay_retry)
+        self.assertFalse(pi.display.controls.ready)
+        self.press("ok")
+        pi.RemotePanel.return_value.confirm.assert_not_called()
+        pi.camera.set_overlay.side_effect = None
+        pi._enter_sleep_mode()
+        pi._exit_sleep_mode()
+        self.boot()
+        self.idle()
+        self.assertIsNone(pi.remote_panel)
+
+    def test_unmount_and_target_switch_clear_speed_advisory(self):
+        pi.storage_location = 1
+        pi.usb3_warning_active = True
+        with patch.object(pi.os.path, "ismount", return_value=False):
+            pi._check_usb3_speed_warning()
+        self.assertFalse(pi.usb3_warning_active)
+        pi.usb3_warning_active = True
+        pi.storage_location = 0
+        pi.show_screen("transport-error")
+        self.assertEqual(pi.current_screen, "transport-error")
+        self.assertFalse(pi.usb3_warning_active)
+
+    def test_power_fault_requires_explicit_recovery(self):
+        for log, blocked in (("Under-voltage detected", True), ("", True),
+                             ("Under-voltage detected\nVoltage normalised", False),
+                             ("Under-voltage detected\nVoltage normalised\nUnder-voltage detected", True),
+                             ("over-current\nVoltage normalised", True)):
+            with self.subTest(log=log):
+                pi.power_warning_active = True
+                pi.subprocess.run.return_value = MagicMock(returncode=0, stdout=log)
+                pi._check_usb_power_warning(after_wake=True)
+                self.assertEqual(pi.power_warning_active, blocked)
+
+    def test_missing_menu_pixels_do_not_acknowledge_calibration(self):
+        self.settings()
+        with patch.object(pi, "_build_menu_overlay", return_value=None):
+            self.press("down")
+        self.assertFalse(pi.display.controls.ready)
+        before = self.board.ticks
+        self.press("ok")
+        self.assertLess(self.board.ticks - before, 100 * 64)
+        self.press("down")
+        self.main(2)
+
+    def test_wrong_ack_and_stale_direction_are_harmless(self):
+        self.settings()
+        self.board.key("down")
+        status = pi._read_panel_status()
+        pi._transport_write(pi.Command.PANEL_ACK, status.session,
+                            bytes([status.revision, 0, pi.Page.MAIN, 0]))
+        self.assertEqual(pi._read_panel_status(), status)
+        self.press("release")
+        self.main(1)
+        self.press("back")
+        self.idle()
+        self.board.write_i2c_block_data(42, 140, [71, 184])
+        self.press("release")
+        self.assertEqual(self.board.motor, 0)
+
+    def test_no_controller_and_no_camera_hold_controls(self):
+        pi.state.needs_setup = True
+        with patch.object(pi, "arduino", None):
+            pi.loop()
+            self.assertTrue(pi.state.needs_setup)
+            self.assertFalse(pi.display.controls.ready)
+        pi.no_camera = True
+        self.boot()
+        self.assertFalse(pi.display.controls.ready)
+        self.press("ok")
+        self.assertEqual(self.board.motor, 0)

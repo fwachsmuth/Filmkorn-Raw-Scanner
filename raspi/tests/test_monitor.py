@@ -256,6 +256,22 @@ class MonitorTest(unittest.TestCase):
         fetch(202, "control", "step", **ticket)
         self.assertEqual(self.display.controls.take(self.display.context), 6)
         fetch(409, "control", "step", **ticket)
+        self.display.screen(mode="Menu")
+        ticket = {"X-Ticket": json.loads(fetch(200, "control"))["ticket"]}
+        fetch(202, "control", "step", **ticket)
+        self.display.controls.suspend()
+        self.assertIsNone(self.display.controls.take(self.display.context))
+        self.assertTrue(json.loads(fetch(200, "control"))["stopOnly"])
+        self.assertNotIn("stopOnly", json.loads(fetch(200, "test")))
+        fetch(409, "control", "forward", **ticket)
+        fetch(202, "control", "stop")
+        self.display.controls.suspend()
+        self.display.screen(mode="Status")
+        self.assertEqual(self.display.controls.take(self.display.context, stop_only=True), 69)
+        for mode in monitor.PRIVATE_SCREENS:
+            self.display.screen(mode=mode)
+            self.assertNotIn("stopOnly", json.loads(fetch(200, "control")))
+            fetch(409, "control", "stop")
 
     def test_remote_stop_preempts_motion_and_cancels_stale_requests(self):
         buttons = self.display.controls

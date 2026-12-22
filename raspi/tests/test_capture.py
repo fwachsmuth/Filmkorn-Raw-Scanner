@@ -294,15 +294,18 @@ class Capture(unittest.TestCase):
             self.complete_setup()
             run.assert_any_call(["sudo", "systemctl", "start", "filmkorn-wake.service"], check=False)
             self.camera.start.assert_called_once()
-            display.screen(mode="Status")
+            scanner.current_screen = "insert-film"
+            scanner._set_overlay(np.zeros((8, 8, 4), dtype="u1"))
             self.assertFalse(controls.ready)
             self.send(scanner.Command.SET_INITVALUES, 500)
             scanner.tell_arduino.assert_any_call(scanner.Command.TELL_BOARD_REV)
+            panel = [147, 1, 23, 0, 0, 0, 1, 0, 0, 0, 0, 11, 255]
+            scanner.arduino.read_i2c_block_data.return_value = panel + [scanner._crc8(panel)]
             self.send(scanner.Command.BOARD_REV, ord("F") + (140 << 8), 115)
             self.assertTrue(controls.ready)
             self.assertFalse(scanner._send_remote_button())
             self.assertEqual([c.args[1] for c in scanner.arduino.write_i2c_block_data.call_args_list],
-                             [143, 144])
+                             [143, 144, 148])
 
     def test_monitor_hides_pairing_and_skips_transport_frames(self):
         overlay = np.zeros((480, 640, 4), dtype="u1")
@@ -701,6 +704,8 @@ class Capture(unittest.TestCase):
         for flags, token, duty, mode in [(0, 0, 100, 0), (0, 23, 174, 1), (1, 23, 174, 1)]:
             data = list(struct.pack("<BBBBIHH", 142, flags, duty, mode, token, 0, 0))
             replies.append(data + [scanner._crc8(data)])
+        panel = [147, 1, 23, 0, 0, 0, 0, 0, 0, 0, 82, 11, 255]
+        replies.insert(2, panel + [scanner._crc8(panel)])
         with patch.multiple(scanner, _read_transport_status=read_status, filmend_stored_idx=1,
                             _load_motor_calib=lambda: 174), \
                 patch.object(scanner.secrets, "randbelow", return_value=22), \

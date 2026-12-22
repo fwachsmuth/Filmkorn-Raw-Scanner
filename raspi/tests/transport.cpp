@@ -150,6 +150,31 @@ void positionForward() {
   panel();
 }
 
+// Exercise the real Wire callbacks from Python, including failed reads and writes.
+void paired() {
+  int n, a, b;
+  while (std::scanf("%d", &n) == 1) {
+    if (n == 0) {
+      CHECK(std::scanf("%d%d", &a, &b) == 2);
+      panel(a,b);
+      panel();
+    } else {
+      Wire.index = 0;
+      Wire.size = n < 0 ? 1 : n;
+      for (int i = 0; i < Wire.size; ++i) {
+        CHECK(std::scanf("%d", &a) == 1);
+        Wire.data[i] = a;
+      }
+      i2cReceive(Wire.size);
+      if (n < 0) i2cRequest();
+    }
+    std::printf("%d %d %d %d %u", menuState, menuSelected, motorState, nextPiCmd, ticks);
+    for (int i = 0; i < -n; ++i) std::printf(" %d", Wire.data[i]);
+    std::puts("");
+    std::fflush(stdout);
+  }
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   pins[FILM_END_PIN] = HIGH;
@@ -157,12 +182,28 @@ int main(int argc, char **argv) {
   adc[SINGLE_STEP_POT] = 900;
   setup();
   delay(900 * 64);
+  if (!std::strcmp(argv[1], "paired")) {
+    panel();
+    paired();
+    return 0;
+  }
   panel(0, 50);
   CHECK(!isScanning && !lampMode && !steps && !armed);
   packet(CMD_CONFIGURE, 1000, 100);
   CHECK(!armed);
   packet(CMD_ARM, 1000);
   CHECK(armed);
+  panel(0, 140);
+  CHECK(motorState == STOPPED);
+  Wire.index = 0;
+  Wire.size = 10;
+  Wire.data[0] = CMD_PANEL_ACK;
+  uint32_t session = 1000;
+  std::memcpy(&Wire.data[1], &session, 4);
+  std::memset(&Wire.data[5], 0, 4);
+  Wire.data[9] = crc8(Wire.data, 9);
+  i2cReceive(Wire.size);
+  CHECK(!panelEvent);
   panel();
   panel();
   i2cRequest();

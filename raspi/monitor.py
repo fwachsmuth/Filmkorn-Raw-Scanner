@@ -22,6 +22,9 @@ CONTROL_FILE = Path("/run/filmkorn-control.key")
 SAVED_CONTROL = Path.home() / ".config" / "filmkorn" / "remote.key"
 ADDRESS = ("0.0.0.0", 8777)
 PRIVATE_SCREEN = "Remote setup"
+PAIRING_SCREEN = "Pair on the scanner"
+WIFI_SCREEN = "Set up Wi-Fi on the scanner"
+PRIVATE_SCREENS = (PRIVATE_SCREEN, PAIRING_SCREEN, WIFI_SCREEN)
 
 # ControlButton values in scan-controller.ino. The menu bit prevents a late
 # navigation press from moving film after someone exits settings at the panel.
@@ -29,6 +32,7 @@ BUTTONS = {"zoom": 1, "lamp": 2, "reverse": 3, "back": 4, "stop": 5,
            "step": 6, "forward": 7, "scan": 8, "exposure": 9, "settings": 10,
            "keep": 11, "release": 12}
 MENU_BIT = 0x40
+STOP_CODES = (BUTTONS["stop"], BUTTONS["stop"] | MENU_BIT)
 
 
 class FrameDownload:
@@ -44,7 +48,7 @@ class Controls:
     """Pass one fresh action to the scanner loop. HTTP threads never touch I²C."""
 
     def __init__(self):
-        self.enabled = self.ready = False
+        self.enabled = self._ready = self.suspended = False
         self.local_only = False
         self._lock = threading.Lock()
         self._tickets = {}
@@ -54,10 +58,32 @@ class Controls:
         self._run = None
         self._renewed = 0
 
+    @property
+    def ready(self):
+        return self._ready and not self.suspended
+
+    @property
+    def stop_only(self):
+        return self._ready and self.suspended
+
+    @ready.setter
+    def ready(self, value):
+        self._ready = value
+
     def reset(self):
         with self._lock:
             self._tickets.clear()
             self._pending = self._wake = self._run = None
+            self._cancel_download()
+
+    def suspend(self):
+        # Keep a pending Stop even when a page transition fails.
+        with self._lock:
+            self.suspended = True
+            self._tickets.clear()
+            self._run = None
+            if self._pending and self._pending[0] not in STOP_CODES:
+                self._pending = None
             self._cancel_download()
 
     def _cancel_download(self):
@@ -123,7 +149,9 @@ class Controls:
                     return False
                 self._wake = (now, context)
                 return True
-            if not self.ready or name not in BUTTONS:
+            if mode in PRIVATE_SCREENS or not self._ready or name not in BUTTONS:
+                return False
+            if self.suspended and name not in ("stop", "release"):
                 return False
             code = BUTTONS[name]
             if name in ("stop", "release"):
@@ -167,12 +195,13 @@ class Controls:
             if not self._pending:
                 return None
             code, when, previous = self._pending
-            if stop_only and code != BUTTONS["stop"]:
+            urgent = code in STOP_CODES or code == BUTTONS["release"]
+            if stop_only and code not in STOP_CODES:
                 return None
             self._pending = None
-            if not self.ready:
+            if not self._ready or (self.suspended and not urgent):
                 return None
-            if code not in (BUTTONS["stop"], BUTTONS["release"]):
+            if not urgent:
                 if context != previous or time.monotonic() - when > 0.45:
                     return None
             return code
@@ -247,7 +276,9 @@ class Monitor:
                 result["pageVersion"] = self.server.page_version
             if control and mode == "Asleep" and self.controls.enabled:
                 result["wakeTicket"] = self.controls.ticket(context)
-            elif control and self.controls.ready and mode != PRIVATE_SCREEN:
+            elif control and self.controls.stop_only and mode not in PRIVATE_SCREENS:
+                result["stopOnly"] = True
+            elif control and self.controls.ready and mode not in PRIVATE_SCREENS:
                 result["ticket"] = self.controls.ticket(context)
                 result["localOnly"] = self.controls.local_only
                 if mode == "Menu":
@@ -316,7 +347,7 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.access:
             if self.path != "/press" or not self.authorized(self.server.control_auth):
                 status = 403
-            elif monitor.context[0] == PRIVATE_SCREEN:
+            elif monitor.context[0] in PRIVATE_SCREENS:
                 status = 409
             else:
                 ok = monitor.controls.press(self.headers.get("X-Button"), self.headers.get("X-Ticket"),

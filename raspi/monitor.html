@@ -349,7 +349,7 @@ function begin(button) {
     endRun(true);
     press('stop');
   }
-  if ((name === 'lamp' || name === 'stop') && ['Preview', 'Status'].includes(mode)) {
+  if (!help.hidden && (name === 'lamp' || name === 'stop') && ['Preview', 'Status'].includes(mode)) {
     hold.timer = setTimeout(() => {
       hold.fired = true;
       press(name === 'lamp' ? 'exposure' : 'settings');
@@ -414,13 +414,17 @@ function updatePanel(view) {
     wake.disabled = lastView < wakeUntil;
     wake.textContent = wake.disabled ? 'Waking up…' : wakeUntil ? 'Try waking again' : 'Wake scanner';
   }
-  panel.hidden = help.hidden = !view.ticket;
+  panel.hidden = !view.ticket && !view.stopOnly;
+  help.hidden = !view.ticket;
   download.hidden = !view.ticket || mode !== 'Preview' || !!run;
   const remote = privateLink || ticket;
   document.querySelector('section p').hidden = mode !== 'Remote setup';
   document.querySelector('header strong').textContent = remote ? 'Filmkorn Scanner' : 'Filmkorn';
   document.querySelector('header span').textContent = remote ? 'Remote' : 'Monitor';
   document.title = remote ? 'Filmkorn Scanner Remote' : 'Filmkorn · Monitor';
+  if (view.stopOnly) {
+    for (const button of buttons) button.disabled = button.dataset.key !== 'stop';
+  }
   if (!view.ticket) return;
   const menu = mode === 'Menu';
   if (menu) advanceMenu();

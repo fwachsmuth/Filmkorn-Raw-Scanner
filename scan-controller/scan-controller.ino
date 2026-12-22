@@ -23,7 +23,8 @@ The Raspi is the i2c Master (it can only be a master, and it isn't even running 
 It polls the Arduino periodically for next thing to do, which is served by the i2cRequest() fuction, attached to the 
 i2c ISR via `Wire.onRequest(i2cRequest);`in setup().
 
-The response the Arduino sends is usually just one byte right now.
+The regular poll reads five bytes. CMD_PANEL_EVENT tells the Pi to read
+CMD_PANEL_STATUS and acknowledge the displayed page with CMD_PANEL_ACK.
 */
 
 // Define the Control Buttons
@@ -169,7 +170,10 @@ enum Command : uint8_t
   CMD_ARM              = 144,
   CMD_ABORT_SCAN       = 145,
   CMD_STEP_TIMING      = 146,
-  CMD_NEEDS_SETUP      = 82
+  CMD_NEEDS_SETUP      = 82,
+  CMD_PANEL_EVENT      = 83,
+  CMD_PANEL_STATUS     = 147,
+  CMD_PANEL_ACK        = 148
 };
 
 enum ZoomMode : uint8_t {
@@ -184,7 +188,7 @@ enum FilmEndMode {
   FILMEND_NONE = 2       // skip all checks, behave as if film always present
 };
 
-enum MenuState {
+enum MenuState : uint8_t {
   MENU_IDLE,      // Normal operation
   MENU_MAIN,      // Main settings menu
   MENU_UPDATE,    // Firmware update submenu
@@ -251,24 +255,17 @@ volatile bool singleStepInProgress = false;  // true while single-step motor adv
 volatile uint32_t stepStarted = 0;
 uint8_t scanFilmEndCount = 0;  // consecutive film-end reads needed to trigger end-of-roll
 uint8_t scanFilmReturnCount = 0;
-bool updateMode = false;
-bool pairingMode = false;
-bool logsMode = false;
-bool awbMode = false;
-bool targetMode = false;
-bool wifiMode = false;
-bool localeMode = false;
-bool filmEndMenuMode = false;
 volatile uint8_t filmEndSensorMode = FILMEND_NORMAL;
-volatile bool targetReenterPending = false;
-uint32_t pairingModeEnteredAt = 0;
-bool pairingCancelPending = false;
-uint32_t pairingCancelSentAt = 0;
 uint32_t bootIgnoreUntil = 0;
 
-// Menu system
-MenuState menuState = MENU_IDLE;
-uint8_t menuSelected = 0;  // Current selection in main menu
+// The Pi acknowledges the exact page it displayed. An unread press must
+// never change OK into a transport button or start a motor calibration.
+volatile MenuState menuState = MENU_IDLE;
+volatile uint8_t menuSelected = 0;
+volatile uint32_t panelSession = 0;
+volatile uint16_t panelRevision = 0;
+volatile Command panelEvent = CMD_NONE;
+volatile bool calibrating = false;
 bool stopButtonPressed = false;
 uint32_t stopButtonPressedAt = 0;
 const uint32_t STOP_LONG_PRESS_MS = 2000;  // 2 seconds
@@ -442,11 +439,16 @@ void setup() {
 }
 
 void openSettings() {
-  menuState = MENU_MAIN;
-  menuSelected = 0;
-  stopButtonPressed = false;
-  prevButton = currentButton = NONE;
-  nextPiCmd = CMD_MENU_ENTER;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    if (!armed || panelEvent || transportActive()) return;
+    menuState = MENU_MAIN;
+    menuSelected = 0;
+    stopButtonPressed = false;
+    prevButton = currentButton = NONE;
+    nextPiCmd = CMD_NONE;
+    ++panelRevision;
+    panelEvent = CMD_MENU_ENTER;
+  }
   Serial.println(F("Menu: enter (long press STOP)"));
 }
 
@@ -551,7 +553,7 @@ void loop() {
   if (remoteRun && (uint32_t)(millis() - remoteRenewed) >= 1000 * TIMER0_PRESCALER_SCALE)
     stopMotor();
   if (bootIgnoreUntil) {
-    if (!updateMode && scaledMillis() < bootIgnoreUntil) {
+    if (scaledMillis() < bootIgnoreUntil) {
       currentButton = pollButtons();
       prevButton = currentButton;
       return;
@@ -584,30 +586,7 @@ void loop() {
     return;
   }
 
-  // Handle deferred target re-enter from i2cReceive ISR
-  if (targetReenterPending) {
-    targetReenterPending = false;
-    // Python is telling us to enter target mode (e.g., due to network failure)
-    // This can be called from MENU_IDLE, so we need to enter menu mode first
-    if (menuState == MENU_IDLE) {
-      menuState = MENU_MAIN;
-      Serial.println(F("Target: entering menu mode first"));
-    }
-    targetMode = true;
-    menuState = MENU_TARGET;
-    nextPiCmd = CMD_NONE;
-    // Poll buttons immediately to sync state - this prevents any button that was
-    // pressed before entering menu mode from triggering actions
-    currentButton = pollButtons();
-    prevButton = currentButton;
-    Serial.print(F("Target menu: re-enter (from Pi), menuState="));
-    Serial.print(menuState);
-    Serial.print(F(", targetMode="));
-    Serial.println(targetMode);
-  }
-
-  // Handle menu system
-  if (menuState != MENU_IDLE) {
+  if (menuState != MENU_IDLE || panelEvent) {
     if (transportActive() && transportStopRequested()) stopTransport();
     handleMenuSystem();
     return;
@@ -707,7 +686,7 @@ void loop() {
   if (currentButton != prevButton) {
     prevButton = currentButton;
 
-    if (armed && !abortPending && !isScanning && !singleStepInProgress && !filmEjectAdvances) {
+    if (armed && !panelEvent && !abortPending && !isScanning && !singleStepInProgress && !filmEjectAdvances) {
       switch (currentButton) {
         case NONE:
         default:
@@ -906,390 +885,82 @@ void readFilmEndSensor(bool present) {
   }
 }
 
-void handleMenuSystem() {
-  currentButton = pollButtons();
-
-  if (menuState == MENU_REMOTE) {
-    if (currentButton != prevButton && nextPiCmd == CMD_NONE) {
-      switch (currentButton) {
-        case REV1:   nextPiCmd = CMD_REMOTE_PREV; break;
-        case FWD1:   nextPiCmd = CMD_REMOTE_NEXT; break;
-        case RUNFWD: nextPiCmd = CMD_REMOTE_CONFIRM; break;
-        case RUNREV:
-        case STOP:
-          menuState = MENU_MAIN;
-          nextPiCmd = CMD_REMOTE_CANCEL;
-          break;
-        default: break;
-      }
-    }
-    prevButton = currentButton;
-    return;
-  }
-
+// Only this board can start calibration. The Pi chooses the destination
+// after handling Back, Stop or a confirmation, including a failed save.
+Command menuAction(ControlButton key) {
+  if (key == STOP) return CMD_MENU_EXIT;
   if (menuState == MENU_MAIN) {
-    // Main menu navigation
-    if (currentButton != prevButton) {
-      Serial.print(F("Menu: button changed from "));
-      Serial.print(prevButton);
-      Serial.print(F(" to "));
-      Serial.println(currentButton);
-      prevButton = currentButton;
-      switch (currentButton) {
-        case REV1:
-          // Navigate up (wrap around)
-          menuSelected = (menuSelected - 1 + MENU_ITEM_COUNT) % MENU_ITEM_COUNT;
-          nextPiCmd = CMD_MENU_PREV;
-          Serial.print(F("Menu: selected item "));
-          Serial.println(menuSelected);
-          break;
-        case FWD1:
-          // Navigate down (wrap around)
-          menuSelected = (menuSelected + 1) % MENU_ITEM_COUNT;
-          nextPiCmd = CMD_MENU_NEXT;
-          Serial.print(F("Menu: selected item "));
-          Serial.println(menuSelected);
-          break;
-        case RUNFWD:
-          // Enter selected menu item - go directly to submenu ENTER command
-          Serial.print(F("Menu: entering item "));
-          Serial.println(menuSelected);
-          switch ((MenuItem)menuSelected) {
-            case MENU_ITEM_UPDATE:
-              menuState = MENU_UPDATE;
-              updateMode = true;
-              nextPiCmd = CMD_UPDATE_ENTER;
-              break;
-            case MENU_ITEM_PAIRING:
-              menuState = MENU_PAIRING;
-              pairingMode = true;
-              pairingModeEnteredAt = scaledMillis();
-              nextPiCmd = CMD_PAIRING_ENTER;
-              break;
-            case MENU_ITEM_AWB:
-              menuState = MENU_AWB;
-              awbMode = true;
-              nextPiCmd = CMD_AWB_ENTER;
-              break;
-            case MENU_ITEM_TARGET:
-              menuState = MENU_TARGET;
-              targetMode = true;
-              nextPiCmd = CMD_TARGET_ENTER;
-              break;
-            case MENU_ITEM_WIFI:
-              menuState = MENU_WIFI;
-              wifiMode = true;
-              nextPiCmd = CMD_WIFI_ENTER;
-              break;
-            case MENU_ITEM_LOGS:
-              menuState = MENU_LOGS;
-              logsMode = true;
-              nextPiCmd = CMD_LOGS_ENTER;
-              break;
-            case MENU_ITEM_UNPAIR:
-              menuState = MENU_UNPAIR;
-              nextPiCmd = CMD_UNPAIR_ENTER;
-              break;
-            case MENU_ITEM_REMOTE:
-              menuState = MENU_REMOTE;
-              nextPiCmd = CMD_REMOTE_ENTER;
-              break;
-            case MENU_ITEM_LANGUAGE:
-              menuState = MENU_LOCALE;
-              localeMode = true;
-              nextPiCmd = CMD_LOCALE_ENTER;
-              break;
-            case MENU_ITEM_CALIB_MOTOR:
-              // Notify Pi to exit menu and show calibrating screen, then run calibration locally
-              menuState = MENU_IDLE;
-              nextPiCmd = CMD_CALIB_MOTOR_START;
-              calibrateMotor();
-              break;
-            case MENU_ITEM_FILMEND:
-              menuState = MENU_FILMEND;
-              filmEndMenuMode = true;
-              nextPiCmd = CMD_FILMEND_ENTER;
-              break;
-            default:
-              // If no specific submenu, send MENU_SELECT for Python to handle
-              nextPiCmd = CMD_MENU_SELECT;
-              break;
-          }
-          break;
-        case RUNREV:
-          // Exit menu
-          menuState = MENU_IDLE;
-          nextPiCmd = CMD_MENU_EXIT;
-          Serial.println(F("Menu: exit"));
-          break;
-        default:
-          break;
-      }
+    if (key == RUNREV) return CMD_MENU_EXIT;
+    if (key == REV1 || key == FWD1) {
+      menuSelected = (menuSelected + (key == REV1 ? MENU_ITEM_COUNT - 1 : 1)) % MENU_ITEM_COUNT;
+      return key == REV1 ? CMD_MENU_PREV : CMD_MENU_NEXT;
     }
-  } else {
-    // Handle submenu modes (update, pairing, awb, logs, unpair)
-    // Note: currentButton already set at start of handleMenuSystem() - don't call pollButtons() again!
-    if (updateMode) {
-      if (currentButton != prevButton) {
-        prevButton = currentButton;
-        switch (currentButton) {
-          case RUNREV:
-            // Go back to main menu
-            menuState = MENU_MAIN;
-            updateMode = false;
-            nextPiCmd = CMD_UPDATE_CANCEL;
-            Serial.println(F("Update: back to menu"));
-            break;
-          case REV1:
-            nextPiCmd = CMD_UPDATE_PREV;
-            Serial.println(F("Update: prev"));
-            break;
-          case FWD1:
-            nextPiCmd = CMD_UPDATE_NEXT;
-            Serial.println(F("Update: next"));
-            break;
-          case RUNFWD:
-            nextPiCmd = CMD_UPDATE_CONFIRM;
-            Serial.println(F("Update: confirm"));
-            break;
-          case STOP:
-            // Exit menu completely
-            menuState = MENU_IDLE;
-            updateMode = false;
-            nextPiCmd = CMD_UPDATE_CANCEL;
-            Serial.println(F("Update: exit menu"));
-            // Note: Python will need to detect menu exit via menuState change
-            // We'll send CMD_MENU_EXIT on next i2c request if menuState is IDLE
-            break;
-          default:
-            break;
-        }
-      }
-    } else if (pairingMode) {
-      dummyread = analogRead(BUTTONS_B_PIN);
-      int pairingButtonsB = analogRead(BUTTONS_B_PIN);
-      // Note: currentButton already set at start of handleMenuSystem() - don't call pollButtons() again!
-      if (pairingButtonsB > 990 || currentButton == STOP) {
-        Serial.println(F("Pairing mode: stop pressed"));
-        menuState = MENU_MAIN;
-        pairingMode = false;
-        pairingCancelPending = true;
-        pairingCancelSentAt = scaledMillis();
-        nextPiCmd = CMD_PAIRING_CANCEL;
-      } else if (currentButton == RUNREV) {
-        // Go back to main menu
-        menuState = MENU_MAIN;
-        pairingMode = false;
-        nextPiCmd = CMD_PAIRING_CANCEL;
-        Serial.println(F("Pairing: back to menu"));
-      } else if ((scaledMillis() - pairingModeEnteredAt) > 130000) {
-        menuState = MENU_MAIN;
-        pairingMode = false;
-        nextPiCmd = CMD_PAIRING_CANCEL;
-        Serial.println(F("Pairing: timed out, back to menu"));
-      }
-    } else if (awbMode) {
-      if (currentButton != prevButton) {
-        prevButton = currentButton;
-        switch (currentButton) {
-          case RUNREV:
-            // Go back to main menu
-            menuState = MENU_MAIN;
-            awbMode = false;
-            nextPiCmd = CMD_AWB_CANCEL;
-            Serial.println(F("AWB: back to menu"));
-            break;
-          case REV1:
-            nextPiCmd = CMD_AWB_PREV;
-            break;
-          case FWD1:
-            nextPiCmd = CMD_AWB_NEXT;
-            break;
-          case RUNFWD:
-            nextPiCmd = CMD_AWB_CONFIRM;
-            break;
-          case STOP:
-            // Exit menu completely
-            menuState = MENU_IDLE;
-            awbMode = false;
-            nextPiCmd = CMD_AWB_CANCEL;
-            Serial.println(F("AWB: exit menu"));
-            break;
-          default:
-            break;
-        }
-      }
-    } else if (localeMode) {
-      if (currentButton != prevButton) {
-        prevButton = currentButton;
-        switch (currentButton) {
-          case RUNREV:
-            menuState = MENU_MAIN;
-            localeMode = false;
-            nextPiCmd = CMD_LOCALE_CANCEL;
-            Serial.println(F("Locale: back to menu"));
-            break;
-          case REV1:
-            nextPiCmd = CMD_LOCALE_PREV;
-            break;
-          case FWD1:
-            nextPiCmd = CMD_LOCALE_NEXT;
-            break;
-          case RUNFWD:
-            nextPiCmd = CMD_LOCALE_CONFIRM;
-            break;
-          case STOP:
-            menuState = MENU_IDLE;
-            localeMode = false;
-            nextPiCmd = CMD_LOCALE_CANCEL;
-            Serial.println(F("Locale: exit menu"));
-            break;
-          default:
-            break;
-        }
-      }
-    } else if (filmEndMenuMode) {
-      if (currentButton != prevButton) {
-        prevButton = currentButton;
-        switch (currentButton) {
-          case RUNREV:
-            menuState = MENU_MAIN;
-            filmEndMenuMode = false;
-            nextPiCmd = CMD_FILMEND_CANCEL;
-            Serial.println(F("FilmEnd: back to menu"));
-            break;
-          case REV1:
-            nextPiCmd = CMD_FILMEND_PREV;
-            break;
-          case FWD1:
-            nextPiCmd = CMD_FILMEND_NEXT;
-            break;
-          case RUNFWD:
-            nextPiCmd = CMD_FILMEND_CONFIRM;
-            break;
-          case STOP:
-            menuState = MENU_IDLE;
-            filmEndMenuMode = false;
-            nextPiCmd = CMD_FILMEND_CANCEL;
-            Serial.println(F("FilmEnd: exit menu"));
-            break;
-          default:
-            break;
-        }
-      }
-    } else if (targetMode) {
-      if (currentButton != prevButton) {
-        prevButton = currentButton;
-        switch (currentButton) {
-          case RUNREV:
-            // Go back to main menu
-            menuState = MENU_MAIN;
-            targetMode = false;
-            nextPiCmd = CMD_TARGET_CANCEL;
-            Serial.println(F("Target: back to menu"));
-            break;
-          case REV1:
-            nextPiCmd = CMD_TARGET_PREV;
-            Serial.println(F("Target: prev"));
-            break;
-          case FWD1:
-            nextPiCmd = CMD_TARGET_NEXT;
-            Serial.println(F("Target: next"));
-            break;
-          case RUNFWD:
-            nextPiCmd = CMD_TARGET_CONFIRM;
-            Serial.println(F("Target: confirm"));
-            break;
-          case STOP:
-            // Exit menu completely
-            menuState = MENU_IDLE;
-            targetMode = false;
-            nextPiCmd = CMD_TARGET_CANCEL;
-            Serial.println(F("Target: exit menu"));
-            break;
-          default:
-            break;
-        }
-      }
-    } else if (wifiMode) {
-      if (currentButton != prevButton) {
-        prevButton = currentButton;
-        switch (currentButton) {
-          case RUNREV:
-            // Go back to main menu
-            menuState = MENU_MAIN;
-            wifiMode = false;
-            nextPiCmd = CMD_WIFI_CANCEL;
-            Serial.println(F("WiFi: back to menu"));
-            break;
-          case REV1:
-            nextPiCmd = CMD_WIFI_PREV;
-            Serial.println(F("WiFi: prev"));
-            break;
-          case FWD1:
-            nextPiCmd = CMD_WIFI_NEXT;
-            Serial.println(F("WiFi: next"));
-            break;
-          case RUNFWD:
-            nextPiCmd = CMD_WIFI_CONFIRM;
-            Serial.println(F("WiFi: confirm"));
-            break;
-          case STOP:
-            // Exit menu completely
-            menuState = MENU_IDLE;
-            wifiMode = false;
-            nextPiCmd = CMD_WIFI_CANCEL;
-            Serial.println(F("WiFi: exit menu"));
-            break;
-          default:
-            break;
-        }
-      }
-    } else if (logsMode) {
-      currentButton = pollButtons();
-      if (currentButton != prevButton) {
-        prevButton = currentButton;
-        if (currentButton == RUNREV || currentButton == STOP) {
-          // Go back to main menu or exit
-          menuState = MENU_MAIN;
-          logsMode = false;
-          nextPiCmd = CMD_LOGS_EXIT;
-          Serial.println(F("Logs: back to menu"));
-        }
-      }
-    } else if (menuState == MENU_UNPAIR) {
-      // Note: currentButton already set at start of handleMenuSystem() - don't call pollButtons() again!
-      if (currentButton != prevButton) {
-        prevButton = currentButton;
-        switch (currentButton) {
-          case REV1:
-            nextPiCmd = CMD_UNPAIR_PREV;
-            Serial.println(F("Unpair: prev"));
-            break;
-          case FWD1:
-            nextPiCmd = CMD_UNPAIR_NEXT;
-            Serial.println(F("Unpair: next"));
-            break;
-          case RUNFWD:
-            nextPiCmd = CMD_UNPAIR_CONFIRM;
-            Serial.println(F("Unpair: confirm"));
-            break;
-          case RUNREV:
-            // Go back to main menu
-            menuState = MENU_MAIN;
-            nextPiCmd = CMD_UNPAIR_CANCEL;
-            Serial.println(F("Unpair: back to menu"));
-            break;
-          case STOP:
-            // Exit menu completely
-            menuState = MENU_IDLE;
-            nextPiCmd = CMD_UNPAIR_CANCEL;
-            Serial.println(F("Unpair: exit menu"));
-            break;
-          default:
-            break;
-        }
-      }
+    if (key != RUNFWD) return CMD_NONE;
+    switch ((MenuItem)menuSelected) {
+      case MENU_ITEM_LANGUAGE: return CMD_LOCALE_ENTER;
+      case MENU_ITEM_CALIB_MOTOR: return CMD_CALIB_MOTOR_START;
+      case MENU_ITEM_FILMEND: return CMD_FILMEND_ENTER;
+      case MENU_ITEM_AWB: return CMD_AWB_ENTER;
+      case MENU_ITEM_WIFI: return CMD_WIFI_ENTER;
+      case MENU_ITEM_PAIRING: return CMD_PAIRING_ENTER;
+      case MENU_ITEM_TARGET: return CMD_TARGET_ENTER;
+      case MENU_ITEM_UPDATE: return CMD_UPDATE_ENTER;
+      case MENU_ITEM_LOGS: return CMD_LOGS_ENTER;
+      case MENU_ITEM_UNPAIR: return CMD_UNPAIR_ENTER;
+      case MENU_ITEM_REMOTE: return CMD_REMOTE_ENTER;
+      default: return CMD_NONE;
+    }
+  }
+  if (menuState == MENU_PAIRING) return key == RUNREV ? CMD_PAIRING_CANCEL : CMD_NONE;
+  if (menuState == MENU_LOGS) return key == RUNREV ? CMD_LOGS_EXIT : CMD_NONE;
+
+  // Each selection page has consecutive Prev, Next, Confirm and Cancel codes.
+  Command first;
+  switch (menuState) {
+    case MENU_UPDATE: first = CMD_UPDATE_PREV; break;
+    case MENU_AWB: first = CMD_AWB_PREV; break;
+    case MENU_TARGET: first = CMD_TARGET_PREV; break;
+    case MENU_WIFI: first = CMD_WIFI_PREV; break;
+    case MENU_UNPAIR: first = CMD_UNPAIR_PREV; break;
+    case MENU_LOCALE: first = CMD_LOCALE_PREV; break;
+    case MENU_FILMEND: first = CMD_FILMEND_PREV; break;
+    case MENU_REMOTE: first = CMD_REMOTE_PREV; break;
+    default: return CMD_NONE;
+  }
+  switch (key) {
+    case REV1: return first;
+    case FWD1: return (Command)(first + 1);
+    case RUNFWD: return (Command)(first + 2);
+    case RUNREV: return (Command)(first + 3);
+    default: return CMD_NONE;
+  }
+}
+
+void handleMenuSystem() {
+  uint16_t revision;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { revision = panelRevision; }
+  currentButton = pollButtons();
+  if (currentButton == prevButton) return;
+  prevButton = currentButton;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    // Drop keys sampled across a display change. A second arrow may
+    // replace a pending main-menu arrow because the row is absolute.
+    if (!armed || revision != panelRevision || menuState == MENU_IDLE) return;
+    if (panelEvent && !((panelEvent == CMD_MENU_PREV || panelEvent == CMD_MENU_NEXT) &&
+                        (currentButton == REV1 || currentButton == FWD1))) return;
+    Command action = menuAction(currentButton);
+    if (!action) return;
+    ++panelRevision;
+    panelEvent = action;
+    calibrating = action == CMD_CALIB_MOTOR_START;
+  }
+  if (calibrating) {
+    calibrateMotor();
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+      nextPiCmd = CMD_NONE;
+      panelEvent = CMD_MOTOR_CALIB_RESULT;
+      ++panelRevision;
+      calibrating = false;
     }
   }
 }
@@ -1541,7 +1212,7 @@ ControlButton remoteButton(bool panelFree) {
     received = remoteReceived;
     remotePending = 0;
   }
-  if (!code || menuState == MENU_REMOTE) return NONE;
+  if (!code || menuState == MENU_REMOTE || menuState == MENU_WIFI || menuState == MENU_PAIRING) return NONE;
   if (code == REMOTE_RELEASE) {
     if (remoteRun) stopMotor();
     return NONE;
@@ -1561,7 +1232,7 @@ ControlButton remoteButton(bool panelFree) {
     if (key == RUNFWD && (menuState == MENU_UPDATE || menuState == MENU_UNPAIR ||
         (menuState == MENU_MAIN && (menuSelected == MENU_ITEM_CALIB_MOTOR ||
           menuSelected == MENU_ITEM_UNPAIR || menuSelected == MENU_ITEM_UPDATE ||
-          menuSelected == MENU_ITEM_PAIRING || menuSelected == MENU_ITEM_REMOTE)))) return NONE;
+          menuSelected == MENU_ITEM_PAIRING || menuSelected == MENU_ITEM_WIFI || menuSelected == MENU_ITEM_REMOTE)))) return NONE;
     return key;
   }
   if (motorState != STOPPED || singleStepInProgress) return NONE;
@@ -1663,9 +1334,30 @@ void i2cReceive(int howMany) {
   // Drain any excess bytes (safety)
   while (Wire.available()) Wire.read();
 
-  statusRequested = (i2cCommand == CMD_TRANSPORT_STATUS || i2cCommand == CMD_STEP_TIMING)
+  statusRequested = (i2cCommand == CMD_PANEL_STATUS || i2cCommand == CMD_TRANSPORT_STATUS || i2cCommand == CMD_STEP_TIMING)
                     ? i2cCommand : 0;
   if (statusRequested) return;
+
+  if (i2cCommand == CMD_PANEL_ACK) {
+    if (!armed || payloadLen != 9 || transportActive() || abortPending ||
+        nextPiCmd == CMD_STOP_SCAN || calibrating) return;
+    uint8_t data[9] = {CMD_PANEL_ACK};
+    memcpy(data + 1, payload, 8);
+    if (crc8(data, 9) != payload[8]) return;
+    uint32_t session;
+    uint16_t revision;
+    memcpy(&session, payload, 4);
+    memcpy(&revision, payload + 4, 2);
+    if (session != panelSession || revision != panelRevision || payload[6] > MENU_REMOTE ||
+        payload[7] >= MENU_ITEM_COUNT || (menuState == MENU_IDLE && !panelEvent)) return;
+    if (panelEvent != CMD_NEEDS_SETUP && payload[6] != MENU_IDLE && payload[7] != menuSelected) return;
+    menuState = (MenuState)payload[6];
+    menuSelected = payload[7];
+    ++panelRevision;
+    panelEvent = CMD_NONE;
+    remotePending = 0;
+    return;
+  }
 
   // Setup and motion writes carry a 32-bit token and a CRC over command and data.
   if (i2cCommand == CMD_CONFIGURE || i2cCommand == CMD_ARM ||
@@ -1679,9 +1371,16 @@ void i2cReceive(int howMany) {
     uint32_t token;
     memcpy(&token, payload, sizeof(token));
     if (i2cCommand == CMD_CONFIGURE) {
-      if (!token || transportActive() || abortPending || nextPiCmd == CMD_STOP_SCAN ||
+      if (!token || calibrating || transportActive() || abortPending || nextPiCmd == CMD_STOP_SCAN ||
           payload[4] == 255 || payload[5] > FILMEND_NONE) return;
       armed = false;
+      panelSession = token;
+      panelRevision = 0;
+      menuState = MENU_IDLE;
+      menuSelected = 0;
+      panelEvent = CMD_NEEDS_SETUP;
+      remotePending = 0;
+      nextPiCmd = CMD_NONE;
       gateInterrupted = true;
       transportToken = token;
       motorMinDuty = payload[4];
@@ -1782,78 +1481,17 @@ void i2cReceive(int howMany) {
     eepromWritePending = true;
   }
 
-  // Single-byte commands (existing behaviour unchanged)
   if (armed && i2cCommand == CMD_REMOTE_BUTTON && payloadLen == 2 &&
       (payload[0] ^ payload[1]) == 0xff) {
+    // A mirrored Stop may arrive after leaving Settings, even during a ramp.
+    if (payload[0] == (REMOTE_MENU | STOP) && (menuState == MENU_IDLE || calibrating))
+      payload[0] = STOP;
     if (!remotePending || payload[0] == STOP ||
         (payload[0] == REMOTE_RELEASE && remotePending != STOP)) {
       remotePending = payload[0];
       remoteReceived = millis();
     }
     return;
-  }
-  if ((Command)i2cCommand == CMD_PAIRING_EXIT) {
-    pairingMode = false;
-    menuState = MENU_MAIN;
-    nextPiCmd = CMD_NONE;
-    pairingCancelPending = false;
-  }
-  if ((Command)i2cCommand == CMD_LOGS_EXIT) {
-    logsMode = false;
-    menuState = MENU_MAIN;
-    nextPiCmd = CMD_NONE;
-  }
-  if ((Command)i2cCommand == CMD_AWB_EXIT) {
-    awbMode = false;
-    menuState = MENU_MAIN;
-    nextPiCmd = CMD_NONE;
-    Serial.println(F("AWB menu: exit"));
-  }
-  if ((Command)i2cCommand == CMD_LOCALE_EXIT) {
-    localeMode = false;
-    menuState = MENU_MAIN;
-    nextPiCmd = CMD_NONE;
-    Serial.println(F("Locale menu: exit"));
-  }
-  if ((Command)i2cCommand == CMD_FILMEND_EXIT) {
-    filmEndMenuMode = false;
-    menuState = MENU_MAIN;
-    nextPiCmd = CMD_NONE;
-    Serial.println(F("FilmEnd menu: exit"));
-  }
-  if ((Command)i2cCommand == CMD_TARGET_EXIT) {
-    targetMode = false;
-    menuState = MENU_MAIN;
-    nextPiCmd = CMD_NONE;
-    Serial.println(F("Target menu: exit"));
-  }
-  if ((Command)i2cCommand == CMD_WIFI_EXIT) {
-    wifiMode = false;
-    menuState = MENU_MAIN;
-    nextPiCmd = CMD_NONE;
-    Serial.println(F("WiFi menu: exit"));
-  }
-  if ((Command)i2cCommand == CMD_TARGET_REENTER) {
-    targetReenterPending = true;
-  }
-  if ((Command)i2cCommand == CMD_MENU_EXIT) {
-    // If we're in a submenu, go back to main menu; otherwise exit completely
-    if (menuState != MENU_IDLE && menuState != MENU_MAIN && menuState != MENU_REMOTE) {
-      menuState = MENU_MAIN;
-      // Clear submenu modes
-      updateMode = false;
-      pairingMode = false;
-      awbMode = false;
-      targetMode = false;
-      logsMode = false;
-      filmEndMenuMode = false;
-      nextPiCmd = CMD_NONE;
-      Serial.println(F("Menu: back to main (from Pi)"));
-    } else {
-      menuState = MENU_IDLE;
-      nextPiCmd = CMD_NONE;
-      Serial.println(F("Menu: exit (from Pi)"));
-    }
   }
   if ((Command)i2cCommand == CMD_TELL_INITVALUES) {
     filmLoadState = readFilmEndPin();
@@ -1873,6 +1511,22 @@ void i2cReceive(int howMany) {
 
 void i2cRequest() {
   // This gets called when the Pi uses ask_arduino() in its loop to ask what to do next.
+  if (statusRequested == CMD_PANEL_STATUS) {
+    statusRequested = 0;
+    uint8_t status[14] = {CMD_PANEL_STATUS, 1};
+    uint32_t session = panelSession;
+    uint16_t revision = panelRevision;
+    memcpy(status + 2, &session, 4);
+    memcpy(status + 6, &revision, 2);
+    status[8] = menuState;
+    status[9] = menuSelected;
+    status[10] = panelEvent;
+    status[11] = MENU_ITEM_COUNT;
+    status[12] = calibrationResult;
+    status[13] = crc8(status, 13);
+    Wire.write(status, sizeof(status));
+    return;
+  }
   if (statusRequested == CMD_STEP_TIMING) {
     statusRequested = 0;
     // Read without consuming the pending camera request or renewing the scan watchdog.
@@ -1926,6 +1580,11 @@ void i2cRequest() {
     return;
   }
   if (isScanning) lastScanPoll = millis();
+  if (panelEvent && nextPiCmd != CMD_SET_INITVALUES && nextPiCmd != CMD_BOARD_REV) {
+    uint8_t request[] = {CMD_PANEL_EVENT, 0, 0, 0, (uint8_t)~CMD_PANEL_EVENT};
+    Wire.write(request, sizeof(request));
+    return;
+  }
   Command cmdToSend = nextPiCmd;
   // Response layout is always 5 bytes: [cmd, b1, b2, b3, check]
   // where check = ~cmd.  Unused payload slots are zero-padded so that the
@@ -1936,10 +1595,6 @@ void i2cRequest() {
   response[2] = 0;
   response[3] = 0;
   response[4] = (uint8_t)~cmdToSend;
-
-  if (pairingCancelPending && (scaledMillis() - pairingCancelSentAt) > 5000) {
-    pairingCancelPending = false;
-  }
 
   // Measure movement from the value the Pi received, including the initial reading.
   if (cmdToSend == CMD_SET_EXP || cmdToSend == CMD_SET_INITVALUES || cmdToSend == CMD_TOGGLE_EXPOSURE) {
@@ -1982,17 +1637,5 @@ void i2cRequest() {
   }
   Wire.write(response, 5);
 
-  if (pairingCancelPending && cmdToSend == CMD_PAIRING_CANCEL) {
-    nextPiCmd = CMD_PAIRING_CANCEL;
-  } else if (cmdToSend == CMD_UPDATE_CANCEL && menuState == MENU_IDLE) {
-    // If we just canceled update and menu is now IDLE, send MENU_EXIT next
-    // so Python knows to exit menu mode
-    nextPiCmd = CMD_MENU_EXIT;
-  } else if (cmdToSend == CMD_UNPAIR_CANCEL && menuState == MENU_MAIN) {
-    // If we just canceled unpair and menu is back to MAIN, clear the command
-    // so Python can continue navigating the main menu
-    nextPiCmd = CMD_NONE;
-  } else {
-    nextPiCmd = CMD_NONE;
-  }
+  nextPiCmd = CMD_NONE;
 }
