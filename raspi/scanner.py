@@ -33,7 +33,8 @@ from smbus2 import SMBus
 from picamera2 import Picamera2, Preview
 from libcamera import Transform, controls
 from datetime import datetime
-from raw_histogram import ExposureCalibration, RawPreview
+from raw_histogram import (CAMERA_BUFFERS, FULL_RESOLUTION, HALF_RESOLUTION, ExposureCalibration,
+                           RawPreview, settled_exposure)
 from usb_resources import sync_host_resources, sync_usb_resources
 import monitor
 from remote_panel import RemotePanel
@@ -50,7 +51,6 @@ import filmkorn_dng_normalize as dng
 
 # basic configuration variables
 RAW_DIRS_PATH = "/mnt/ramdisk/" # This is where the camera saves to. Has to end with a slash
-FULL_RESOLUTION = (4056, 3040)
 
 SENSOR_BIT_DEPTH = 12
 # Allow the film to settle before the first row starts exposing.
@@ -84,7 +84,6 @@ current_screen = None
 ready_screen_polling = False
 camera_running = False
 no_camera = False
-raw_format = "SBGGR12"  # uncompressed 12-bit raw, updated in setup()
 overlay_cache = {}
 preview_started = False
 preview_size = (640, 480)
@@ -540,9 +539,8 @@ class FlatCapture:
     """One trial. Only the controller loop can change camera controls."""
 
     def __init__(self, shutter=10_000, meter=None):
-        self.meter = meter or ExposureCalibration(SHUTTER_SPEED_RANGE)
+        self.meter = meter or ExposureCalibration(SHUTTER_SPEED_RANGE, _raw_size())
         self.preview = RawPreview(shutter)
-        self.after = time.monotonic() + (1.0 if meter is None else 0.0)
         self.next_shutter = None
         self.dng = None
         self.failed = False
@@ -590,6 +588,7 @@ class State:
         self.fps_sum = 0.0
         self.fps_count = 0
         self.warmup_needed = False
+        self.scan_exposure = None
 
     def reset_gate(self):
         self.gate_empty = False
@@ -652,14 +651,34 @@ class State:
         finally:
             _target_lock.release()
 
+    def _prepare_roll_camera(self):
+        # START and a pending shot after restart can precede the idle GPIO
+        # poll. Resolve the switch before choosing a roll or using a flat.
+        if no_camera:
+            logging.warning("start_scan: blocked - no camera connected")
+            return False
+        try:
+            selected = GPIO.input(17)
+            time.sleep(.02)
+            if selected != GPIO.input(17):
+                logging.warning("Resolution switch changed during START")
+                return False
+            _select_resolution(selected)
+            _check_raw_config(camera.camera_configuration(), _raw_size())
+        except Exception:
+            logging.exception("Cannot verify the camera mode")
+            show_screen("dng-error")
+            return False
+        self.scan_exposure = None
+        return True
+
     def _start_checked(self, status):
         sequence = status.sequence
         if not status.armed or not status.lit or status.fault or status.pot > 1023:
             _end_transport(Command.SCAN_REJECTED, status.token)
             show_screen("transport-error")
             return
-        if no_camera:
-            logging.warning("start_scan: blocked - no camera connected")
+        if not self._prepare_roll_camera():
             _end_transport(Command.SCAN_REJECTED, self.token)
             return
         if self.locked_pot is None:
@@ -3680,12 +3699,45 @@ def _apply_camera_controls():
         "Contrast": 1.0,
     })
 
-def _create_camera_config(raw_size, raw_format="SBGGR12"):
+def _raw_size():
+    return FULL_RESOLUTION if current_resolution_switch == 0 else HALF_RESOLUTION
+
+
+def _select_resolution(selected):
+    global current_resolution_switch, last_resolution_label
+    if selected != current_resolution_switch:
+        logging.info("GPIO 17 changed (0=Full-res, 1=Half-res): %s", selected)
+        current_resolution_switch = selected
+        last_resolution_label = "4K Raw" if selected == 0 else "2K Raw"
+        _reconfigure_camera(_raw_size())
+
+
+def _check_raw_config(config, expected):
+    sensor = config.get("sensor") or {}
+    raw = config.get("raw") or {}
+    stride = raw.get("stride", 0)
+    # After the scanner transform, the Technical RGB profile expects GRBG.
+    if (sensor.get("output_size") != expected or sensor.get("bit_depth") != SENSOR_BIT_DEPTH
+            or raw.get("size") != expected or raw.get("format") != "SGRBG12"
+            or stride < 2 * expected[0] or stride % 4
+            or raw.get("framesize", stride * expected[1]) < stride * expected[1]):
+        raise ValueError(f"Expected {expected} unpacked GRBG12, got sensor={sensor}, raw={raw}")
+
+
+def _create_camera_config(raw_size):
+    for mode in camera.sensor_modes:
+        if (mode.get("size") == raw_size and mode.get("bit_depth") == SENSOR_BIT_DEPTH
+                and mode.get("unpacked")):
+            raw_format = mode["unpacked"]
+            break
+    else:
+        raise ValueError(f"No unpacked 12-bit sensor mode for {raw_size}")
     return camera.create_preview_configuration(
         main={"size": (preview_size), "format": "XBGR8888"},
+        sensor={"output_size": raw_size, "bit_depth": SENSOR_BIT_DEPTH},
         raw={"size": raw_size, "format": raw_format},  # uncompressed for best quality
         transform=Transform(rotation=180, hflip=True, vflip=False),
-        buffer_count=4,  # increase from default 1 for better performance
+        buffer_count=CAMERA_BUFFERS,
     )
 
 def _reconfigure_camera(raw_size, *, temporary=False):
@@ -3709,7 +3761,8 @@ def _reconfigure_camera(raw_size, *, temporary=False):
         pass
     preview_started = False
     camera_running = False
-    camera.configure(_create_camera_config(raw_size, raw_format))
+    camera.configure(_create_camera_config(raw_size))
+    _check_raw_config(camera.camera_configuration(), raw_size)
     preview_size = camera.camera_configuration().get("main", {}).get("size", preview_size)
     _apply_camera_controls()
     default_scaler_crop = None
@@ -3915,15 +3968,24 @@ def _poll_flat():
         _cancel_flat()
         return
     capture = state.flat_capture
+    # Snapshot completion before the status read. The callback may finish
+    # encoding while we wait for I2C. A lost reply consumes the controller's
+    # interruption latch, so retries cannot certify this measurement.
+    completed = capture.dng if capture else None
+    status = _read_transport_status(attempts=1)
+    if not (status and status.armed and status.lit and status.empty_gate
+            and status.mode == FILMEND_OPTIONS[filmend_stored_idx][1]
+            and not status.scanning and not status.stopping):
+        _cancel_flat()
+        return
     if capture is None:
         trial = FlatCapture()
     elif capture.failed or time.monotonic() >= capture.meter.deadline:
         state.flat_failed = True  # Wait for a new attempt rather than cycling the shutter.
         _cancel_flat()
         return
-    elif capture.dng is not None:
-        # Commit only after an idle poll confirms no movement during encoding.
-        state.flat_dng = capture.dng
+    elif completed is not None:
+        state.flat_dng = completed
         _cancel_flat()
         logging.info("Empty gate ready at %d µs, film exposure %d µs", capture.preview.shutter, shutter_speed)
         _show_preview_shutter(confirm=bool(state.exposure_notice_until))
@@ -3933,6 +3995,7 @@ def _poll_flat():
     else:
         return
     camera.set_controls({**_exposure_controls(), "ExposureTime": trial.preview.shutter})
+    trial.preview.after_ns = time.monotonic_ns() + (1_000_000_000 if capture is None else 0)
     state.flat_capture = trial
 
 
@@ -3950,8 +4013,10 @@ def _preview_frame(request):
     if capture is not None:
         preview = capture.preview
     check_flat = (capture is not None and capture.dng is None and not capture.failed
-                  and capture.next_shutter is None and time.monotonic() >= capture.after)
+                  and capture.next_shutter is None)
     try:
+        if preview.metering or check_flat:
+            _check_raw_config(request.config, _raw_size())
         reading = preview.draw(request, show_histogram=not state.scanning,
                                adjust_wb=awb_stored_idx == AWB_ON, check_flat=check_flat)
     except Exception:
@@ -4062,11 +4127,12 @@ class TransportStatus(NamedTuple):
     fault = property(lambda self: bool(self.flags & 16))
     starting = property(lambda self: bool(self.flags & 32))
     shooting = property(lambda self: bool(self.flags & 64))
+    empty_gate = property(lambda self: bool(self.flags & 128))
 
 
-def _read_transport_status():
+def _read_transport_status(*, attempts=3):
     reg = Command.TRANSPORT_STATUS.value
-    for _ in range(3):
+    for _ in range(attempts):
         try:
             data = arduino.read_i2c_block_data(arduino_i2c_address, reg, 13)
             if len(data) == 13 and data[0] == reg and _crc8(data[:-1]) == data[-1]:
@@ -5180,13 +5246,17 @@ def set_lamp_off(arg_bytes=None):
     logging.info("Lamp turned off while keeping preview active")
 
 
-def _encode_scan_dng(request):
+def _encode_scan_dng(request, expected=None):
+    expected = expected or _raw_size()
+    _check_raw_config(request.config, expected)
     # Finish the header before lsyncd sees the file. Keep PiDNG's packed strip.
     with io.BytesIO() as frame:
         request.save_dng(frame, name="raw")
         size = frame.seek(0, os.SEEK_END)
         frame.seek(0)
-        _, _, offsets = dng.inspect(frame.read(4096), size)
+        shape, _, offsets = dng.inspect(frame.read(4096), size)
+        if shape != expected:
+            raise ValueError(f"Expected {expected} DNG, got {shape}")
         for tag, payload in dng.EDITS.items():
             frame.seek(offsets[tag])
             frame.write(payload)
@@ -5272,25 +5342,27 @@ def _download_frame(kind):
     # Focus zoom uses automatic exposure. Capture the full DNG at the scan shutter.
     original_zoom = preview_zoom
     original_size = camera.camera_configuration()["raw"]["size"]
-    size = (2028, 1520) if kind == "2k" else FULL_RESOLUTION
+    size = HALF_RESOLUTION if kind == "2k" else FULL_RESOLUTION
     try:
         preview_zoom = 1
         if size != original_size:
             _reconfigure_camera(size, temporary=True)
         elif original_zoom != 1:
             _apply_zoom()
-        for _ in range(6):
-            request = camera.capture_request(flush=True)
+        after_ns = time.monotonic_ns()
+        deadline = time.monotonic() + 4.5
+        for index in range(12):
+            request = _capture_before(deadline)
             try:
                 meta = request.get_metadata()
                 if (request.config["raw"]["size"] != size
-                        or abs(meta["ExposureTime"] - shutter_speed) > max(200, shutter_speed * .05)
-                        or abs(meta["AnalogueGain"] - 1) > .05):
+                        or settled_exposure(meta, size, shutter_speed, after_ns,
+                                            queued=index < CAMERA_BUFFERS) is None):
                     continue
-                return _encode_scan_dng(request)
+                return _encode_scan_dng(request, size)
             finally:
                 request.release()
-        raise RuntimeError("Camera did not reach the requested exposure")
+        raise RuntimeError(f"No settled download at {shutter_speed} µs, last metadata {meta}")
     finally:
         preview_zoom = original_zoom
         if size != original_size:
@@ -5349,18 +5421,15 @@ def _capture_settled(stop_ns):
     for _ in range(minimum):
         _capture_before(deadline).release()
 
-    tolerance = max(200, int(shutter_speed * 0.05))
     # Stop on persistent camera or clock errors instead of advancing with a suspect frame.
     for _ in range(12):
         candidate = _capture_before(deadline)
         accepted = False
         try:
             meta = candidate.get_metadata()
-            stamp = meta.get("SensorTimestamp")
-            exposure = meta.get("ExposureTime")
-            if (stamp and stamp <= time.monotonic_ns() and exposure
-                    and abs(exposure - shutter_speed) <= tolerance
-                    and stamp - exposure * 1000 >= cutoff_ns):
+            exposure = settled_exposure(meta, _raw_size(), shutter_speed, cutoff_ns)
+            if exposure is not None and state.scan_exposure in (None, exposure):
+                state.scan_exposure = exposure
                 state.warmup_needed = False
                 accepted = True
                 return candidate
@@ -5368,7 +5437,7 @@ def _capture_settled(stop_ns):
             if not accepted:
                 candidate.release()
     raise RuntimeError(f"No settled exposure at {shutter_speed} µs "
-                       f"(SensorTimestamp={stamp}, ExposureTime={exposure}, cutoff={cutoff_ns})")
+                       f"(roll={state.scan_exposure}, cutoff={cutoff_ns}, last metadata {meta})")
 
 
 def shoot_raw(arg_bytes):
@@ -5377,7 +5446,8 @@ def shoot_raw(arg_bytes):
         status = _read_transport_status()
         if not status or not status.shooting or sequence != status.sequence:
             return
-        if not state.continue_dir or shutting_down or power_warning_active:
+        if (not state.continue_dir or shutting_down or power_warning_active
+                or not state._prepare_roll_camera()):
             _end_transport(Command.ABORT_SCAN, status.token)
             return
         state.token = status.token
@@ -5535,7 +5605,7 @@ def toggle_exposure(arg_bytes):
         _return_to_manual(arg_bytes)
         return
     state.exposure_notice_until = 0
-    state.calibration = ExposureCalibration(SHUTTER_SPEED_RANGE)
+    state.calibration = ExposureCalibration(SHUTTER_SPEED_RANGE, _raw_size())
     _trial_exposure(shutter_speed)
 
 
@@ -5760,19 +5830,14 @@ def setup():
         camera = Picamera2(tuning=tuning)
         camera.pre_callback = _preview_frame
         camera.post_callback = _monitor_frame
-        global raw_format
-        for candidate in camera.sensor_modes:
-            if candidate.get("bit_depth") == SENSOR_BIT_DEPTH:
-                raw_format = candidate.get("unpacked") or candidate.get("format")
-                break
-        logging.info(f"Using raw format: {raw_format}")
         overlay_ready = False
         overlay_supported = True
         overlay_retry_count = 0
         overlay_retry_timer = None
-        raw_size = FULL_RESOLUTION if resolution_switch == 0 else (2028, 1520)
-        camera_config = _create_camera_config(raw_size, raw_format)
+        raw_size = _raw_size()
+        camera_config = _create_camera_config(raw_size)
         camera.configure(camera_config)
+        _check_raw_config(camera.camera_configuration(), raw_size)
 
         preview_size = camera.camera_configuration().get("main", {}).get("size", preview_size)
         _apply_camera_controls()
@@ -6297,17 +6362,12 @@ if __name__ == '__main__':
                     and current_screen in {"ready-to-scan-local", "insert-film", "no-usb3-drive"}
                 ):
                     _check_usb3_speed_warning()
-                if not state.scanning and now - last_resolution_check >= 0.5:
-                    new_resolution = GPIO.input(17)
-                    if new_resolution != current_resolution_switch:
-                        current_resolution_switch = new_resolution
-                        raw_size = FULL_RESOLUTION if new_resolution == 0 else (2028, 1520)
-                        last_resolution_label = "4K Raw" if new_resolution == 0 else "2K Raw"
-                        logging.info(
-                            "GPIO 17 changed (0=Full-res, 1=Half-res): %s",
-                            current_resolution_switch,
-                        )
-                        _reconfigure_camera(raw_size)
+                if not state.scanning and not no_camera and now - last_resolution_check >= 0.5:
+                    try:
+                        _select_resolution(GPIO.input(17))
+                    except Exception:
+                        logging.exception("Cannot switch camera mode")
+                        show_screen("dng-error")
                     last_resolution_check = now
             if shutting_down:
                 _start_shutdown_timer()

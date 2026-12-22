@@ -10,6 +10,28 @@ from picamera2 import MappedArray
 
 BLACK_LEVEL = 256
 WHITE_LEVEL = 4095
+HALF_RESOLUTION = (2028, 1520)
+FULL_RESOLUTION = (4056, 3040)
+# IMX477 line lengths at the scanner's default link rate (~14.1/27.6 µs),
+# rounded up for the integer microseconds reported by libcamera.
+LINE_US = {HALF_RESOLUTION: 15, FULL_RESOLUTION: 28}
+CAMERA_BUFFERS = 4
+
+
+def settled_exposure(meta, size, requested, after_ns, *, queued=False):
+    """Return the measured shutter only for a fresh, unity-gain manual frame."""
+    exposure = meta.get("ExposureTime")
+    stamp = meta.get("SensorTimestamp")
+    line = LINE_US.get(size)
+    # A 311 µs request can still see 296 µs from the previous 2K line.
+    # Both line lengths and metadata lose fractions of a microsecond. Wait
+    # out the buffer queue before accepting that ambiguous last microsecond.
+    if (line and meta.get("AnalogueGain") == 1.0
+            and isinstance(exposure, int) and 0 < exposure <= requested
+            and requested - exposure <= line - int(queued)
+            and isinstance(stamp, int) and stamp <= time.monotonic_ns()
+            and stamp - exposure * 1000 >= after_ns):
+        return exposure
 
 
 def inset_bounds(width, height):
@@ -56,11 +78,20 @@ def exposure_peak(buffer, config):
 class ExposureCalibration:
     """Choose trial shutters from linear RAW measurements at unity gain."""
 
-    def __init__(self, limits):
+    def __init__(self, limits, size):
         self.minimum, self.maximum = limits
-        self.ceiling = self.maximum
+        self.half_line = LINE_US[size] / 2
+        self.clipped_at = None
+        self.rechecking = False
         self.deadline = time.monotonic() + 15
-        self.confirming = False
+        self.confirming = None
+
+    def _trial(self, ideal):
+        # If rounding down by one line can miss the target, aim at the
+        # nearest line instead. Always verify the result on the sensor.
+        if .02 * ideal < 2 * self.half_line:
+            ideal += self.half_line
+        return min(self.maximum, max(self.minimum, round(ideal)))
 
     def next_shutter(self, requested, exposure, peak, clipped):
         """Return the next trial in microseconds, or None after verification."""
@@ -68,21 +99,38 @@ class ExposureCalibration:
         if clipped:
             # A saturated reading cannot tell us how far over white we are.
             # Back off, then extrapolate from an unclipped frame.
-            self.ceiling = max(self.minimum, round(.94 * exposure))
-            trial = max(self.minimum, round(exposure / 2))
+            if self.rechecking:
+                raise ValueError("Repeated clipping below the target signal")
             if requested == self.minimum:
                 raise ValueError("Clipping at minimum exposure")
+            self.clipped_at = requested, exposure
+            trial = max(self.minimum, round(exposure / 2))
         else:
+            if self.rechecking:
+                self.clipped_at = None
+                self.rechecking = False
             if peak <= 0 or (requested == self.maximum and peak < .98 * target):
                 raise ValueError("Insufficient light for calibration")
-            trial = min(self.ceiling, max(self.minimum, round(exposure * target / peak)))
-            at_limit = trial == self.maximum and requested != self.maximum
-            if not at_limit and abs(trial - requested) <= max(40, requested * .02):
-                if self.confirming:
+            ideal = exposure * target / peak
+            if abs(peak - target) <= .02 * target or abs(ideal - exposure) <= self.half_line:
+                if self.confirming == (requested, exposure):
                     return None
-                self.confirming = True
+                self.confirming = requested, exposure
                 return requested
-        self.confirming = False
+            trial = self._trial(ideal)
+            if self.clipped_at:
+                suspect, measured = self.clipped_at
+                ceiling = self._trial(.94 * measured)
+                if trial > ceiling and (requested == ceiling or trial > 1.02 * suspect):
+                    # Check whether a lone saturated site was transient. Never
+                    # confirm a dim frame just because the prediction was capped.
+                    self.rechecking = True
+                    trial = suspect
+                else:
+                    trial = min(trial, ceiling)
+            if trial == requested:
+                raise ValueError("Cannot reach the target signal")
+        self.confirming = None
         return trial
 
 
@@ -226,6 +274,8 @@ def _draw_rgb(buffer, config, rgb, gains=(1.0, 1.0, 1.0)):
 class RawPreview:
     def __init__(self, shutter, *, metering=False):
         self.shutter = shutter
+        self.after_ns = time.monotonic_ns()
+        self.trial_frames = 0
         self.metering = metering
         self.reading = None
         self.last_exposure = None
@@ -233,8 +283,8 @@ class RawPreview:
         self.image = None
 
     def _refresh_histogram(self, request, buffer, meta, *, check_flat=False):
-        exposure = meta["ExposureTime"]
-        if meta["AnalogueGain"] != 1.0:
+        exposure = meta.get("ExposureTime")
+        if not exposure or meta.get("AnalogueGain") != 1.0:
             self.image = None
             self.last_exposure = None
             return
@@ -243,20 +293,24 @@ class RawPreview:
         target = self.shutter
         # Publish one result to the main loop, only from this trial's frames.
         # The sensor rounds requested times to whole lines.
-        settled = abs(exposure - target) <= max(40, target * .01)
-        if self.metering and self.reading is None and settled:
-            self.reading = (exposure, *exposure_peak(buffer, request.config["raw"]))
+        config = request.config["raw"]
+        if self.metering or check_flat:
+            self.trial_frames += 1
+            if settled_exposure(meta, config["size"], target, self.after_ns,
+                                queued=self.trial_frames <= CAMERA_BUFFERS) is None:
+                return
+            if self.metering and self.reading is None:
+                self.reading = (exposure, *exposure_peak(buffer, config))
         if self.image is None and abs(exposure - target) > max(200, target * 0.05):
             return
         now = time.monotonic()
         if not check_flat and exposure == self.last_exposure and now < self.refresh_at:
             return
-        config = request.config["raw"]
         counts, shadows, highlights = measure(buffer, config)
         self.image = draw_histogram(counts, shadows, highlights)
         self.last_exposure = exposure
         self.refresh_at = now + 0.33
-        if check_flat and settled:
+        if check_flat:
             peak, clipped = exposure_peak(buffer, config)
             return exposure, peak, clipped or any(highlights), any(shadows)
 

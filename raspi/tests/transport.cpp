@@ -106,6 +106,13 @@ void braked() {
   CHECK(motorState == STOPPED && !singleStepInProgress && !eye && !remoteRun);
 }
 
+bool emptyGate() {
+  send({CMD_TRANSPORT_STATUS});
+  i2cRequest();
+  CHECK(Wire.data[0] == CMD_TRANSPORT_STATUS && Wire.data[12] == crc8(Wire.data, 12));
+  return Wire.data[1] & 128;
+}
+
 void startScan() {
   panel(0, 50);
   CHECK(nextPiCmd == CMD_START_SCAN && isScanning);
@@ -160,7 +167,39 @@ int main(int argc, char **argv) {
   panel();
   i2cRequest();
   const char *test = argv[1];
-  if (!std::strcmp(test, "wind-scan")) {
+  if (!std::strcmp(test, "empty-gate")) {
+    filmFor(false, 50);
+    CHECK(!emptyGate());
+    filmFor(true, 10);
+    CHECK(nextPiCmd == CMD_SHOW_READY_TO_SCAN);
+    panel(1023);  // Lamp replaces the film notification before the Pi polls.
+    CHECK(nextPiCmd == CMD_LAMP_ON && !emptyGate());
+    i2cRequest();
+    panel();
+    CHECK(!emptyGate());
+    filmFor(false, 10);
+    CHECK(!emptyGate() && emptyGate());
+    filmFor(true, 10);
+    filmFor(false, 10);
+    CHECK(!emptyGate() && emptyGate());
+    setLampMode(false);
+    setLampMode(true);
+    CHECK(!emptyGate() && emptyGate());
+    positionForward();
+    CHECK(!emptyGate() && emptyGate());
+    panel(0, 140);
+    panel();
+    i2cRequest();
+    CHECK(motorState == FWD && !emptyGate() && !emptyGate());
+    stopMotor();
+    CHECK(!emptyGate() && emptyGate());
+    filmEndSensorMode = FILMEND_INVERTED;
+    CHECK(!emptyGate());
+    filmFor(false, 10);
+    CHECK(!emptyGate() && emptyGate());
+    filmEndSensorMode = FILMEND_NONE;
+    CHECK(!emptyGate() && !emptyGate());
+  } else if (!std::strcmp(test, "wind-scan")) {
     for (bool forward : {true, false}) {
       panel(forward ? 0 : 140, forward ? 140 : 0);
       CHECK(motorState == (forward ? FWD : REV));
