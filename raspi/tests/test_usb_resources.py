@@ -27,13 +27,9 @@ class Resources(unittest.TestCase):
             import scanner
         mounted = False
 
-        def insert_drive(_seconds):
-            nonlocal mounted
-            mounted = True
-
         refresh = MagicMock()
         with patch.multiple(scanner, create=True, state=scanner.State(), RAW_DIRS_PATH=str(self.drive),
-                            storage_location=1, idle_since=None, sleep=insert_drive,
+                            storage_location=1, idle_since=None, sleep=MagicMock(),
                             usb_volume=lambda path: "AAAA-2222", _load_target_setting=lambda: 0,
                             shutting_down=False, sleep_mode=False, menu_mode=False,
                             _poll_sleep_button=MagicMock(), show_screen=MagicMock(),
@@ -41,6 +37,15 @@ class Resources(unittest.TestCase):
                             _is_paired=lambda: True), patch.object(os.path, "ismount", lambda _: mounted), \
                 patch.object(scanner.subprocess, "run") as run:
             scanner.switch_lsyncd_config(1)
+            scanner.sleep.assert_not_called()
+            scanner._poll_sleep_button.assert_not_called()
+            refresh.assert_not_called()
+            self.assertTrue(scanner.state.target_failed)
+            mounted = True
+            scanner._poll_target(1)
+            scanner.state.target_probe.join(timeout=1)
+            scanner._poll_target(2)
+            self.assertFalse(scanner.state.target_failed)
             refresh.assert_called_once_with(True, force=True)
             self.assertTrue(run.called)
             scanner.switch_lsyncd_config(1)

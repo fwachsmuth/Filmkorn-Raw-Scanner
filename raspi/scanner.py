@@ -85,7 +85,6 @@ EXPOSURE_LOCK_FILE = os.path.join(os.path.dirname(__file__), ".exposure_lock")
 storage_location = None
 _target_lock = threading.RLock()
 current_screen = None
-ready_screen_polling = False
 camera_running = False
 no_camera = False
 overlay_cache = {}
@@ -170,7 +169,6 @@ target_stored_idx = 2  # Default to GPIO5 (auto mode)
 target_validation_error = False  # True when showing validation error screen
 target_validation_failures = []  # List of failed tests: "ping", "ssh", "write"
 last_target_unknown_command = None  # Track last unknown command to avoid log spam
-pending_menu_entry = False  # Flag to enter menu mode after arduino is initialized
 TARGET_OPTIONS = [
     ("USB-Drive", 1),      # storage_location = 1
     ("Host Computer", 0),  # storage_location = 0
@@ -529,26 +527,26 @@ class Command(enum.Enum):
     REMOTE_CONFIRM = 78
     REMOTE_CANCEL = 79
 
-def process_is_running(contents: str) -> bool:
+PID_FILE_PATH = "/tmp/scanner.pid"
+_instance = None
+
+
+def _claim_instance():
+    global _instance
+    # Keep one inode locked through camera close and power-down. The kernel
+    # releases it at exit even after a crash. A stale PID has no authority.
+    fd = os.open(PID_FILE_PATH, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        pid = int(contents)
-    except ValueError:
-        return False
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise SystemExit("Another scanner process is running.")
+    _instance = os.fdopen(fd, "r+")
+    _instance.truncate(0)
+    _instance.write(str(os.getpid()))
+    _instance.flush()
+    signal.signal(signal.SIGTERM, _request_shutdown)
 
-    if pid <= 0:
-        return False # invalid
-
-    try:
-        os.kill(pid, 0) # signal 0 doesn't do anything
-    except OSError as err:
-        if err.errno == errno.ESRCH: # no such process
-            return False
-        if err.errno == errno.EPERM: # no permission, but process exists
-            return True
-
-        raise
-
-    return True
 
 class FlatCapture:
     """One trial. Only the controller loop can change camera controls."""
@@ -593,6 +591,8 @@ class State:
         self.disk_wait = None
         self.last_progress = None
         self.target_failed = False
+        self.target_probe = None
+        self.retry_target_at = 0
         self.frame_sequence = None
         self.remote_step_until = 0
         self.stop_requested = False
@@ -1176,8 +1176,6 @@ def show_screen(message):
     # _render_scan_overlay() may return early for some screens (e.g. waiting-for-files-to-sync
     # when not scanning), leaving pending_overlay as the base screen. Apply it now in that case.
     _apply_overlay_if_ready()
-    if message in {"no-drive-connected", "usb-check-failed"} and not ready_screen_polling:
-        threading.Thread(target=_ready_screen_poll_loop, daemon=True).start()
 
 def _build_update_overlay(lines, footer_left=None, footer_right=None, button_labels=None, scroll_offset=0):
     if preview_size is None:
@@ -2082,42 +2080,16 @@ def _target_next(_args=None):
     _show_target_selection()
 
 def _validate_host_target() -> list:
-    """Validate Host Computer target connectivity.
-    Returns list of failed tests: empty if all pass, otherwise ["ping"], ["ssh"], ["write"], or combinations.
-    """
-    failures = []
+    """The same pinned, Ethernet-bound SSH path used for scans must be writable."""
     user_and_host = _read_user_and_host()
     scan_destination = _read_scan_destination()
-    
-    if not user_and_host or not scan_destination:
-        logging.warning("target: missing host or scan destination")
-        failures.append("config")
-        return failures
-    
-    host = user_and_host.split("@", 1)[-1] if user_and_host else None
-    if not host:
-        failures.append("config")
-        return failures
-    
+    if not user_and_host or not scan_destination or not _is_paired():
+        return ["config"]
     try:
-        address = ethernet.resolve(host)
+        result = _probe_remote_path(user_and_host, scan_destination)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        logging.warning("target: Ethernet lookup failed for %s: %s", host, error)
-        return ["ping"]
-    logging.info("target: validating ping to %s via eth0", host)
-    ping_result = subprocess.run(
-        ["ping", "-c", "1", "-W", "2", "-I", "eth0", address],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if ping_result.returncode != 0:
-        logging.warning("target: ping failed to %s via eth0 (connect scanner via ethernet cable to same network as host)", host)
-        failures.append("ping")
-        return failures  # No point testing further if ping fails
-    logging.info("target: ping to %s via eth0 OK", host)
-    
-    logging.info("target: validating write to %s:%s", user_and_host, scan_destination)
-    result = _probe_remote_path(user_and_host, scan_destination)
+        logging.warning("target: Ethernet write check failed: %s", error)
+        return ["ssh"]
     if result.returncode:
         logging.warning("target: ssh/write test failed: %s", result.stderr.strip())
         return ["ssh" if result.returncode == 255 else "write"]
@@ -2208,20 +2180,19 @@ def _target_confirm(_args=None):
     except Exception as exc:
         logging.warning("target: failed to notify controller to exit target mode: %s", exc)
     
-    switch_lsyncd_config(GPIO.input(5) if target_value == 2 else target_value)
+    state.target_probe = None
+    state.retry_target_at = 0
+    if target_value == 2:
+        _await_target(GPIO.input(5))
+    else:
+        switch_lsyncd_config(target_value)
 
     # If we came from menu, go back to menu; otherwise show ready screen
     # Note: show_ready_to_scan() will use the updated storage_location to show the correct screen
     if menu_mode:
         _show_menu_screen()
     else:
-        # Explicitly show the correct ready screen based on storage_location
-        if storage_location == 1:
-            show_screen("ready-to-scan-local")
-        elif storage_location == 0:
-            show_screen("ready-to-scan-net")
-        else:
-            show_ready_to_scan()
+        show_ready_to_scan()
 
 def _target_cancel(_args=None):
     global target_mode, menu_mode, target_validation_error, target_validation_failures
@@ -3605,13 +3576,16 @@ def _enter_sleep_mode():
     global sleep_mode, preview_started, camera_running, pairing_mode, current_screen, pairing_exit_pending
     global preview_zoom, raw_preview, shutter_speed
     global remote_panel, menu_mode
-    if state.scanning or logs_in_progress or _transfer_busy():
+    if state.scanning or logs_in_progress or _transfer_busy() or (state.target_probe and state.target_probe.is_alive()):
         logging.info("Sleep deferred until file transfer finishes")
         return
     if remote_panel is not None:
         remote_panel = None
         current_screen = None
         menu_mode = False
+    state.target_probe = None
+    state.target_failed = True
+    state.retry_target_at = 0
     shutter_speed = None
     state.manual_pot = None
     state.needs_setup = True
@@ -3928,37 +3902,54 @@ def showReadyToScan(arg_bytes=None):
         else:
             last_status_screen = "ready-to-scan"
 
-def _ready_screen_poll_loop():
-    global ready_screen_polling
-    ready_screen_polling = True
-    try:
-        while (ready_to_scan or current_screen in {"no-drive-connected", "usb-check-failed"}) and not shutting_down:
-            if sleep_mode or state.scanning or _transfer_busy():
-                sleep(1)
-                continue
-            if storage_location == 1 and not _usb_checked():
-                _ensure_usb_mount()
-                if not _usb_checked() and not shutting_down:
-                    show_screen("no-drive-connected")
-            # Check GPIO 5 for target switch state change (only if in GPIO5 mode)
-            target_setting = _load_target_setting()
-            if target_setting == 2:  # GPIO5 mode
-                new_storage_location = GPIO.input(5)
-                if new_storage_location != storage_location:
-                    switch_lsyncd_config(new_storage_location)
-                    sleep(1)
-                    continue
-            if (
-                storage_location == 1
-                and current_screen in {"no-drive-connected", "usb-check-failed"}
-                and _usb_checked()
-            ):
-                switch_lsyncd_config(storage_location)
-                if not shutting_down:
-                    show_ready_to_scan()
-            sleep(1)
-    finally:
-        ready_screen_polling = False
+class _TargetProbe(threading.Thread):
+    """Probe only. The controller loop owns target changes and service restarts."""
+    def __init__(self, target):
+        super().__init__(daemon=True)
+        self.target = target
+        self.available = False
+
+    def run(self):
+        try:
+            self.available = _ensure_usb_mount() if self.target else not _validate_host_target()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            logging.exception("Cannot check scan target")
+
+
+def _poll_target(now):
+    if state.scanning or sleep_mode or shutting_down or state.continue_dir or _transfer_busy() or _menu_active():
+        return
+    route = _selected_route()
+    probe = state.target_probe
+    if probe:
+        if probe.is_alive():
+            return
+        state.target_probe = None
+        if probe.target == route and probe.available:
+            switch_lsyncd_config(route)
+            return
+    if route == storage_location and not state.target_failed:
+        if not route or _usb_checked():
+            return
+    if now < state.retry_target_at and route == storage_location:
+        return
+    state.retry_target_at = now + 3
+    _await_target(route)
+    if route or _is_paired():
+        state.target_probe = _TargetProbe(route)
+        state.target_probe.start()
+
+
+def _await_target(route):
+    global storage_location, ethernet_sync_ready
+    storage_location = route
+    ethernet_sync_ready = False
+    state.target_failed = True
+    screen = "no-drive-connected" if route else (
+        "storage-error" if _is_paired() else "no-host-computer-paired-yet")
+    if current_screen != screen and not _menu_active():
+        show_screen(screen)
+
 
 def _roll_conflict():
     return os.path.exists(os.path.join(RAW_DIRS_PATH, scan_transfer.CONFLICT))
@@ -4060,7 +4051,7 @@ def _poll_transfer():
         if not state.continue_dir and (state.recovering or route != storage_location):
             state.recovering = False
             state.target_failed = True
-            threading.Thread(target=switch_lsyncd_config, args=(route,), daemon=True).start()
+            state.retry_target_at = 0
         elif not _menu_active() and current_screen in SCAN_BLOCKING_SCREENS:
             show_screen(current_screen)
         elif not _menu_active() and current_screen == "waiting-for-files-to-sync":
@@ -4078,12 +4069,13 @@ def show_ready_to_scan():
     if storage_location == 1 and not _usb_checked():
         ready_to_scan = False
         show_screen("no-drive-connected")
-        if not ready_screen_polling:
-            threading.Thread(target=_ready_screen_poll_loop, daemon=True).start()
+        return
+    if state.target_failed:
+        ready_to_scan = False
+        _await_target(storage_location)
         return
     ready_to_scan = True
     if storage_location == 1:
-        _ensure_usb_mount()
         screen = "ready-to-scan-local"
     elif storage_location == 0:
         screen = "ready-to-scan-net"
@@ -4092,8 +4084,6 @@ def show_ready_to_scan():
     show_screen(screen)
     if last_shutter_value is not None:
         update_shutter_overlay(last_shutter_value)
-    if ready_to_scan and not ready_screen_polling:
-        threading.Thread(target=_ready_screen_poll_loop, daemon=True).start()
 
 def camera_start():
     global camera_running, preview_started, default_scaler_crop
@@ -4646,14 +4636,10 @@ def poll_ssh_subprocess():
 
         ssh_subprocess = None
 
-def clear_pid_file(_signum=None, _frame=None):
+def _request_shutdown(_signum=None, _frame=None):
     global shutting_down, shutdown_requested_at
     shutting_down = True
     shutdown_requested_at = time.monotonic()
-    try:
-        os.remove(PID_FILE_PATH)
-    except FileNotFoundError:
-        pass
 
 def _force_exit():
     logging.error("Shutdown timed out; forcing exit")
@@ -4968,12 +4954,7 @@ def _ensure_usb_mount() -> bool:
         return True
     if sleep_mode:
         return False
-    disk = None
-    for _ in range(10):
-        disk = _find_usb_disk_name()
-        if disk:
-            break
-        sleep(0.2)
+    disk = _find_usb_disk_name()
     if not disk or not disk.strip():
         logging.info("USB mount: no removable/USB disk found")
         return False
@@ -4988,7 +4969,7 @@ def _ensure_usb_mount() -> bool:
         pass
     logging.info("USB mount: attempting %s", disk)
     result = subprocess.run(
-        ["sudo", "/usr/local/sbin/mount-largest-usb.sh", disk],
+        ["sudo", "/usr/local/sbin/mount-largest-usb.sh", disk], timeout=300,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -5017,7 +4998,7 @@ def _find_usb_disk_name() -> Optional[str]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        check=False,
+        check=False, timeout=3,
     )
     if result.returncode != 0:
         logging.info("lsblk failed: %s", result.stderr.strip())
@@ -5040,150 +5021,44 @@ def _probe_remote_path(user_and_host: str, scan_destination: str):
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
             *manage.active_ssh_options(), user_and_host, remote_cmd,
         ],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=10,
     )
 
 
 def switch_lsyncd_config(storage_location_param: int) -> None:
     with _target_lock:
-        if state.scanning or _transfer_busy():
-            logging.info("Keeping the current target until the last frame transfers")
+        if state.scanning or sleep_mode or shutting_down or _transfer_busy():
             return
         _switch_lsyncd_config(storage_location_param)
 
 
-def _switch_lsyncd_config(storage_location_param: int) -> None:
-    """
-    Switch lsyncd config via the lsyncd.active.conf symlink and restart lsyncd.
-
-      - 1 => HDD / local USB (exFAT) target
-      - 0 => Net / remote target
-    """
-    global target_mode, target_validation_error, target_validation_failures, menu_mode, storage_location, idle_since
-    global current_screen, pending_overlay, overlay_ready, preview_started
-    global ethernet_sync_ready
+def _switch_lsyncd_config(route):
+    global storage_location, ethernet_sync_ready
+    storage_location = route
     ethernet_sync_ready = False
-    if globals().get("state"):
-        state.target_failed = True
-    # Use parameter value, but update global when we change it (e.g., GPIO5 mode)
-    storage_location = storage_location_param
-    target_conf = LSYNCD_CONF_LOCAL if storage_location == 1 else LSYNCD_CONF_NET
+    state.target_failed = True
+    target_conf = LSYNCD_CONF_LOCAL if route else LSYNCD_CONF_NET
+    if (route and not _usb_checked()) or (not route and not _is_paired()):
+        _await_target(route)
+        return
     try:
-        if target_conf == LSYNCD_CONF_LOCAL and not _usb_checked():
-            if current_screen != "no-drive-connected":
-                show_screen("no-drive-connected")
-            while not _usb_checked() and not shutting_down:
-                if _load_target_setting() == 2 and GPIO.input(5) == 0:
-                    switch_lsyncd_config(0)
-                    return
-                now = time.monotonic()
-                _poll_sleep_button(now)
-                if not sleep_mode and idle_since is not None and (now - idle_since) >= 900.0:
-                    _enter_sleep_mode()
-                    idle_since = None
-                sleep(1)
-            if shutting_down:
-                logging.info("lsyncd: aborting config switch due to shutdown")
-                return
-            # USB is now mounted, show ready screen (only if not in menu mode)
-            if storage_location == 1 and not menu_mode:
-                show_screen("ready-to-scan-local")
-        if target_conf == LSYNCD_CONF_LOCAL:
-            sync_usb_resources(_is_paired(), force=True)
-        if target_conf == LSYNCD_CONF_NET:
-            user_and_host = _read_user_and_host()
-            host = user_and_host.split("@", 1)[-1] if user_and_host else None
-            scan_destination = _read_scan_destination()
-            if host:
-                logging.info(
-                    "lsyncd: checking host=%s user_and_host=%s scan_destination=%s",
-                    host,
-                    user_and_host,
-                    scan_destination,
-                )
-                # Check if we're in preference mode (not GPIO5 mode)
-                target_setting = _load_target_setting()
-                is_preference_mode = (target_setting != 2)  # 2 = GPIO5 mode
-
-                # Run validation tests (same as menu)
-                failures = _validate_host_target()
-
-                if failures:
-                    # Host validation failed
-                    if is_preference_mode:
-                        # Preference mode: enter target menu and show error
-                        logging.warning("lsyncd: host validation failed in preference mode, entering target menu")
-                        target_validation_error = True
-                        target_validation_failures = failures
-                        target_mode = True
-                        menu_mode = True  # We're entering menu mode
-                        # Tell Arduino to enter target mode (it will handle entering menu mode if needed)
-                        # This must complete before showing the menu, otherwise buttons won't work
-                        # Note: arduino might not be initialized yet if called during startup
-                        # In that case, we'll set a flag and enter menu mode after arduino is ready
-                        global pending_menu_entry
-                        pending_menu_entry = True  # Flag to enter menu after arduino is ready
-                        if tell_arduino(Command.TARGET_REENTER):
-                            pending_menu_entry = False  # Success, clear flag
-                            logging.info("lsyncd: sent TARGET_REENTER to Arduino, menu should be active now")
-                        else:
-                            logging.info("lsyncd: arduino not ready yet, will enter menu after initialization")
-                        _show_target_validation_error()
-                        return  # Don't proceed with lsyncd config
-                    else:
-                        logging.warning("lsyncd: host validation failed in GPIO5 mode")
-                        error_lines = [
-                            _("gpio5.error.title"),
-                            "",
-                            _("gpio5.error.line1"),
-                            _("gpio5.error.line2"),
-                            _("gpio5.error.line3"),
-                            "",
-                            _("gpio5.error.line4"),
-                            _("gpio5.error.line5"),
-                        ]
-                        button_labels = {}  # No buttons, user must flip switch
-                        overlay = _build_menu_overlay(error_lines, button_labels=button_labels)
-                        current_screen = "gpio5_host_error"
-                        pending_overlay = overlay
-                        if not preview_started:
-                            try:
-                                camera_start()
-                            except Exception as exc:
-                                logging.error("GPIO5 host error: failed to start preview: %s", exc)
-                        overlay_ready = True
-                        _apply_overlay_if_ready()
-                        # Wait for GPIO5 to change or shutdown
-                        while not shutting_down:
-                            new_storage_location = GPIO.input(5)
-                            if new_storage_location != storage_location:
-                                logging.info("lsyncd: GPIO5 changed from %d to %d, retrying", storage_location, new_storage_location)
-                                switch_lsyncd_config(new_storage_location)
-                                return
-                            sleep(1)
-                        return  # Don't proceed with lsyncd config
-
-                logging.info("lsyncd: host validation passed, proceeding with config")
-            else:
-                logging.info("lsyncd: no host paired")
-                return
         _atomic_symlink(target_conf, LSYNCD_ACTIVE_CONF)
-        logging.info(f"lsyncd: set active config -> {target_conf}")
-        # Requires sudoers rule for pi to restart lsyncd without password.
-        subprocess.run(["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"], check=True)
-        if globals().get("state"):
-            state.target_failed = False
-        ethernet_sync_ready = target_conf == LSYNCD_CONF_NET
-        if ethernet_sync_ready:
-            sync_host_resources(user_and_host, scan_destination)
-        # Show the appropriate ready screen after config switch completes (only if not in menu mode)
-        if not shutting_down and not menu_mode:
-            if storage_location == 1:
-                show_screen("ready-to-scan-local")
-            elif storage_location == 0:
-                show_screen("ready-to-scan-net")
-    except Exception as e:
-        logging.exception(f"lsyncd: failed to switch config to {target_conf}: {e}")
+        subprocess.run(["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"],
+                       timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        logging.exception("Cannot switch scan target")
+        show_screen("storage-error")
+        return
+    state.target_failed = False
+    ethernet_sync_ready = not route
+    if route:
+        sync_usb_resources(_is_paired(), force=True)
+    else:
+        threading.Thread(target=sync_host_resources, args=(_read_user_and_host(), _read_scan_destination()),
+                         daemon=True).start()
+    if not shutting_down and not _menu_active():
+        show_ready_to_scan()
+
 
 def get_available_disk_space():
     # Ensure RAW output directory exists
@@ -5876,7 +5751,8 @@ def say_ready():
 # Now let's go
 def setup():
     global awb_stored_idx, filmend_stored_idx
-    global PID_FILE_PATH, arduino, arduino_i2c_address, ssh_subprocess, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
+    global arduino, arduino_i2c_address, ssh_subprocess, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
+    _claim_instance()
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
     
     atexit.register(cleanup_terminal)
@@ -5941,8 +5817,6 @@ def setup():
         storage_location = target_value
         logging.info(f"Manual target mode: storage_location={storage_location} (ignoring GPIO5)")
     
-    if storage_location == 1:
-        _ensure_usb_mount()
 
     # GPIO 26 (BCM) input. Sleep/wake button (momentary, active low).
     GPIO.setup(26, GPIO.IN, pull_up_down=GPIO.PUD_OFF)
@@ -5991,35 +5865,11 @@ def setup():
     if _ramdisk_has_files():
         _recover_transfer()
     else:
-        switch_lsyncd_config(storage_location)
+        state.target_failed = True
+        _poll_target(time.monotonic())
 
     if storage_location != 1:
         sync_usb_resources(_is_paired())
-    # ---- Make sure we only run once, to avoid horrible crashes ¯\_(ツ)_/¯ 
-    PID_FILE_PATH = "/tmp/scanner.pid"
-    # log a pid
-    try:
-        file = open(PID_FILE_PATH, "r+")
-    except OSError:
-        # no such file
-        file = open(PID_FILE_PATH, "w+")
-
-    with file:
-        contents = file.read()
-        if len(contents) != 0:
-            # file is not empty, it has a PID
-            if process_is_running(contents):
-                logging.error(f"Scan Process is already running with pid {contents}")
-                sys.exit(0)
-
-            file.seek(0)
-            file.truncate()
-
-        signal.signal(signal.SIGTERM, clear_pid_file)
-        atexit.register(clear_pid_file)
-        file.write(str(os.getpid()))
-    # ---- Done with the pid handling. ------------
-
     # init i2c comms 
     arduino = SMBus(1) # Indicates /dev/ic2-1 where the Arduino is connected
     sleep(1) # wait a bit here to avoid i2c IO Errors
@@ -6044,23 +5894,7 @@ def setup():
         except OSError:
             _eeprom_pairing_mtimes[path] = 0.0
 
-    # Reset Arduino menu state in case it was stuck in a menu from before restart
-    # But don't reset if we need to enter menu mode due to validation failure
-    global pending_menu_entry
-    if not pending_menu_entry:
-        try:
-            tell_arduino(Command.MENU_EXIT)
-            logging.info("Reset Arduino menu state on startup")
-        except Exception as exc:
-            logging.warning("Failed to reset Arduino menu state: %s", exc)
-    else:
-        # We need to enter menu mode - do it now that arduino is ready
-        if tell_arduino(Command.TARGET_REENTER):
-            pending_menu_entry = False
-            logging.info("Entered target menu mode after arduino initialization (due to validation failure)")
-        else:
-            logging.error("Failed to enter target menu mode after arduino initialization")
-            pending_menu_entry = False
+    tell_arduino(Command.MENU_EXIT)
 
     user_and_host = _read_user_and_host()
     host_path = _read_host_path()
@@ -6480,6 +6314,7 @@ if __name__ == '__main__':
                 last_conflict_check = now
                 _check_roll_conflict()
                 _poll_transfer()
+                _poll_target(now)
             if not state.scanning and not shutting_down and now - last_usb_check >= 2.0:
                 last_usb_check = now
                 sync_usb_resources(_is_paired())
