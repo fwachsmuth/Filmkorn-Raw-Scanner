@@ -5,12 +5,23 @@ DISK="${1:-}"        # e.g. sda
 MNT="/mnt/usb"
 LOCK="/run/mount-largest-usb.lock"
 
+CHECKED=/run/filmkorn-usb.checked
+FAILED=/run/filmkorn-usb.failed
+
 exec 9>"$LOCK"
 flock -x 9
 
-if [[ -z "$DISK" ]]; then
-  echo "usage: $0 <diskname like sda>" >&2
-  exit 2
+[[ "$DISK" =~ ^sd[a-z][0-9]*$ ]] || exit 2
+if [[ "${2:-}" == remove ]]; then
+  if [[ -f "$FAILED" && "$(cat "$FAILED")" == "$DISK" ]]; then
+    rm -f "$FAILED"
+  fi
+  source="$(findmnt -rn -M "$MNT" -o SOURCE || true)"
+  if [[ "$source" =~ ^/dev/${DISK%%[0-9]*}[0-9]+$ ]]; then
+    rm -f "$CHECKED"
+    umount "$MNT" || umount -l "$MNT"
+  fi
+  exit 0
 fi
 
 DEV="/dev/$DISK"
@@ -52,22 +63,37 @@ if [[ -z "${best_part:-}" ]]; then
 fi
 
 PART="/dev/$best_part"
-#FSTYPE="$(blkid -o value -s TYPE "$PART" 2>/dev/null || true)"
-FSTYPE="$(lsblk -no FSTYPE "$PART")"
+FSTYPE="$(blkid -p -s TYPE -o value "$PART")"
+case "$FSTYPE" in
+  ext2|ext3|ext4|exfat) ;;
+  *) exit 1 ;;
+esac
 
 if mountpoint -q "$MNT"; then
-  cur_src="$(findmnt -n -o SOURCE --target "$MNT" || true)"
-  if [[ "$cur_src" == "$PART" ]]; then
-    if ! ( : >"$MNT/.filmkorn_rw_test" 2>/dev/null && rm -f "$MNT/.filmkorn_rw_test" 2>/dev/null ); then
-      echo "Mounted on $MNT but not writable (stale mount?). Remounting..." >&2
-      umount "$MNT" || umount -l "$MNT" || true
-    else
-      exit 0
-    fi
-  else
-    umount "$MNT" || umount -l "$MNT" || true
+  # A second disk never takes over the current mount.
+  [[ "$(findmnt -rn -M "$MNT" -o SOURCE)" == "$PART" ]] || exit 0
+  if [[ -f "$CHECKED" && "$(cut -d' ' -f1 "$CHECKED")" == "$(findmnt -rn -M "$MNT" -o ID)" ]]; then
+    exit 0
   fi
+  # The drive may still be mounted by the previous firmware. Never force it off.
+  umount "$MNT"
 fi
+
+uuid="$(blkid -p -s UUID -o value "$PART")"
+[[ -n "$uuid" ]] || exit 1
+runuser -u pi -- python3 -B /home/pi/Filmkorn-Raw-Scanner/raspi/storage_guard.py usb "$uuid"
+
+rm -f "$CHECKED"
+if findmnt -rn -S "$PART" >/dev/null; then
+  echo "Cannot check a mounted partition" >&2
+  exit 1
+fi
+if ! "fsck.$FSTYPE" -n "$PART"; then
+  echo "$DISK" > "$FAILED"
+  echo "Check $PART on a computer before scanning" >&2
+  exit 4
+fi
+[[ "$(blkid -p -s UUID -o value "$PART")" == "$uuid" ]] || exit 1
 
 if [[ "$FSTYPE" == "exfat" ]]; then
   UID_PI="$(id -u pi 2>/dev/null || echo 1000)"
@@ -77,5 +103,7 @@ else
   mount -t "$FSTYPE" -o "noatime,lazytime" "$PART" "$MNT"
 fi
 
-# Ensure we actually mounted
-findmnt -n --target "$MNT" >/dev/null 2>&1 || { echo "Mount failed: $MNT is not a mountpoint" >&2; exit 1; }
+mount_id="$(findmnt -rn -M "$MNT" -o ID)"
+[[ -n "$mount_id" && "$(findmnt -rn -M "$MNT" -o SOURCE)" == "$PART" ]] || exit 1
+printf '%s %s\n' "$mount_id" "$uuid" > "$CHECKED"
+rm -f "$FAILED"

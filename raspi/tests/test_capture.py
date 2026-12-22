@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import fcntl
+import json
 import struct
 import sys
 import tempfile
@@ -26,6 +27,7 @@ read_status = scanner._read_transport_status
 end_transport = scanner._end_transport
 capture_before = scanner._capture_before
 disk_space = scanner.check_available_disk_space
+real_screen = scanner.show_screen
 
 
 class Capture(unittest.TestCase):
@@ -48,17 +50,21 @@ class Capture(unittest.TestCase):
         self.sequence = 1
         self.flags = 39
         self.addCleanup(state._release_scan_lock)
-        lock = patch.object(scanner.manage, "LOCK", self.path.parent / "scan.lock")
+        lock_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(lock_dir.cleanup)
+        lock = patch.object(scanner.manage, "LOCK", Path(lock_dir.name) / "scan.lock")
         lock.start()
         self.addCleanup(lock.stop)
         state.raws_path = str(self.path)
+        queue = Path(lock_dir.name) / "ramdisk"
+        queue.mkdir()
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
             arduino=MagicMock(), arduino_i2c_address=42, _scan_idle_since=None,
             current_resolution_switch=0,
             camera_running=True, shutter_speed=None, display=scanner.monitor.Monitor(),
             last_status_screen=None, ready_to_scan=False, ready_screen_polling=True,
-            ramdisk_empty_polling=True,
+            RAW_DIRS_PATH=str(queue) + "/", _selected_route=lambda: scanner.storage_location,
             last_shutter_value=None, last_fps_label=None,
             preview_zoom=0, raw_preview=None, current_screen=None, ssh_subprocess=None,
             awb_stored_idx=scanner.AWB_ON, awb_selected=0, awb_mode=False,
@@ -420,7 +426,11 @@ class Capture(unittest.TestCase):
         self.send(cmd.Z1_1)
         self.send(cmd.LAMP_OFF)
         self.assertIs(scanner.state.flat_dng, flat)
-        with patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent) + "/"):
+        with patch.multiple(scanner, RAW_DIRS_PATH=str(self.path.parent) + "/", storage_location=1,
+                            usb_volume=lambda root: "1234"), \
+                patch.object(scanner.os.path, "ismount", return_value=True), \
+                patch.object(scanner.scan_transfer.Destination, "_query",
+                             side_effect=lambda action, name, roll_id: json.dumps([name, "usb:1234"])):
             self.send(cmd.START_SCAN)
         self.path = next(self.path.parent.glob("*/00000000.dng"))
         self.assertEqual(self.path.read_bytes(), flat)
@@ -504,7 +514,8 @@ class Capture(unittest.TestCase):
             self.send(cmd.START_SCAN, 65535)
             self.send(cmd.START_SCAN, 65535)
         state.set_raws_path.assert_called_once()
-        scanner.sleep.assert_called_once_with(1.0)
+        scanner.sleep.assert_called_once()
+        self.assertAlmostEqual(scanner.sleep.call_args.args[0], 1.0, delta=0.05)
         scanner.sleep.reset_mock()
         request = self.camera.capture_request.return_value
         self.settled_camera(request)
@@ -762,6 +773,122 @@ class Capture(unittest.TestCase):
         save.assert_not_called()
         scanner._end_transport.assert_called_once_with(scanner.Command.ABORT_SCAN, self.token)
 
+    def test_roll_id_alone_allows_drain_but_conflict_stops_and_blocks_start(self):
+        queue = self.path.parent / "queue"
+        roll = queue / "2026-12-22 at 14_32_05 @4K"
+        roll.mkdir(parents=True)
+        (roll / scanner.scan_transfer.MARKER).write_text("f" * 32)
+        flag = queue / scanner.scan_transfer.CONFLICT
+        with patch.object(scanner, "RAW_DIRS_PATH", str(queue) + "/"), \
+                patch.object(scanner.state, "set_raws_path"):
+            self.assertFalse(scanner._ramdisk_has_files())
+            scanner.manage._require_empty(queue)
+            self.send(scanner.Command.START_SCAN, 1)
+            self.assertTrue(scanner.state.scanning)
+            frame = roll / "00000001.dng"
+            frame.write_bytes(b"keep")
+            flag.touch()
+            scanner._check_roll_conflict()
+            self.assertFalse(scanner.state.scanning)
+            scanner.show_screen.assert_called_with("roll-conflict")
+            self.assertTrue(scanner._ramdisk_has_files())
+            with self.assertRaises(ValueError):
+                scanner.manage._require_empty(queue)
+            self.send(scanner.Command.START_SCAN, 2)
+            self.assertFalse(scanner.state.scanning)
+            scanner._end_transport.assert_called_with(scanner.Command.SCAN_REJECTED, self.token)
+            scanner.remove_empty_dirs()
+            self.assertEqual(frame.read_bytes(), b"keep")
+            flag.unlink()
+            frame.unlink()
+            scanner.remove_empty_dirs()
+            self.assertFalse(roll.exists())
+
+    def test_failed_reservation_blocks_first_ready(self):
+        with patch.multiple(scanner, RAW_DIRS_PATH=str(self.path.parent) + "/", storage_location=1,
+                            usb_volume=lambda root: "1234"), \
+                patch.object(scanner.os.path, "ismount", return_value=True), \
+                patch.object(scanner.scan_transfer.Destination, "_query", side_effect=OSError), \
+                self.assertLogs(level="ERROR"):
+            self.send(scanner.Command.START_SCAN, 1)
+        self.assertIsNone(scanner.state.raws_path)
+        self.assertIsNone(scanner.state.scan_lock)
+        self.assertFalse(scanner.state.scanning)
+        scanner.show_screen.assert_called_with("storage-error")
+        scanner.arduino.write_i2c_block_data.assert_not_called()
+
+    def test_pending_roll_blocks_sensor_ready_start_sleep_and_switch_until_flush(self):
+        cmd = scanner.Command
+        state = scanner.state
+        frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
+        with patch.multiple(scanner, storage_location=0, shutter_speed=10000, sleep_mode=False,
+                            show_screen=real_screen, _is_paired=lambda: True, _is_ethernet_up=lambda: True,
+                            ethernet_sync_ready=True, overlay_cache={k: k for k in scanner.SCREEN_DEFINITIONS},
+                            _render_scan_overlay=MagicMock(), _apply_overlay_if_ready=MagicMock(),
+                            _switch_lsyncd_config=MagicMock(), set_lamp_off=MagicMock(),
+                            _selected_route=lambda: 0, say_ready=MagicMock()), \
+                patch.object(state, "set_raws_path"), patch.object(scanner.threading, "Thread") as thread:
+            self.send(cmd.START_SCAN, 1)
+            self.assertTrue(state.scanning)
+            frame.touch()
+            self.send(cmd.STOP_SCAN, 1)
+            scanner._poll_transfer()
+            self.assertEqual(state.pending_count, 1)
+            for event in (cmd.SHOW_INSERT_FILM, cmd.SHOW_READY_TO_SCAN):
+                self.send(event)
+                self.assertEqual(scanner.current_screen, "waiting-for-files-to-sync")
+            for phase in ("queued", "flushing"):
+                if phase == "flushing":
+                    frame.unlink()
+                    scanner._poll_transfer()
+                    thread.return_value.is_alive.return_value = True
+                    scanner._poll_transfer()
+                self.send(cmd.START_SCAN, 2)
+                self.assertFalse(state.scanning)
+                self.assertIsNotNone(state.scan_lock)
+                scanner._enter_sleep_mode()
+                self.assertFalse(scanner.sleep_mode)
+                scanner.switch_lsyncd_config(1)
+                scanner._switch_lsyncd_config.assert_not_called()
+            thread.return_value.is_alive.return_value = False
+            scanner._poll_transfer()
+            self.assertFalse(state.draining)
+            self.assertIsNone(state.scan_lock)
+            self.assertEqual(scanner.current_screen, "ready-to-scan-net")
+
+    def test_startup_recovery_holds_original_network_target_and_allows_resume(self):
+        state = scanner.state
+        frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
+        frame.touch()
+        with patch.multiple(scanner, storage_location=1, _selected_route=lambda: 1,
+                            ethernet_sync_ready=False, _is_paired=lambda: True, _is_ethernet_up=lambda: True,
+                            LSYNCD_ACTIVE_CONF=str(frame), LSYNCD_CONF_NET=str(frame.resolve())), \
+                patch.object(scanner.subprocess, "run"):
+            scanner._recover_transfer()
+            self.assertTrue(state.draining)
+            self.assertEqual(scanner.storage_location, 0)
+            self.assertFalse(state._claim_storage(scanner.Command.SCAN_REJECTED))
+            state.continue_dir = True
+            self.assertTrue(state._claim_storage(scanner.Command.ABORT_SCAN))
+            self.assertFalse(state.draining)
+            self.assertIsNotNone(state.scan_lock)
+
+    def test_unchecked_mount_cannot_start(self):
+        with patch.multiple(scanner, storage_location=1, shutter_speed=10000, say_ready=MagicMock()), \
+                patch.object(scanner.os.path, "ismount", return_value=True), \
+                patch.object(scanner, "usb_volume", side_effect=OSError), self.assertLogs(level="WARNING"):
+            self.send(scanner.Command.START_SCAN, 1)
+            scanner.show_screen.assert_called_with("no-drive-connected")
+            scanner.say_ready.assert_not_called()
+            self.assertFalse(scanner.state.scanning)
+
+    def test_switch_moved_before_start(self):
+        with patch.multiple(scanner, storage_location=0, _selected_route=lambda: 1,
+                            shutter_speed=10000, say_ready=MagicMock()), self.assertLogs(level="WARNING"):
+            self.send(scanner.Command.START_SCAN, 1)
+            self.assertFalse(scanner.state.scanning)
+            scanner.say_ready.assert_not_called()
+
     def test_target_waits_for_scan_and_last_pending_file(self):
         with patch.multiple(scanner, storage_location=0, RAW_DIRS_PATH=str(self.path.parent),
                             _switch_lsyncd_config=MagicMock()):
@@ -920,7 +1047,8 @@ class Capture(unittest.TestCase):
         self.send(cmd.SHOW_INSERT_FILM)
         self.send(cmd.IDLE)
         self.assertIsNone(scanner.state.flat_capture)
-        self.send(cmd.START_SCAN)
+        with patch.object(scanner.state, "set_raws_path"):
+            self.send(cmd.START_SCAN)
         self.assertEqual(scanner.state.raw_count, 73)
 
     def test_flat_cannot_overwrite_an_existing_file(self):
@@ -940,8 +1068,12 @@ class Capture(unittest.TestCase):
         cmd = scanner.Command
         self.send(cmd.SET_INITVALUES, 450)
         scanner.state.flat_dng = b"new"
-        with patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent) + "/"), \
-                patch.object(scanner.os, "makedirs", side_effect=OSError), self.assertLogs(level="ERROR"):
+        with patch.multiple(scanner, RAW_DIRS_PATH=str(self.path.parent) + "/", storage_location=1,
+                            usb_volume=lambda root: "1234"), \
+                patch.object(scanner.os.path, "ismount", return_value=True), \
+                patch.object(scanner.scan_transfer.Destination, "_query",
+                             side_effect=lambda action, name, roll_id: json.dumps([name, "usb:1234"])), \
+                patch.object(Path, "mkdir", side_effect=OSError), self.assertLogs(level="ERROR"):
             self.send(cmd.START_SCAN)
         self.assertFalse(self.path.exists())
         self.assertFalse(scanner.state.scanning)

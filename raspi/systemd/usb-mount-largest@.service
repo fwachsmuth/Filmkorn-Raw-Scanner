@@ -7,10 +7,12 @@ StopWhenUnneeded=yes
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# Keep the removal hook active for a rejected filesystem.
+SuccessExitStatus=4
 ExecStart=/usr/local/sbin/mount-largest-usb.sh %I
 # Unmount when the device disappears (unit stops because of BindsTo)
-ExecStop=/usr/bin/sh -lc 'if /usr/bin/findmnt -rn /mnt/usb >/dev/null 2>&1; then /usr/bin/sync; /usr/bin/umount /mnt/usb || /usr/bin/umount -l /mnt/usb; fi'
-TimeoutStartSec=30
+ExecStop=/usr/local/sbin/mount-largest-usb.sh %I remove
+TimeoutStartSec=5min
 TimeoutStopSec=10
 StandardOutput=journal
 StandardError=journal

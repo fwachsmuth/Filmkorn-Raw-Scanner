@@ -125,13 +125,17 @@ class Connection:
                 or status["control_key"] != _public(self.reg.ensure_key(self.id))):
             raise ValueError("The scanner and Mac have different pairing details. Check the scanner ID.")
 
-    def _commit(self, destination, rsync_path):
-        status = self.call("commit", destination=destination, rsync_path=rsync_path,
+    def _commit(self, destination, rsync_path, change_id=""):
+        status = self.call("commit", destination=destination, rsync_path=rsync_path, change_id=change_id,
                            host_key=_public(self.reg.ensure_key(self.id)),
                            user_host=self.reg.records[self.id]["user_host"])
         self._verify(status)
         if status["destination"] != destination:
             raise ValueError("The scanner reported a different destination. Test the connection again.")
+
+        if change_id and status.get("revision") != change_id:
+            raise ValueError("The scanner did not confirm the folder change. Test the connection again.")
+        return status
 
     def resume(self, rsync_path):
         record = self.reg.resume(self.id)
@@ -146,18 +150,23 @@ class Connection:
 
     def change_destination(self, path, rsync_path):
         path = self.reg.check_destination(self.id, path)
-        state = self.call("status")
+        state = self.call("status", begin_change=_public(self.reg.ensure_key(self.id)))
         self._verify(state)
-        self.reg.confirm_destination(self.id, state["destination"])
-        self.reg.reserve_destination(self.id, path)
-        self._commit(path, rsync_path)
-        return self.reg.confirm_destination(self.id, path)
+        change = state.get("change_id")
+        revision = state.get("revision")
+        if (not isinstance(change, str) or not re.fullmatch("[0-9a-f]{32}", change)
+                or not isinstance(revision, str)):
+            raise ValueError("Update the scanner before changing its scan folder.")
+        self.reg.confirm_destination(self.id, state["destination"], revision)
+        self.reg.reserve_destination(self.id, path, change, revision)
+        result = self._commit(path, rsync_path, change)
+        return self.reg.confirm_destination(self.id, result["destination"], result["revision"])
 
     def test(self):
         state = self.call("test")
         self._verify(state)
         # Reconcile a destination change whose final SSH reply was lost.
-        return self.reg.confirm_destination(self.id, state["destination"])
+        return self.reg.confirm_destination(self.id, state["destination"], state.get("revision"))
 
     def unpair(self):
         state = self.call("status", host_key=_public(self.reg.ensure_key(self.id)))

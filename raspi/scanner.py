@@ -15,6 +15,7 @@ import signal
 import time
 import os
 import os.path
+from pathlib import Path
 import shlex
 import secrets
 import struct
@@ -39,6 +40,9 @@ import monitor
 from remote_panel import RemotePanel
 import ethernet
 import scanner_identity
+import scan_transfer
+from roll_receiver import usb_volume
+import storage_guard
 from pairing import manage
 import dng_packing
 
@@ -96,7 +100,6 @@ shutting_down = False
 default_scaler_crop = None
 shutdown_timer = None
 shutdown_requested_at = None
-ramdisk_empty_polling = False
 last_fps_label = None
 last_shutter_value = None
 _last_shoot_raw_end_time: Optional[float] = None
@@ -134,6 +137,7 @@ update_selected = 0
 update_scroll_offset = 0
 update_current_tag = None
 update_in_progress = False
+update_timer = None
 update_error = None
 update_confirmation_mode = False
 update_confirmation_selected = 0  # 0 = No, 1 = Yes
@@ -317,6 +321,8 @@ SCAN_BLOCKING_SCREENS = {
     "dng-error",
     "transport-error",
     "storage-error",
+    "usb-check-failed",
+    "roll-conflict",
     "controller-error",
 }
 
@@ -329,6 +335,11 @@ SCREEN_DEFINITIONS = {
     "controller-error": {
         "icon_name": "warning.png",
         "title_key": "screen.controller-error.title",
+    },
+    "roll-conflict": {
+        "icon_name": "warning.png",
+        "title_key": "screen.roll-conflict.title",
+        "description_key": "screen.roll-conflict.description",
     },
     "storage-error": {
         "icon_name": "warning.png",
@@ -345,6 +356,10 @@ SCREEN_DEFINITIONS = {
     "no-drive-connected": {
         "icon_name": "warning.png",
         "title_key": "screen.no-drive-connected.title",
+    },
+    "usb-check-failed": {
+        "icon_name": "warning.png",
+        "title_key": "screen.usb-check-failed.title",
     },
     "checking-filesystem": {
         "icon_name": "hourglass.png",
@@ -570,6 +585,10 @@ class State:
         self.continue_dir = False
         self.scanning = False
         self.scan_lock = None
+        self.draining = False
+        self.pending_count = 0
+        self.flush = None
+        self.recovering = False
         self.token = None
         self.needs_setup = False
         self.manual_pot = None
@@ -598,17 +617,23 @@ class State:
         self.flat_dng = None
 
     def set_raws_path(self):
-        raws_path = datetime_to_raws_path(datetime.now()) + _resolution_suffix()
-        remove_empty_dirs()
+        queue = Path(RAW_DIRS_PATH)
+        self.raws_path = None
         try:
-            os.makedirs(raws_path)
-        except OSError as exc:
-            logging.error("Failed to create RAWs path %s: %s", raws_path, exc)
-            show_screen("target-dir-does-not-exist")
+            target = scan_transfer.Destination(storage_location == 1)
+            if self.continue_dir:
+                folder = target.resume(queue, _resolution_suffix(), self.raw_count)
+            else:
+                remove_empty_dirs()
+                name = datetime.now().strftime("%Y-%m-%d at %H_%M_%S") + _resolution_suffix()
+                folder = target.reserve(queue, name)
+        except (OSError, ValueError, scan_transfer.Conflict) as exc:
+            logging.error("Cannot open the scan folder: %s", exc)
             self.stop_scan()
+            show_screen("roll-conflict" if isinstance(exc, scan_transfer.Conflict) else "storage-error")
             return
-        self.raws_path = os.path.join(raws_path, "{:08d}.dng")
-        logging.info(f"Set raws path to {raws_path}")
+        self.raws_path = os.path.join(folder, "{:08d}.dng")
+        logging.info("Set raws path to %s", self.raws_path)
 
     def start_scan(self, arg_bytes):
         sequence = int.from_bytes(arg_bytes[:2], "little")
@@ -669,36 +694,8 @@ class State:
             _end_transport(Command.SCAN_REJECTED, self.token)
             tell_arduino(Command.TELL_INITVALUES)
             return
-        if self.target_failed:
-            _end_transport(Command.SCAN_REJECTED, self.token)
-            show_screen("storage-error")
+        if not self._claim_storage(Command.SCAN_REJECTED):
             return
-        if storage_location == 1 and not os.path.ismount("/mnt/usb"):
-            logging.warning("start_scan: blocked - no USB drive connected")
-            _end_transport(Command.SCAN_REJECTED, self.token)
-            return
-        if storage_location == 0 and not _is_paired():
-            logging.warning("start_scan: blocked - no host computer paired")
-            _end_transport(Command.SCAN_REJECTED, self.token)
-            return
-
-        if storage_location == 0 and (not _is_ethernet_up() or not ethernet_sync_ready):
-            logging.warning("start_scan: Ethernet sync is unavailable")
-            _end_transport(Command.SCAN_REJECTED, self.token)
-            _show_ethernet_warning()
-            return
-
-        # Keep a pairing change from restarting the service during a scan.
-        try:
-            self.scan_lock = open(manage.LOCK, "a", opener=lambda path, flags:
-                                  os.open(path, flags | os.O_NOFOLLOW, 0o600))
-            fcntl.flock(self.scan_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError as exc:
-            self._release_scan_lock()
-            logging.warning("Could not start a scan while checking pairing: %s", exc)
-            _end_transport(Command.SCAN_REJECTED, self.token)
-            return
-
         if not self.continue_dir:
             self.raw_count = 1  # Reserve frame zero even when there is no reference.
         self.gate_empty = False
@@ -718,13 +715,68 @@ class State:
         sleep_mode = False
         self.warmup_needed = True
         set_lamp_on()
-        if not self.continue_dir:
-            self.set_raws_path()
-            if not self.scanning:
-                return
+        lamp_ready = time.monotonic() + 1.0
+        self.set_raws_path()
+        if not self.scanning:
+            return
         logging.info("Started scanning")
-        sleep(1.0)  # allow lamp to reach full brightness
+        # Reserve the folder during the existing lamp warmup.
+        remaining = lamp_ready - time.monotonic()
+        if remaining > 0:
+            sleep(remaining)
         say_ready()
+
+    def _claim_storage(self, reject):
+        if _roll_conflict():
+            _end_transport(reject, self.token)
+            show_screen("roll-conflict")
+            return False
+        if not self.continue_dir and _transfer_busy():
+            _end_transport(reject, self.token)
+            show_screen("waiting-for-files-to-sync")
+            return False
+        if not self.continue_dir and storage_location != _selected_route():
+            logging.warning("The scan target changed. Wait for the new target.")
+            _end_transport(reject, self.token)
+            return False
+        if self.target_failed:
+            _end_transport(reject, self.token)
+            show_screen("storage-error")
+            return False
+        if storage_location == 1 and not _usb_checked():
+            show_screen("no-drive-connected")
+            logging.warning("start_scan: blocked - no USB drive connected")
+            _end_transport(reject, self.token)
+            return False
+        if storage_location == 0 and not _is_paired():
+            logging.warning("start_scan: blocked - no host computer paired")
+            _end_transport(reject, self.token)
+            return False
+
+        if storage_location == 0 and (not _is_ethernet_up() or not ethernet_sync_ready):
+            logging.warning("start_scan: Ethernet sync is unavailable")
+            _end_transport(reject, self.token)
+            _show_ethernet_warning()
+            return False
+
+        if not self._hold_scan_lock():
+            _end_transport(reject, self.token)
+            return False
+        self.draining = False
+        return True
+
+    def _hold_scan_lock(self):
+        if self.scan_lock is not None:
+            return True
+        try:
+            self.scan_lock = open(manage.LOCK, "a", opener=lambda path, flags:
+                                  os.open(path, flags | os.O_NOFOLLOW, 0o600))
+            fcntl.flock(self.scan_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+        except OSError as exc:
+            self._release_scan_lock()
+            logging.warning("Could not lock the transfer queue: %s", exc)
+            return False
 
     def _release_scan_lock(self):
         if self.scan_lock is not None:
@@ -758,8 +810,12 @@ class State:
         self.last_progress = None
         self.reset_gate()
         self.continue_dir = False
-        self.scanning = False
-        self._release_scan_lock()
+        with _target_lock:
+            self.draining = self.draining or _ramdisk_has_files() or bool(
+                self.raws_path and (Path(self.raws_path).parent / scan_transfer.MARKER).exists())
+            self.scanning = False
+            if not self.draining:
+                self._release_scan_lock()
         self.frame_sequence = None
         self.stop_requested = False
         _scan_idle_since = None
@@ -771,13 +827,8 @@ class State:
         if fault:
             show_screen("transport-error")
             return
-        try:
-            if os.listdir(RAW_DIRS_PATH):
-                show_screen("waiting-for-files-to-sync")
-                if not ramdisk_empty_polling:
-                    threading.Thread(target=_ramdisk_empty_poll_loop, daemon=True).start()
-        except FileNotFoundError:
-            pass
+        if self.draining:
+            show_screen("waiting-for-files-to-sync")
 
 _icon_cache = {}
 
@@ -1066,6 +1117,12 @@ def show_screen(message):
     if usb3_warning_active and not sleep_mode and message not in {"no-usb3-drive", "too-much-power"}:
         return
 
+    if message == "no-drive-connected" and Path("/run/filmkorn-usb.failed").exists():
+        message = "usb-check-failed"
+    if state.draining and message in {"insert-film", "ready-to-scan", "ready-to-scan-local",
+                                      "ready-to-scan-net", "no-drive-connected"}:
+        last_status_screen = message
+        message = "waiting-for-files-to-sync"
     overlay = overlay_cache.get(message)
 
     if overlay is None:
@@ -1097,7 +1154,7 @@ def show_screen(message):
     # _render_scan_overlay() may return early for some screens (e.g. waiting-for-files-to-sync
     # when not scanning), leaving pending_overlay as the base screen. Apply it now in that case.
     _apply_overlay_if_ready()
-    if message == "no-drive-connected" and not ready_screen_polling:
+    if message in {"no-drive-connected", "usb-check-failed"} and not ready_screen_polling:
         threading.Thread(target=_ready_screen_poll_loop, daemon=True).start()
 
 def _build_update_overlay(lines, footer_left=None, footer_right=None, button_labels=None, scroll_offset=0):
@@ -1626,7 +1683,7 @@ def _enter_update_mode():
             update_tags = []
             update_selected = 0
             update_current_tag = None
-        if update_mode:
+        if update_mode and not update_timer and not update_in_progress:
             _show_update_selection()
     
     # Start fetch in background thread
@@ -1668,18 +1725,28 @@ def _update_next(_args=None):
     logging.info("update: selected tag %s", update_tags[update_selected])
     _show_update_selection()
 
+def _update_ready():
+    try:
+        if state.scanning or state.draining or logs_in_progress:
+            raise ValueError("Scanner busy")
+        storage_guard.require_tmpfs()
+        with manage.idle():
+            return True
+    except ValueError as exc:
+        logging.warning("update: %s", exc)
+        show_update_screen([_("update.busy"), _("update.retry")])
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.error("update: cannot check RAM disk: %s", exc)
+        show_update_screen([_("update.failed"), _("update.storage-error")])
+    return False
+
+
 def _start_update(tag: str):
     global update_in_progress
+    if not _update_ready():
+        return
     update_in_progress = True
     logging.info("update: starting update to %s", tag)
-    # Delete MCU hex hash file so MCU firmware will be verified/flashed on next boot
-    # This ensures the MCU firmware matches the updated code
-    if os.path.exists(MCU_HEX_HASH_FILE):
-        try:
-            os.remove(MCU_HEX_HASH_FILE)
-            logging.info("update: deleted .mcu_hex_hash to force MCU firmware check on next boot")
-        except Exception as exc:
-            logging.warning("update: failed to delete .mcu_hex_hash: %s", exc)
     show_update_screen([_("update.updating", tag=tag), _("update.please-wait")])
     update_script = os.path.join(os.path.dirname(__file__), "ota-updating", "update.sh")
     try:
@@ -1687,33 +1754,47 @@ def _start_update(tag: str):
             ["sudo", "systemctl", "reset-failed", "filmkorn-update.service"],
             check=False,
         )
-        subprocess.Popen(
-            [
-                "sudo",
-                "systemd-run",
-                "--unit=filmkorn-update",
-                "--collect",
-                "--no-ask-password",
-                "/bin/bash",
-                update_script,
-                tag,
-            ],
+        # On success the updater stops this service. If it refuses the update,
+        # the timer thread can return control to the menu.
+        result = subprocess.run(
+            ["sudo", "systemd-run", "--unit=filmkorn-update", "--collect",
+             "--wait", "--no-ask-password", "/bin/bash", update_script, tag],
             cwd=repo_root,
         )
-    except Exception as exc:
+        if result.returncode:
+            update_in_progress = False
+            if result.returncode == 75:
+                show_update_screen([_("update.busy"), _("update.retry")])
+            else:
+                show_update_screen([_("update.failed"), _("update.could-not-start")])
+    except OSError as exc:
+        update_in_progress = False
         logging.exception("update: failed to launch update script: %s", exc)
         show_update_screen([_("update.failed"), _("update.could-not-start")])
 
+
 def _confirm_update_after_delay(tag: str):
+    global update_timer
+    if not _update_ready():
+        return
     show_update_screen([_("update.warning1"), _("update.warning2")])
+
     def _start():
+        global update_timer
+        if update_timer is not timer or not update_mode or shutting_down:
+            return
+        update_timer = None
         clear_overlay()
         _start_update(tag)
-    threading.Timer(5.0, _start).start()
+
+    timer = threading.Timer(5.0, _start)
+    update_timer = timer
+    timer.start()
+
 
 def _update_confirm(_args=None):
     global update_confirmation_mode, update_confirmation_selected
-    if not update_mode:
+    if not update_mode or update_timer or update_in_progress:
         return
     if update_confirmation_mode:
         # In confirmation menu - handle Yes/No selection
@@ -1738,9 +1819,12 @@ def _update_confirm(_args=None):
     _show_update_selection()
 
 def _update_cancel(_args=None):
-    global update_mode, menu_mode, update_confirmation_mode
-    if not update_mode:
+    global update_mode, menu_mode, update_confirmation_mode, update_timer
+    if not update_mode or update_in_progress:
         return
+    if update_timer:
+        update_timer.cancel()
+        update_timer = None
     if update_confirmation_mode:
         # Cancel confirmation - go back to tag selection
         logging.info("update: confirmation cancelled")
@@ -2068,7 +2152,7 @@ def _target_confirm(_args=None):
         _show_target_selection()
         return
     
-    if state.scanning or _ramdisk_has_files():
+    if state.scanning or _transfer_busy():
         show_update_screen([_("screen.waiting-for-files-to-sync.title")])
         return
     logging.info("target: confirmed %s", TARGET_OPTIONS[target_selected][0])
@@ -2667,12 +2751,11 @@ def _export_logs() -> str:
     export_script = os.path.join(os.path.dirname(__file__), "scanner-helpers", "export-logs.sh")
     if not os.path.exists(export_script):
         raise FileNotFoundError(export_script)
-    result = subprocess.run(
-        ["sudo", export_script],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    # Log exports also write to the queue. Exclude them during maintenance.
+    fd = os.open(manage.LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        result = subprocess.run(["sudo", export_script], capture_output=True, text=True)
     logging.info("logs: export stdout: %s", result.stdout.strip())
     if result.stderr.strip():
         logging.warning("logs: export stderr: %s", result.stderr.strip())
@@ -2913,7 +2996,7 @@ def _menu_active():
 
 
 def _recover_stale_menu():
-    global menu_mode, remote_panel, update_mode, update_confirmation_mode, awb_mode
+    global menu_mode, remote_panel, update_mode, update_confirmation_mode, awb_mode, update_timer
     global target_mode, locale_mode, filmend_mode, unpair_mode, unpair_confirmation_mode, logs_mode
     global pairing_mode, pairing_exit_pending
     # Keep active jobs and mandatory destination selection on screen.
@@ -2922,6 +3005,9 @@ def _recover_stale_menu():
     if target_mode and target_validation_error:
         tell_arduino(Command.TARGET_REENTER)
         return
+    if update_timer:
+        update_timer.cancel()
+        update_timer = None
     logging.warning("Rejected scan after missed menu exit")
     menu_mode = False
     remote_panel = None
@@ -3150,6 +3236,18 @@ def _remote_menu(command):
 def _set_overlay(overlay):
     if remote_panel is not None:
         return
+    if state.draining and preview_size:
+        image = Image.fromarray(overlay.copy(), "RGBA") if overlay is not None else Image.new("RGBA", preview_size)
+        route = "USB" if storage_location == 1 else "Ethernet"
+        label = f"{route} · {state.pending_count}"
+        try:
+            pending = scan_transfer.ERROR.read_text().splitlines()
+            if pending:
+                label += f" · {Path(pending[0]).name} · " + _("screen.storage-error.title")
+        except OSError:
+            pass
+        _draw_text_badge(image, label, "top-right")
+        overlay = np.asarray(image)
     camera.set_overlay(overlay)
     display.controls.local_only = (
         current_screen in ("update", "update_confirm", "unpair_confirm") or
@@ -3485,6 +3583,9 @@ def _enter_sleep_mode():
     global sleep_mode, preview_started, camera_running, pairing_mode, current_screen, pairing_exit_pending
     global preview_zoom, raw_preview, shutter_speed
     global remote_panel, menu_mode
+    if state.scanning or logs_in_progress or _transfer_busy():
+        logging.info("Sleep deferred until file transfer finishes")
+        return
     if remote_panel is not None:
         remote_panel = None
         current_screen = None
@@ -3775,13 +3876,13 @@ def _ready_screen_poll_loop():
     global ready_screen_polling
     ready_screen_polling = True
     try:
-        while (ready_to_scan or current_screen == "no-drive-connected") and not shutting_down:
-            if sleep_mode or state.scanning or _ramdisk_has_files():
+        while (ready_to_scan or current_screen in {"no-drive-connected", "usb-check-failed"}) and not shutting_down:
+            if sleep_mode or state.scanning or _transfer_busy():
                 sleep(1)
                 continue
-            if storage_location == 1 and not os.path.ismount("/mnt/usb"):
+            if storage_location == 1 and not _usb_checked():
                 _ensure_usb_mount()
-                if not os.path.ismount("/mnt/usb") and not shutting_down and current_screen != "no-drive-connected":
+                if not _usb_checked() and not shutting_down:
                     show_screen("no-drive-connected")
             # Check GPIO 5 for target switch state change (only if in GPIO5 mode)
             target_setting = _load_target_setting()
@@ -3793,8 +3894,8 @@ def _ready_screen_poll_loop():
                     continue
             if (
                 storage_location == 1
-                and current_screen == "no-drive-connected"
-                and os.path.ismount("/mnt/usb")
+                and current_screen in {"no-drive-connected", "usb-check-failed"}
+                and _usb_checked()
             ):
                 switch_lsyncd_config(storage_location)
                 if not shutting_down:
@@ -3803,56 +3904,96 @@ def _ready_screen_poll_loop():
     finally:
         ready_screen_polling = False
 
+def _roll_conflict():
+    return os.path.exists(os.path.join(RAW_DIRS_PATH, scan_transfer.CONFLICT))
+
+
+def _check_roll_conflict():
+    if _roll_conflict():
+        if state.scanning:
+            state.stop_scan()
+        if not _menu_active() and current_screen != "roll-conflict":
+            show_screen("roll-conflict")
+    elif current_screen == "roll-conflict" and not _transfer_busy():
+        show_ready_to_scan()
+
+
+def _selected_route():
+    value = TARGET_OPTIONS[_load_target_setting()][1]
+    return GPIO.input(5) if value == 2 else value
+
+
+def _pending_files():
+    def failed(exc):
+        raise exc
+
+    for folder, _, files in os.walk(RAW_DIRS_PATH, onerror=failed):
+        for name in files:
+            if name != scan_transfer.MARKER or not scan_transfer.ROLL.fullmatch(os.path.basename(folder)):
+                yield name
+
+
 def _ramdisk_has_files():
-    return any(files for _, _, files in os.walk(RAW_DIRS_PATH))
-
-
-def _ramdisk_empty_poll_loop():
-    global ramdisk_empty_polling
-    ramdisk_empty_polling = True
     try:
-        last_available = get_available_disk_space()
-        last_increase_at = time.time()
-        restarted_lsyncd = False
-        no_progress_timeout_s = 15
+        return next(_pending_files(), None) is not None
+    except OSError:
+        return True
 
-        while not shutting_down:
-            try:
-                if not _ramdisk_has_files():
-                    break
-            except FileNotFoundError:
-                break
-            available = get_available_disk_space()
-            if available > last_available:
-                last_available = available
-                last_increase_at = time.time()
-            if not restarted_lsyncd and time.time() - last_increase_at >= no_progress_timeout_s:
-                logging.warning("No disk space increase detected; restarting filmkorn-lsyncd.service")
-                subprocess.run(
-                    ["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"],
-                    check=False,
-                )
-                last_increase_at = time.time()
-                restarted_lsyncd = True
-            sleep(1)
-        try:
-            os.sync()
-        except OSError:
-            pass
-        if not shutting_down and not state.scanning and current_screen == "waiting-for-files-to-sync":
-            if last_status_screen:
-                show_screen(last_status_screen)
+
+def _transfer_busy():
+    return state.draining or _ramdisk_has_files()
+
+
+def _poll_transfer():
+    if state.scanning or sleep_mode or shutting_down:
+        return
+    try:
+        count = sum(1 for _ in _pending_files())
+    except OSError:
+        show_screen("storage-error")
+        return
+    if count:
+        state.draining = True
+        state._hold_scan_lock()
+        state.pending_count = count
+        state.flush = None
+        if not _menu_active() and current_screen not in SCAN_BLOCKING_SCREENS:
+            show_screen("waiting-for-files-to-sync")
+        return
+    if not state.draining:
+        return
+    state.pending_count = 0
+    if state.flush is None:
+        # Keep polling the controller while the kernel finishes writing.
+        if current_screen == "waiting-for-files-to-sync":
+            show_screen(current_screen)
+        state.flush = threading.Thread(target=os.sync, daemon=True)
+        state.flush.start()
+        return
+    if state.flush.is_alive():
+        return
+    with _target_lock:
+        state.flush = None
+        state.draining = False
+        state._release_scan_lock()
+        route = _selected_route()
+        if not state.continue_dir and (state.recovering or route != storage_location):
+            state.recovering = False
+            state.target_failed = True
+            threading.Thread(target=switch_lsyncd_config, args=(route,), daemon=True).start()
+        elif not _menu_active() and current_screen == "waiting-for-files-to-sync":
+            if last_status_screen == "insert-film":
+                show_screen("insert-film")
             else:
                 show_ready_to_scan()
-    finally:
-        ramdisk_empty_polling = False
+
 
 def show_ready_to_scan():
     global ready_to_scan
     # Don't show ready screen if we're in menu mode
     if menu_mode:
         return
-    if storage_location == 1 and not os.path.ismount("/mnt/usb"):
+    if storage_location == 1 and not _usb_checked():
         ready_to_scan = False
         show_screen("no-drive-connected")
         if not ready_screen_polling:
@@ -4431,19 +4572,22 @@ def _start_shutdown_timer(timeout_s: float = 5.0):
     shutdown_timer.daemon = True
     shutdown_timer.start()
 
-def datetime_to_raws_path(dt: datetime):
-    return RAW_DIRS_PATH + dt.strftime("%Y-%m-%d at %H_%M_%S")
-
 def _resolution_suffix() -> str:
     if current_resolution_switch == 1:
         return " @2K"
     return " @4K"
 
 def remove_empty_dirs():
-    for file_name in os.listdir(RAW_DIRS_PATH):
-        file_path = RAW_DIRS_PATH + file_name
-        if os.path.isdir(file_path) and len(os.listdir(file_path)) == 0:
-            os.rmdir(file_path)
+    for folder in Path(RAW_DIRS_PATH).iterdir():
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        entries = list(folder.iterdir())
+        marker = folder / scan_transfer.MARKER
+        if entries == [marker] and scan_transfer.ROLL.fullmatch(folder.name):
+            marker.unlink()
+        elif entries:
+            continue
+        folder.rmdir()
 
 
 # --- lsyncd config switching helpers ---
@@ -4714,8 +4858,18 @@ def _run_mcu_flash_if_needed():
     else:
         show_ready_to_scan()
 
+def _usb_checked():
+    if not os.path.ismount("/mnt/usb"):
+        return False
+    try:
+        usb_volume("/mnt/usb")
+        return True
+    except OSError:
+        return False
+
+
 def _ensure_usb_mount() -> bool:
-    if os.path.ismount("/mnt/usb"):
+    if _usb_checked():
         return True
     if sleep_mode:
         return False
@@ -4732,6 +4886,11 @@ def _ensure_usb_mount() -> bool:
     if not disk.startswith(("sd", "mmcblk", "nvme")):
         logging.info("USB mount: unsupported disk name '%s'", disk)
         return False
+    try:
+        if Path("/run/filmkorn-usb.failed").read_text().strip() == disk:
+            return False
+    except FileNotFoundError:
+        pass
     logging.info("USB mount: attempting %s", disk)
     result = subprocess.run(
         ["sudo", "/usr/local/sbin/mount-largest-usb.sh", disk],
@@ -4747,75 +4906,7 @@ def _ensure_usb_mount() -> bool:
             result.stdout.strip(),
             result.stderr.strip(),
         )
-    return os.path.ismount("/mnt/usb")
-
-def _check_usb_filesystem() -> bool:
-    """Check and repair USB filesystem if needed. Returns True if check passed."""
-    if not os.path.ismount("/mnt/usb"):
-        logging.info("fsck: /mnt/usb not mounted, skipping")
-        return False
-
-    mount_device = _get_mount_device("/mnt/usb")
-    if not mount_device:
-        logging.info("fsck: could not determine mount device")
-        return False
-
-    logging.info("fsck: checking filesystem on %s", mount_device)
-    show_screen("checking-filesystem")
-
-    # Unmount for fsck (can't check mounted filesystem)
-    umount_result = subprocess.run(
-        ["sudo", "umount", "/mnt/usb"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if umount_result.returncode != 0:
-        logging.warning("fsck: failed to unmount: %s", umount_result.stderr.strip())
-        return False
-
-    # Run fsck with auto-repair (-a for FAT/exFAT, -p for ext)
-    fsck_result = subprocess.run(
-        ["sudo", "fsck", "-y", mount_device],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    logging.info("fsck: exit code %s", fsck_result.returncode)
-    if fsck_result.stdout:
-        logging.info("fsck: stdout: %s", fsck_result.stdout.strip())
-    if fsck_result.stderr:
-        logging.info("fsck: stderr: %s", fsck_result.stderr.strip())
-
-    # Remount using the original mount script to preserve options (uid/gid for exFAT)
-    # Extract disk name from device path (e.g., /dev/sda2 -> sda)
-    block_device = _get_block_device_name(mount_device)
-    if block_device:
-        mount_result = subprocess.run(
-            ["sudo", "/usr/local/sbin/mount-largest-usb.sh", block_device],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-    else:
-        # Fallback to simple mount
-        mount_result = subprocess.run(
-            ["sudo", "mount", mount_device, "/mnt/usb"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-    if mount_result.returncode != 0:
-        logging.error("fsck: failed to remount: %s", mount_result.stderr.strip())
-        return False
-
-    # fsck exit codes: 0 = clean, 1 = errors corrected, 2+ = errors remain
-    return fsck_result.returncode in (0, 1)
-
+    return _usb_checked()
 
 def _is_paired() -> bool:
     """True iff both .user_and_host and .host_path exist in the raspi dir."""
@@ -4860,7 +4951,7 @@ def _probe_remote_path(user_and_host: str, scan_destination: str):
 
 def switch_lsyncd_config(storage_location_param: int) -> None:
     with _target_lock:
-        if (globals().get("state") and state.scanning) or _ramdisk_has_files():
+        if state.scanning or _transfer_busy():
             logging.info("Keeping the current target until the last frame transfers")
             return
         _switch_lsyncd_config(storage_location_param)
@@ -4883,10 +4974,10 @@ def _switch_lsyncd_config(storage_location_param: int) -> None:
     storage_location = storage_location_param
     target_conf = LSYNCD_CONF_LOCAL if storage_location == 1 else LSYNCD_CONF_NET
     try:
-        if target_conf == LSYNCD_CONF_LOCAL and not os.path.ismount("/mnt/usb"):
+        if target_conf == LSYNCD_CONF_LOCAL and not _usb_checked():
             if current_screen != "no-drive-connected":
                 show_screen("no-drive-connected")
-            while not os.path.ismount("/mnt/usb") and not shutting_down:
+            while not _usb_checked() and not shutting_down:
                 if _load_target_setting() == 2 and GPIO.input(5) == 0:
                     switch_lsyncd_config(0)
                     return
@@ -5015,11 +5106,9 @@ def get_available_disk_space():
     return info.f_bavail * info.f_frsize
 
 class DiskWait:
-    def __init__(self, now, available):
-        self.started = self.progress = now
-        self.available = available
+    def __init__(self, now):
+        self.started = now
         self.next_check = now + 0.5
-        self.restarted = False
 
 
 def check_available_disk_space():
@@ -5050,24 +5139,31 @@ def check_available_disk_space():
             clear_overlay()
         return True
     if not wait:
-        state.disk_wait = DiskWait(now, available)
+        state.disk_wait = DiskWait(now)
         show_screen("waiting-for-files-to-sync")
         return False
     wait.next_check = now + 0.5
-    if available > wait.available:
-        wait.progress = now
-    wait.available = available
-    if not wait.restarted and now - wait.progress >= 15:
-        wait.restarted = True
-        threading.Thread(target=_restart_sync, daemon=True).start()
     return False
 
 
-def _restart_sync():
+def _recover_transfer():
+    global storage_location, ethernet_sync_ready
+    state.draining = state.recovering = True
+    state._hold_scan_lock()
+    active = os.path.realpath(LSYNCD_ACTIVE_CONF)
+    if active not in (LSYNCD_CONF_LOCAL, LSYNCD_CONF_NET):
+        logging.error("Cannot identify the target for pending frames")
+        show_screen("storage-error")
+        state.target_failed = True
+        return
+    storage_location = int(active == LSYNCD_CONF_LOCAL)
+    # Resume validates the original destination again before exposing a frame.
+    ethernet_sync_ready = active == LSYNCD_CONF_NET
     try:
         subprocess.run(["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"],
                        timeout=10, check=True)
     except (OSError, subprocess.SubprocessError):
+        state.target_failed = True
         logging.exception("Could not restart file transfer")
 
 
@@ -5380,10 +5476,17 @@ def shoot_raw(arg_bytes):
         if not state.continue_dir or shutting_down or power_warning_active:
             _end_transport(Command.ABORT_SCAN, status.token)
             return
-        state.token = status.token
-        state.scanning = True
-        state.last_progress = time.monotonic()
-        state.frame_sequence = sequence
+        with _target_lock:
+            state.token = status.token
+            if not state._claim_storage(Command.ABORT_SCAN):
+                state.continue_dir = False
+                return
+            state.scanning = True
+            state.last_progress = time.monotonic()
+            state.frame_sequence = sequence
+            state.set_raws_path()
+            if not state.scanning:
+                return
     if sequence != state.frame_sequence:
         if sequence == ((state.frame_sequence - 1) & 0xffff):
             logging.debug("Repeated SHOOT %d, frame %d already saved", sequence, state.raw_count - 1)
@@ -5787,20 +5890,9 @@ def setup():
         display.screen(mode="No camera connected")
         _show_tty_warning("No Camera Connected")
 
-    # Check USB filesystem if in local storage mode
-    if storage_location == 1 and os.path.ismount("/mnt/usb"):
-        _check_usb_filesystem()
-
     # A service restart can leave an earlier roll waiting in the same RAM disk.
     if _ramdisk_has_files():
-        active = os.path.realpath(LSYNCD_ACTIVE_CONF)
-        if active in (LSYNCD_CONF_LOCAL, LSYNCD_CONF_NET):
-            storage_location = int(active == LSYNCD_CONF_LOCAL)
-            _switch_lsyncd_config(storage_location)
-        else:
-            logging.error("Cannot identify the target for pending frames")
-            show_screen("storage-error")
-            state.target_failed = True
+        _recover_transfer()
     else:
         switch_lsyncd_config(storage_location)
 
@@ -5881,7 +5973,9 @@ def setup():
     # Show a first screen to indicate we are running.
     # Only require host pairing when the active target is the host computer (storage_location == 0).
     # USB and GPIO5-pointing-to-USB targets don't need a paired host to be ready.
-    if storage_location != 0 or (user_and_host and host_path):
+    if state.draining:
+        show_screen("waiting-for-files-to-sync")
+    elif storage_location != 0 or (user_and_host and host_path):
         show_ready_to_scan()
     else:
         show_screen("no-host-computer-paired-yet")
@@ -6065,6 +6159,8 @@ def loop():
             if command == Command.UPDATE_CANCEL:
                 _update_cancel(received[1:])
                 return
+            if update_timer or update_in_progress:
+                return
             func = {
                 Command.UPDATE_PREV: _update_prev,
                 Command.UPDATE_NEXT: _update_next,
@@ -6232,13 +6328,12 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     if args.continue_at != -1:
-        state.raws_path = RAW_DIRS_PATH + os.path.join(
-            sorted(os.listdir(RAW_DIRS_PATH))[-1], '') + "{:08d}.dng"
         state.raw_count = args.continue_at
         state.continue_dir = True
         state.warmup_needed = True
 
     try:
+        last_conflict_check = 0.0
         last_usb_check = 0.0
         last_resolution_check = 0.0
         while True:
@@ -6284,6 +6379,10 @@ if __name__ == '__main__':
                     idle_since = None
                     time.sleep(0.1)
                     continue
+            if not shutting_down and now - last_conflict_check >= 1.0:
+                last_conflict_check = now
+                _check_roll_conflict()
+                _poll_transfer()
             if not state.scanning and not shutting_down and now - last_usb_check >= 2.0:
                 last_usb_check = now
                 sync_usb_resources(_is_paired())

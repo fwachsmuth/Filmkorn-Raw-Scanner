@@ -18,6 +18,7 @@ APP = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(APP))
 import ethernet
+from roll_receiver import MARKER, ROLL
 from scanner_identity import scanner_id
 
 SSH = Path.home() / ".ssh"
@@ -55,20 +56,29 @@ def _check_cable():
 
 def _require_empty(folder):
     for entry in folder.iterdir():
+        if (entry.name == MARKER and ROLL.fullmatch(folder.name)
+                and not entry.is_symlink() and entry.is_file()):
+            continue
         if entry.is_symlink() or not entry.is_dir():
             raise ValueError("Wait for the scanner to finish transferring all scans.")
         _require_empty(entry)
 
 
 @contextmanager
-def idle():
-    """Keep scans from starting while changing the destination or resetting the scanner."""
+def _locked(mode):
     fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("The scanner is busy. Stop the scan and try again.") from None
+        yield
+
+
+@contextmanager
+def idle():
+    """Keep scans from starting while changing the destination or resetting the scanner."""
+    with _locked(fcntl.LOCK_EX):
         if not RAMDISK.is_mount():
             raise ValueError("The scanner's RAM disk is unavailable.")
         _require_empty(RAMDISK)
@@ -148,6 +158,13 @@ def _probe(user_host, destination, rsync, identity, options):
                  "-e", shlex.join(ssh),
                  "--", str(probe), f"{user_host}:{destination}/", env=env)
             _run(*ssh, user_host, f"cmp -s - {remote} && rm -f {remote}", input=contents, env=env)
+            payload = json.dumps(dict(action="identify", root=destination, usb=False, name="", id=""))
+            query = shlex.join(["/usr/bin/python3", "-c", (Path(__file__).resolve().parents[1]
+                                / "roll_receiver.py").read_text(), payload])
+            target = _run(*ssh, user_host, query, env=env).strip()
+            if not target.startswith("net:"):
+                raise ValueError("Cannot identify the scan folder.")
+            return target
         except subprocess.CalledProcessError as exc:
             if exc.returncode == 255:
                 raise ValueError("Cannot reach the paired Mac. Check Ethernet and Remote Login.") from exc
@@ -250,6 +267,7 @@ def _status(identifier, *, staged=False):
     identity = "filmkorn_pending" if pending else IDENTITY
     host = pending.get("user_host") or _read(APP / ".user_and_host")
     return dict(id=identifier, protocol=1, pending=bool(pending), user_host=host,
+                revision=_read(SSH / "filmkorn_revision"),
                 control_key=pending["host_key"] if pending else next(iter(active), ""),
                 destination=_read(APP / ".scan_destination") or _read(APP / ".host_path"),
                 public_key=_read(SSH / (identity + ".pub")) if (SSH / identity).is_file() else "",
@@ -291,6 +309,7 @@ def _commit(identifier, request, key):
     rsync = _rsync(request["rsync_path"])
     pending = _pending(identifier)
     changes = {}
+    revision = secrets.token_hex(16)
     if pending.get("host_key") == key:
         if host != pending["user_host"]:
             raise ValueError("This pairing belongs to another Mac.")
@@ -298,7 +317,7 @@ def _commit(identifier, request, key):
         with tempfile.NamedTemporaryFile(dir=SSH) as file:
             file.write(pin)
             file.flush()
-            _probe(host, destination, rsync, SSH / "filmkorn_pending", _ssh_options(file.name))
+            target = _probe(host, destination, rsync, SSH / "filmkorn_pending", _ssh_options(file.name))
         active, changes = _authorized(identifier, remove_active=True, add=f"{key} scanning-{identifier}")
         if len(set(active)) > 1:
             raise ValueError("Found multiple keys for the paired Mac. Check authorized_keys.")
@@ -310,10 +329,18 @@ def _commit(identifier, request, key):
         active, _ = _authorized(identifier)
         if key not in active or host != _read(APP / ".user_and_host"):
             raise ValueError("Pair this Mac with the scanner first.")
-        _probe(host, destination, rsync, SSH / IDENTITY, active_ssh_options())
+        revision = request.get("change_id")
+        if not revision:
+            raise ValueError("Use the updated Mac pairing app to change the scan folder.")
+        if revision != _read(SSH / "filmkorn_change"):
+            raise ValueError("This folder change has expired. Select the folder again.")
+        target = _probe(host, destination, rsync, SSH / IDENTITY, active_ssh_options())
+    changes[SSH / "filmkorn_destination_id"] = target.encode()
     changes[SSH / "filmkorn_rsync_path"] = (rsync + "\n").encode()
     changes[APP / ".scan_destination"] = changes[APP / ".host_path"] = (destination + "\n").encode()
     changes[APP / ".user_and_host"] = (host + "\n").encode()
+    changes[SSH / "filmkorn_revision"] = revision.encode()
+    changes[SSH / "filmkorn_change"] = None
     changes[SSH / "filmkorn_unpaired"] = None
     _revoke_otp()
     _apply(changes, restart=True, refresh=True)
@@ -325,7 +352,8 @@ def _unpair(identifier, key=None):
         raise ValueError("This Mac does not own the active pairing.")
     changes.update(_clear_pending())
     changes[SSH / "filmkorn_unpaired"] = b""
-    for name in (IDENTITY, IDENTITY + ".pub", "filmkorn_known_hosts", "filmkorn_rsync_path"):
+    for name in (IDENTITY, IDENTITY + ".pub", "filmkorn_known_hosts", "filmkorn_rsync_path",
+                 "filmkorn_destination_id", "filmkorn_revision", "filmkorn_change"):
         changes[SSH / name] = None
     for name in (".user_and_host", ".host_path", ".scan_destination", "lsyncd-to-host.conf"):
         changes[APP / name] = None
@@ -353,18 +381,33 @@ def dispatch(operation, request):
         if (original != COMMAND + " " + operation or operation not in ("status", "commit", "cancel")
                 or not _pending(identifier)):
             raise ValueError("Start pairing again on the scanner.")
-    if operation == "status":
-        staged = forced or ("host_key" in request and
-                            _key(request["host_key"]) == _pending(identifier).get("host_key"))
-        return _status(identifier, staged=staged)
+    if operation == "status" and "begin_change" not in request:
+        with _locked(fcntl.LOCK_SH):
+            staged = forced or ("host_key" in request and
+                                _key(request["host_key"]) == _pending(identifier).get("host_key"))
+            return _status(identifier, staged=staged)
     with idle():
         SSH.mkdir(mode=0o700, exist_ok=True)
+        if operation == "status":
+            state = _status(identifier)
+            if forced or state["pending"] or _key(request["begin_change"]) != state["control_key"]:
+                raise ValueError("Check which Mac is paired.")
+            # Invalidate any delayed request before the Mac releases its reservation.
+            state["change_id"] = secrets.token_hex(16)
+            _write(SSH / "filmkorn_change", state["change_id"].encode())
+            return state
         if operation == "test":
             state = _status(identifier)
             if state["pending"] or not state["public_key"]:
                 raise ValueError("Finish pairing first.")
-            _probe(state["user_host"], _destination(state["destination"]), rsync_path(),
-                   SSH / IDENTITY, active_ssh_options())
+            target = _probe(state["user_host"], _destination(state["destination"]), rsync_path(),
+                            SSH / IDENTITY, active_ssh_options())
+            saved = _read(SSH / "filmkorn_destination_id")
+            if saved and saved != target:
+                raise ValueError("Reconnect the original drive or choose the scan folder again.")
+            if not saved:
+                _write(SSH / "filmkorn_destination_id", target.encode())
+            (SSH / "filmkorn_change").unlink(missing_ok=True)
         else:
             key = _key(request["host_key"])
             if forced and key != _pending(identifier).get("host_key"):

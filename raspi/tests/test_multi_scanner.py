@@ -92,6 +92,7 @@ class TwoScanners(unittest.TestCase):
         key = identity.with_suffix(".pub").read_text().split()[1]
         self.assertIn(key, self.reg.authorized.read_text())
         self.assertEqual(rsync, RSYNC)
+        return "net:test:" + str(Path(path).stat().st_ino)
 
     def pair(self, unit):
         return self.devices[unit].pair(MAC, str(self.folders[unit]), unit, RSYNC, self.server)
@@ -123,6 +124,57 @@ class TwoScanners(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already uses"):
             self.devices[B].change_destination(str(new), RSYNC)
         self.assertEqual(self.devices[A].test()["destination"], str(new))
+
+    def test_retry_while_first_commit_is_still_in_probe(self):
+        self.pair(A)
+        self.pair(B)
+        new, other = self.root / "first", self.root / "second"
+        new.mkdir()
+        other.mkdir()
+        original = self.probe
+
+        def delayed(*args):
+            if args[1] == str(new):
+                for action in (lambda: self.devices[A].change_destination(str(other), RSYNC),
+                               lambda: self.devices[A].call("status"), self.devices[A].test):
+                    with self.assertRaisesRegex(ValueError, "busy"):
+                        action()
+                record = self.reg.records[A]
+                self.assertEqual(record["reserved_destination"], str(new))
+                self.assertEqual(record["destination"], str(self.folders[A]))
+                for path in (new, self.folders[A]):
+                    with self.assertRaisesRegex(ValueError, "already uses"):
+                        self.devices[B].change_destination(str(path), RSYNC)
+            return original(*args)
+
+        self.drop = True
+        with patch.object(self, "probe", delayed), self.assertRaises(ConnectionError):
+            self.devices[A].change_destination(str(new), RSYNC)
+        self.assertEqual(self.devices[A].test()["destination"], str(new))
+        self.assertEqual(self.devices[B].test()["destination"], str(self.folders[B]))
+
+    def test_delayed_request_cannot_commit_after_reconciliation(self):
+        self.pair(A)
+        self.pair(B)
+        new = self.root / "delayed"
+        new.mkdir()
+        held = []
+
+        def intercept(*args):
+            if args[1].endswith(" commit"):
+                held.append(args)
+                raise ConnectionError("Disconnected before dispatch")
+            return self.ssh(*args)
+
+        with patch.object(connection, "_remote", intercept), self.assertRaises(ConnectionError):
+            self.devices[A].change_destination(str(new), RSYNC)
+        self.assertIn("reserved_destination", self.reg.records[A])
+        self.assertEqual(self.devices[A].test()["destination"], str(self.folders[A]))
+        self.devices[B].change_destination(str(new), RSYNC)
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.ssh(*held[0])
+        self.assertEqual(self.devices[A].test()["destination"], str(self.folders[A]))
+        self.assertEqual(self.devices[B].test()["destination"], str(new))
 
     def test_change_folder_after_lost_reply_and_disconnected_drive(self):
         self.pair(A)

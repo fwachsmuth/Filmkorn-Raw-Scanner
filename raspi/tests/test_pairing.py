@@ -93,6 +93,8 @@ class Pairing(unittest.TestCase):
         if remote[-1] == "--version":
             self.assertEqual(remote[:4], ["test", "-d", str(self.folder), "&&"])
             return "rsync  version 3.4.0  protocol version 32"
+        if remote[0] == "/usr/bin/python3":
+            return subprocess.check_output(remote, text=True)
         probe = Path(remote[3])
         self.assertEqual(probe.parent, self.folder)
         self.assertEqual(remote, ["cmp", "-s", "-", str(probe), "&&", "rm", "-f", str(probe)])
@@ -109,6 +111,9 @@ class Pairing(unittest.TestCase):
 
     def commit(self, operation="commit", **kwargs):
         values = dict(host_key=KEY, user_host=MAC, destination=str(self.folder), rsync_path=manage.RSYNC[1])
+        if (not manage._pending(ID) and manage._read(manage.APP / ".user_and_host")
+                and "change_id" not in kwargs):
+            values["change_id"] = self.call("status", begin_change=KEY)["change_id"]
         return self.call(operation, **{**values, **kwargs})
 
     def test_pair_transfer_retry_and_unpair(self):

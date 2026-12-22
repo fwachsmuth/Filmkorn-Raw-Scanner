@@ -52,6 +52,11 @@ run_hook() {
 }
 
 cd "$REPO_DIR"
+# Refuse before installing the rollback trap. A rejected request must leave
+# the running scanner, its firmware cache and the checkout untouched.
+source "$REPO_DIR/raspi/systemd/storage-guard.sh"
+storage_guard update
+
 log "update: marking repo safe for git"
 git config --system --add safe.directory "$REPO_DIR" || true
 PREV_REF="$(run_as_pi git rev-parse HEAD 2>/dev/null || true)"
@@ -73,7 +78,7 @@ on_exit() {
 
 trap on_exit EXIT
 log "update: stopping $SERVICE_NAME"
-sudo systemctl stop "$SERVICE_NAME" || true
+sudo systemctl stop "$SERVICE_NAME"
 log "update: fetching tags"
 REMOTE_URL="$(run_as_pi git config --get remote.origin.url || true)"
 if [[ "$REMOTE_URL" == git@github.com:* ]]; then
@@ -92,6 +97,8 @@ fi
 
 log "update: flashing controller (avrdude)"
 run_hook "preflight" "$PREFLIGHT_SCRIPT"
+# Force a verification on the next scanner start, even after a failed flash.
+rm -f "$REPO_DIR/raspi/.mcu_hex_hash"
 log "update: enabling MCU power (GPIO16)"
 run_and_log "uc-power" python3 - <<'PY'
 import RPi.GPIO as GPIO
@@ -110,5 +117,5 @@ run_hook "postflight" "$POSTFLIGHT_SCRIPT"
 log "update: reloading systemd"
 run_and_log "systemd-reload" sudo systemctl daemon-reload
 log "update: installing systemd services"
-run_and_log "systemd-install" sudo bash /home/pi/Filmkorn-Raw-Scanner/raspi/systemd/install_services.sh
+run_and_log "systemd-install" bash /home/pi/Filmkorn-Raw-Scanner/raspi/systemd/install_services.sh
 log "update: completed (no reboot requested)"

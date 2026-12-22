@@ -17,6 +17,9 @@ log() {
 }
 
 log "preflight: starting"
+# An older updater runs this hook from the new checkout before flashing.
+source "$(dirname "${BASH_SOURCE[0]}")/../systemd/storage-guard.sh"
+storage_guard update
 
 # --- WiFi Captive Portal Dependencies ---
 # Install packages required for the WiFi setup captive portal feature

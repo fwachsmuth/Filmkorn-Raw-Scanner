@@ -7,12 +7,13 @@ Wants=network-online.target
 Type=simple
 User=pi
 Group=pi
+RuntimeDirectory=filmkorn-transfer
 WorkingDirectory=/home/pi/Filmkorn-Raw-Scanner/raspi
 ExecStart=/usr/bin/lsyncd -nodaemon -log all /home/pi/Filmkorn-Raw-Scanner/raspi/lsyncd.active.conf
 # Ensure lsyncd stays single-instance and can be reloaded via systemd
 KillMode=control-group
 ExecReload=/bin/kill -HUP $MAINPID
-Restart=on-failure
+Restart=always
 RestartSec=1
 StandardOutput=journal
 StandardError=journal

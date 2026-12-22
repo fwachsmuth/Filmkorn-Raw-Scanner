@@ -6,5 +6,5 @@ After=local-fs.target
 [Service]
 Type=oneshot
 RemainAfterExit=no
-ExecStart=/usr/bin/sh -lc 'if /usr/bin/findmnt -rn /mnt/usb >/dev/null 2>&1; then /usr/bin/umount /mnt/usb || /usr/bin/umount -l /mnt/usb; fi'
+ExecStart=/usr/local/sbin/mount-largest-usb.sh %I remove
 TimeoutStartSec=10

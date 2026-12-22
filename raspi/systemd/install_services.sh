@@ -3,8 +3,52 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+source "${SCRIPT_DIR}/storage-guard.sh"
+storage_guard install
+
+###
+### RAM disk (/mnt/ramdisk)
+###
+echo "Installing RAM disk service (/mnt/ramdisk)"
+
+sudo install -m 0755 "${SCRIPT_DIR}/../scanner-helpers/create_ramdisk.sh" \
+  /usr/local/sbin/filmkorn-create-ramdisk.sh
+
+sudo install -m 0644 "${SCRIPT_DIR}/filmkorn-ramdisk.service" \
+  /etc/systemd/system/filmkorn-ramdisk.service
+
+sudo systemctl daemon-reload
+sudo systemctl enable filmkorn-ramdisk.service
+sudo systemctl start filmkorn-ramdisk.service
+storage_guard update
+
 # Set up wired pairing for manual installs as well as OTA updates.
 sudo bash "${SCRIPT_DIR}/../pairing/wired-discovery.sh"
+
+###
+### USB auto-mount (largest exfat/ext*)
+###
+echo "Installing USB auto-mount (largest exfat/ext*)"
+
+sudo install -m 0755 "${SCRIPT_DIR}/../scanner-helpers/mount-largest-usb.sh" \
+  /usr/local/sbin/mount-largest-usb.sh
+
+sudo install -m 0644 "${SCRIPT_DIR}/usb-mount-largest@.service" \
+  /etc/systemd/system/usb-mount-largest@.service
+
+sudo install -m 0644 "${SCRIPT_DIR}/usb-umount@.service" \
+  /etc/systemd/system/usb-umount@.service
+
+sudo install -m 0644 "${SCRIPT_DIR}/99-usb-mount-largest.rules" \
+  /etc/udev/rules.d/99-usb-mount-largest.rules
+
+sudo systemctl daemon-reload
+sudo udevadm control --reload-rules
+
+# retrigger add events so mounts happen immediately
+sudo udevadm trigger --subsystem-match=block --action=add
+
+echo "USB auto-mount installed and retriggered."
 
 ###
 ### filmkorn-scanner.service
@@ -45,43 +89,6 @@ sudo install -m 0644 "${SCRIPT_DIR}/filmkorn-lsyncd.service" \
 sudo systemctl daemon-reload
 sudo systemctl enable filmkorn-lsyncd.service
 sudo systemctl restart filmkorn-lsyncd.service
-
-###
-### USB auto-mount (largest exfat/ext*)
-###
-echo "Installing USB auto-mount (largest exfat/ext*)"
-
-sudo install -m 0755 "${SCRIPT_DIR}/../scanner-helpers/mount-largest-usb.sh" \
-  /usr/local/sbin/mount-largest-usb.sh
-
-sudo install -m 0644 "${SCRIPT_DIR}/usb-mount-largest@.service" \
-  /etc/systemd/system/usb-mount-largest@.service
-
-sudo install -m 0644 "${SCRIPT_DIR}/99-usb-mount-largest.rules" \
-  /etc/udev/rules.d/99-usb-mount-largest.rules
-
-sudo systemctl daemon-reload
-sudo udevadm control --reload-rules
-
-# retrigger add events so mounts happen immediately
-sudo udevadm trigger --subsystem-match=block --action=add
-
-echo "USB auto-mount installed and retriggered."
-
-###
-### RAM disk (/mnt/ramdisk)
-###
-echo "Installing RAM disk service (/mnt/ramdisk)"
-
-sudo install -m 0755 "${SCRIPT_DIR}/../scanner-helpers/create_ramdisk.sh" \
-  /usr/local/sbin/filmkorn-create-ramdisk.sh
-
-sudo install -m 0644 "${SCRIPT_DIR}/filmkorn-ramdisk.service" \
-  /etc/systemd/system/filmkorn-ramdisk.service
-
-sudo systemctl daemon-reload
-sudo systemctl enable filmkorn-ramdisk.service
-sudo systemctl restart filmkorn-ramdisk.service
 
 ###
 ### Sleep/Wake helper services

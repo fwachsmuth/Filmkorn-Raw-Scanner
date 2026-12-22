@@ -127,7 +127,7 @@ class Pairings(unittest.TestCase):
         with registry.Registry() as reg:
             self.pair(reg, A)
             self.pair(reg, B)
-            self.assertEqual(reg.reserve_destination(A, link), str(new))
+            self.assertEqual(reg.reserve_destination(A, link, "one", "old"), str(new))
         with registry.Registry() as reg:
             for path in (new, link, self.folders[A]):
                 with self.assertRaises(ValueError):
@@ -136,12 +136,29 @@ class Pairings(unittest.TestCase):
                 reg.update(A, destination=self.home / "Disconnected drive")
             reg.update(A, label="Renamed")
             with self.assertRaises(ValueError):
-                reg.reserve_destination(A, self.folders[A])
-            reg.update(A, destination=self.folders[A])
+                reg.reserve_destination(A, self.folders[A], "two", "old")
+            with self.assertRaises(ValueError):
+                reg.confirm_destination(A, str(self.folders[A]), "unrelated")
+            with self.assertRaises(ValueError):
+                reg.update(A, destination=self.folders[A])
+            reg.confirm_destination(A, str(self.folders[A]), "old")
             self.assertEqual(reg.check_destination(B, new), str(new))
-            reg.reserve_destination(A, new)
-            reg.update(A, destination=new)
+            reg.reserve_destination(A, new, "two", "old")
+            reg.confirm_destination(A, str(new), "two")
             self.assertEqual(reg.check_destination(B, self.folders[A]), str(self.folders[A]))
+
+    def test_ownership_checked_again_on_confirmation(self):
+        folder = self.home / "replacement"
+        folder.mkdir()
+        with registry.Registry() as reg:
+            self.pair(reg, A)
+            self.pair(reg, B)
+            reg.reserve_destination(A, folder, "one", "old")
+            folder.rmdir()
+            folder.symlink_to(self.folders[B])
+            with self.assertRaisesRegex(ValueError, "already uses"):
+                reg.confirm_destination(A, str(folder), "one")
+            self.assertIn("reserved_destination", reg.records[A])
 
     def test_stale_mount_point_is_not_a_connected_drive(self):
         with registry.Registry() as reg, patch.object(Path, "is_mount", return_value=False):

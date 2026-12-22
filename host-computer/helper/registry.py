@@ -337,23 +337,35 @@ class Registry:
         self._save({**self.records, scanner_id: record})
         return record
 
-    def confirm_destination(self, scanner_id, path):
+    def confirm_destination(self, scanner_id, path, revision):
         """Reconcile a lost reply even if the old drive has since been unplugged."""
         record = self.records[scanner_id].copy()
         if path not in (record["destination"], record.get("reserved_destination")):
             raise ValueError("The scanner reports an unexpected folder. Check the pairing.")
+        self.check_destination(scanner_id, path, require_online=False)
         if "reserved_destination" in record:
+            if not isinstance(revision, str):
+                raise ValueError("Update the scanner to verify the folder change.")
+            if "change_id" in record:
+                committed = path == record["reserved_destination"] and revision == record["change_id"]
+                cancelled = path == record["destination"] and revision == record["prior_revision"]
+                if not (committed or cancelled):
+                    raise ValueError("Cannot verify the last folder change. Both folders stay reserved.")
+                record.pop("change_id")
+                record.pop("prior_revision")
             record.pop("reserved_destination")
             record["destination"] = path
             self._save({**self.records, scanner_id: record})
         return record
 
-    def reserve_destination(self, scanner_id, path):
+    def reserve_destination(self, scanner_id, path, change_id, revision):
         """Keep both folders reserved until the scanner confirms which one it uses."""
         record = self.records[scanner_id].copy()
         if record["pending"] or "reserved_destination" in record:
             raise ValueError("Test the connection before changing the scan folder again.")
         destination = self.check_destination(scanner_id, path)
+        record["change_id"] = change_id
+        record["prior_revision"] = revision
         record["reserved_destination"] = destination
         self._save({**self.records, scanner_id: record})
         return destination
@@ -361,8 +373,9 @@ class Registry:
     def update(self, scanner_id, destination=None, label=None, user_host=None):
         record = self.records[scanner_id].copy()
         if destination is not None:
+            if "reserved_destination" in record:
+                raise ValueError("Test the connection to confirm the previous change.")
             record["destination"] = self.check_destination(scanner_id, destination)
-            record.pop("reserved_destination", None)
         if label is not None:
             record["label"] = label
         if user_host is not None:

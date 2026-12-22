@@ -19,9 +19,14 @@ fi
 
 mkdir -p "${MNT}"
 
-# If already mounted, do nothing
-if /usr/bin/findmnt -rn "${MNT}" >/dev/null 2>&1; then
+# An installed service can be inactive while the original queue is mounted.
+if mountpoint -q "$MNT"; then
+  [[ "$(findmnt -rn -M "$MNT" -o FSTYPE,FSROOT)" == "tmpfs /" ]]
   exit 0
 fi
+# Do not hide files left in the underlying directory.
+[[ ! -L "$MNT" ]]
+contents=$(find "$MNT" -mindepth 1 -maxdepth 1 -print -quit)
+[[ -z "$contents" ]]
 
 exec /usr/bin/mount -t tmpfs -o "size=${SIZE_KIB}k" tmpfs "${MNT}"

@@ -82,11 +82,23 @@ Each scanner sends scans to one Mac. A Mac can receive scans from several scanne
 - Avahi advertises `_filmkorn._tcp` on Ethernet. The Bonjour hostname is `filmkorn-scanner-<16-digit Pi serial>.local`. The app uses the full ID to distinguish devices and keeps the friendly name on the Mac. The scanner shows the last six digits and the start of its SSH fingerprint on HDMI.
 - The Mac requires matching service and IPv4 records on a directly routed Ethernet port or wired Internet Sharing bridge. It binds SSH to that interface. The Pi verifies the incoming address and return route. Wi-Fi stays available for the monitor.
 - `host-computer/helper/scanners.py` opens a locked registry in `~/Library/Application Support/Filmkorn Scanner`. The app and command-line helpers share it. Each scanner has a separate SSH identity and host key file under `~/.ssh/filmkorn-scanner/<id>`. Import checks the old host key, SSH login and both public keys before adopting the scanner's saved destination.
-- `raspi/pairing/manage.py` accepts JSON requests over SSH. A temporary Mac key can finish or cancel pairing for ten minutes. The scanner sends a test file over the cable and checks its contents before it commits the destination. If the reply is lost, the app keeps the pending entry for the next attempt. Destination changes reserve both folders until the scanner confirms which one it uses.
-- A scan holds a shared file lock until it stops. Pairing changes require exclusive access and an empty RAM disk. The original host and destination files still participate in controller backup. After unpairing, a marker prevents stale EEPROM data from restoring the old destination. A fresh SD image needs new SSH trust even when settings survive.
-- Each Pi runs its own lsyncd and rsync over SSH. `ethernet.py` resolves the Mac on eth0 and binds the SSH socket to that port. If the cable fails, transfers wait for Ethernet. rsync checks that the folder exists and removes each source file from RAM after successful transfer. A separate rsync updates **Filmkorn Tools** and **3D-printable Parts** without deleting unrelated files.
+- `raspi/pairing/manage.py` accepts JSON requests over SSH. A temporary Mac key can finish or cancel pairing for ten minutes. The scanner sends a test file over the cable and checks its contents before it commits the destination. If the reply is lost, the app keeps the pending entry for the next attempt. Destination changes reserve both folders until the scanner confirms which one it uses. The Pi issues a one-time ID for each change. The Mac checks that ID against the committed revision. A new change or a successful connection test cancels any earlier request still in transit. Use the updated pairing app and scanner software together to change folders.
+- A scan holds a shared file lock through the last transfer and final sync. Pairing changes require exclusive access and no pending files. A roll ID alone does not block a change. The original host and destination files still participate in controller backup. After unpairing, a marker prevents stale EEPROM data from restoring the old destination. A fresh SD image needs new SSH trust even when settings survive.
+- Each Pi runs its own lsyncd and rsync over SSH. `ethernet.py` resolves the Mac on eth0 and binds the SSH socket to that port. If the cable fails, transfers wait for Ethernet. A separate rsync updates **Filmkorn Tools** and **3D-printable Parts** without deleting unrelated files.
 
-Without a paired host, scans go to a USB drive mounted at `/mnt/usb`.
+Without a paired host, scans go to a USB drive mounted at `/mnt/usb`. The mount helper checks the unmounted filesystem without repairing it. If the check fails, inspect the drive on a computer. A second drive cannot replace the mounted drive. On removal the helper verifies which disk owns the mount.
+
+### Scan folders and retries
+
+During lamp warmup the Pi reserves the roll directory on the destination. If `2026-12-22 at 14_32_05 @4K` already exists, it tries `2026-12-22 at 14_32_05 (2) @4K`, then `(3)` and so on. The Pi and destination store the same UUID in a hidden `.filmkorn-roll` file. An existing folder without an ID belongs to an earlier scan and stays untouched.
+
+The Pi records the USB filesystem UUID or the Mac volume UUID and scan folder ID with the roll in RAM. The receiver checks the destination on every batch and on resume. Existing Mac pairings learn the destination identity on the first successful connection test or scan reservation. If you replace that drive or folder, select it again in the pairing app.
+
+A new or resumed scan needs at least 64 MiB free on the destination. Each batch needs space for its files plus 4 MiB. The scanner keeps checking RAM separately.
+
+lsyncd starts `scan_transfer.py` at startup and when the RAM disk changes. The worker sends closed frames in batches. `roll_receiver.py` runs locally for USB or travels with the SSH command to the Mac. It checks the ID, stages the files in the reserved folder and publishes each DNG with an exclusive rename. A retry can reuse a frame only if the bytes match. The Pi removes the source files after the receiver confirms the batch.
+
+If the folder or a frame conflicts, the scanner stops and keeps pending frames in RAM. Leave it powered on. Reconnect the original destination or move the conflicting file aside after inspecting both copies. The worker retries after two seconds, doubling the wait up to 30 seconds. The scanner shows the current target and pending file count while the queue drains. Wait for the final sync before starting another roll, changing targets or putting the scanner to sleep. Manual `--continue-at` requires one matching roll, the same resolution and the next frame number across RAM and the destination.
 
 ---
 
@@ -103,6 +115,12 @@ Without a paired host, scans go to a USB drive mounted at `/mnt/usb`.
 | `filmkorn-otp-schedule` | oneshot | Sets a timer to revoke the WiFi pairing OTP after its expiry window |
 | `usb-mount-largest@` | oneshot | Udev-triggered: mounts the largest partition of a plugged-in USB drive to `/mnt/usb` |
 | `usb-umount@` | oneshot | Udev-triggered: unmounts and syncs the USB drive on removal |
+
+### Updates and manual service installation
+
+The scanner checks the transfer queue at confirmation and again after the five-second warning. If files are pending, wait for the transfer to finish and confirm the update again.
+
+The updater takes the exclusive scan lock and checks the RAM disk before stopping the scanner. It holds the lock through checkout, flashing, installation and rollback. Older updaters first run the new check in `preflight.sh`, after checkout and before flashing. The service installer starts and verifies the RAM disk before restarting other services. An existing mount stays in place.
 
 ---
 
@@ -123,6 +141,7 @@ sequenceDiagram
     Controller->>Controller: Enable lamp + fan
     Controller->>Pi: I2C poll → CMD_START_SCAN(n)
     Pi->>Pi: Check roll identifier, exposure and storage
+    Pi->>Disk: Reserve scan folder and store roll ID
     opt Empty gate ready
         Pi->>Disk: Write 00000000.dng
     end
@@ -140,7 +159,7 @@ sequenceDiagram
         Pi->>Controller: I2C → CMD_READY_FRAME(n + 1)
     end
 
-    Note over Disk: lsyncd watches /mnt/ramdisk/<br/>rsync to host or USB<br/>deletes source after transfer
+    Note over Disk: lsyncd watches /mnt/ramdisk/<br/>rsync stages a batch on host or USB<br/>Pi releases RAM after publication
 
     alt Film end detected
         Controller->>Controller: Film-end sensor triggers<br/>stop scanning

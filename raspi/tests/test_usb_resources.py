@@ -32,7 +32,9 @@ class Resources(unittest.TestCase):
             mounted = True
 
         refresh = MagicMock()
-        with patch.multiple(scanner, storage_location=1, idle_since=None, sleep=insert_drive,
+        with patch.multiple(scanner, create=True, state=scanner.State(), RAW_DIRS_PATH=str(self.drive),
+                            storage_location=1, idle_since=None, sleep=insert_drive,
+                            usb_volume=lambda path: "AAAA-2222", _load_target_setting=lambda: 0,
                             shutting_down=False, sleep_mode=False, menu_mode=False,
                             _poll_sleep_button=MagicMock(), show_screen=MagicMock(),
                             _atomic_symlink=MagicMock(), sync_usb_resources=refresh,
