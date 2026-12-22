@@ -223,6 +223,9 @@ volatile int16_t exposurePot = 0;
 volatile int16_t lastSentExposurePot = -100;  // Force the first update.
 volatile bool freshExposurePot = false;
 volatile bool transportMoved = false;
+// Preserve interruptions between checked status reads, even if a panel
+// command replaces the film notification before the next Pi poll.
+volatile bool gateInterrupted = true;
 uint8_t filmLoadState;
 
 bool lastFilmEndState;
@@ -663,6 +666,7 @@ void loop() {
   }
   if (abortPending || (isScanning && scanFault)) return;
   bool filmPresent = readFilmEndPin();
+  if (filmPresent) gateInterrupted = true;
   if (isScanning || motorState == FWD) trackFilmPresence(filmPresent);
   if (isScanning && piIsReady && nextPiCmd != CMD_STOP_SCAN && !singleStepInProgress)
   {
@@ -722,6 +726,7 @@ void loop() {
           }
           break;
         case RUNREV:
+          gateInterrupted = true;
           transportMoved = true;
           if (motorState == FWD && !stopBriefly()) break;
           motorState = REV;
@@ -730,6 +735,7 @@ void loop() {
           motorRev();
           break;
         case REV1:
+          gateInterrupted = true;
           transportMoved = true;
           if (motorState != STOPPED || singleStepInProgress) {
             Serial.println(F("Motor not stopped."));
@@ -740,6 +746,7 @@ void loop() {
           }
           break;
         case FWD1:
+          gateInterrupted = true;
           transportMoved = true;
           if (motorState != STOPPED || singleStepInProgress) {
             Serial.println(F("Motor not stopped."));
@@ -750,6 +757,7 @@ void loop() {
           }
           break;
         case RUNFWD:
+          gateInterrupted = true;
           transportMoved = true;
           if (motorState == REV && !stopBriefly()) break;
           if (motorState != FWD) resetFilmDetection();
@@ -759,6 +767,7 @@ void loop() {
           motorFwd();
           break;
         case SCAN:
+          gateInterrupted = true;
           // As with remote winding, brake first. A fresh press starts the scan.
           if (motorState != STOPPED) {
             stopMotor();
@@ -1397,6 +1406,7 @@ void setLampMode(bool mode) {
   if (!mode)
     setZoomMode(Z1_1);
 
+  gateInterrupted = true;
   lampMode = mode;
   Serial.print(F("Lamp mode: "));
   Serial.println(lampMode);
@@ -1671,6 +1681,7 @@ void i2cReceive(int howMany) {
       if (!token || transportActive() || abortPending || nextPiCmd == CMD_STOP_SCAN ||
           payload[4] == 255 || payload[5] > FILMEND_NONE) return;
       armed = false;
+      gateInterrupted = true;
       transportToken = token;
       motorMinDuty = payload[4];
       filmEndSensorMode = payload[5];
@@ -1875,6 +1886,10 @@ void i2cRequest() {
     uint8_t flags = (armed ? 1 : 0) | (isScanning ? 2 : 0) | (lampMode ? 4 : 0) |
                     (nextPiCmd == CMD_STOP_SCAN ? 8 : 0) | (scanFault ? 16 : 0) |
                     (nextPiCmd == CMD_START_SCAN ? 32 : 0) | (nextPiCmd == CMD_SHOOT_RAW ? 64 : 0);
+    bool empty = armed && lampMode && !transportActive() && !abortPending &&
+                 menuState == MENU_IDLE && !readFilmEndPin();
+    if (empty && !gateInterrupted) flags |= 128;
+    gateInterrupted = !empty;
     uint8_t status[13] = {CMD_TRANSPORT_STATUS, flags, motorMinDuty, filmEndSensorMode};
     uint32_t token = transportToken;
     memcpy(status + 4, &token, sizeof(token));

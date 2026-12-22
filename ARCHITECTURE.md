@@ -18,7 +18,7 @@ The Raspi is the central coordinator. It runs `scanner.py`, a Python application
 
 Exposure stays fixed during a scan. The Pi saves the confirmed shutter time and knob position in `.exposure_lock`. The lock survives roll changes, sleep, service restarts and power cycles. To return to manual, hold the 💡 button again at 1× or turn the exposure knob. The Pi waits for three consecutive readings at least 10 ADC counts to the same side of the saved position. A factory reset clears the lock.
 
-Automatic exposure measurement uses the full image height. It excludes 18% on the left and 5% on the right, rounded to whole Bayer cells. The Pi averages four neighbouring samples of each Bayer phase and aims for 94% of the usable RAW range in the brightest group. It checks every site for clipping and verifies the setting on a second frame. If calibration fails or the film moves during measurement, the scanner returns to manual exposure.
+Automatic exposure measurement uses the full image height. It excludes 18% on the left and 5% on the right, rounded to whole Bayer cells. The Pi averages four neighbouring samples of each Bayer phase and aims for 94% of the usable RAW range in the brightest group. It checks every site for clipping. Two fresh frames must reach the target at the same measured exposure, within 2% of the target or half a sensor line at short exposures. If calibration fails or the film moves during measurement, the scanner returns to manual exposure.
 
 At 1:1, the histogram checks every RAW sample inside the outlined rectangle before scanning. A yellow triangle on the left of an RGB row means at least one sample reached the preview’s black level (256 or below). A triangle on the right means at least one sample reached 4095. The arrow shows which way to turn the exposure knob. Turn counterclockwise for longer exposure or clockwise for shorter exposure. If both ends clip, the triangles remain and the arrow disappears.
 
@@ -72,6 +72,8 @@ The PCB is built around an **ATmega328P** (Pretty much an Arduino Pro Mini at 3.
 - **Board revision detection** (A7) — voltage divider that identifies PCB revision at runtime.
 
 The firmware acts as an I2C slave. The Pi polls it; the controller queues one command at a time in `nextPiCmd` and returns it on the next `Wire.onRequest()` call.
+
+For an empty-gate reference, the Pi also reads `CMD_TRANSPORT_STATUS` (142). Bit 7 of the flags confirms the gate stayed empty with the lamp on and the transport stopped since the previous status read. The controller remembers interruptions even if another command replaces the film notification. A missing or invalid reply cancels the measurement. Older firmware leaves this bit clear, so scans proceed without an automatic reference.
 
 `CMD_TOGGLE_EXPOSURE` (74) carries the current pot reading in bytes 1 and 2, low byte first. During preview, `SET_EXP` and `IDLE` can carry a fresh reading in the same bytes. Byte 3 is 1 for a fresh reading, 2 if the transport also moved, or 0 for an empty `IDLE`. This lets the Pi distinguish a steady turn from noise without changing manual hysteresis or sending extra polls.
 
@@ -185,6 +187,8 @@ READY, STOP acknowledgement, START rejection and active abort carry the roll ide
 Low space pauses READY while the Pi continues polling for STOP. The Pi ends the scan if the pause reaches one minute or free space falls below 30 MB. The storage target stays fixed until the scan stops and the last pending file transfers.
 
 ### Key timing detail
+
+Before opening or resuming a roll, the Pi samples the resolution switch twice, 20 ms apart, and checks the sensor mode and unpacked 12-bit GRBG stream. Each saved request and DNG must match the selected dimensions. The first accepted frame sets the measured shutter for that scan. Later frames must match it at unity analogue gain.
 
 Camera requests for a shot share a 4.5-second deadline, including warmup. Before saving, the Pi checks that the controller still reports the same roll and frame with the lamp on. STOP can finish an already exposed frame while the lamp stays on.
 

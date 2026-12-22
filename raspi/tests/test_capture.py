@@ -31,10 +31,17 @@ real_screen = scanner.show_screen
 
 
 class Capture(unittest.TestCase):
-    def controller_status(self):
+    @staticmethod
+    def config(size=scanner.HALF_RESOLUTION):
+        return {"sensor": {"output_size": size, "bit_depth": 12},
+                "raw": {"size": size, "format": "SGRBG12", "stride": 2 * size[0]},
+                "main": {"size": (640, 480)}}
+
+    def controller_status(self, *, attempts=3):
         state = scanner.state
         pot = state.manual_pot if state.manual_pot is not None else 500
-        return scanner.TransportStatus(self.flags, 100, 0, self.token, self.sequence, pot)
+        flags = 133 if attempts == 1 else self.flags
+        return scanner.TransportStatus(flags, 100, 0, self.token, self.sequence, pot)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -42,7 +49,18 @@ class Capture(unittest.TestCase):
         self.path = Path(tmp.name) / "00000000.dng"
         self.camera = MagicMock()
         self.camera.camera_properties = {"ScalerCropMaximum": (0, 0, 4056, 3040)}
-        self.camera.camera_configuration.return_value = {"main": {"size": (640, 480)}}
+        self.camera.sensor_modes = [{"size": size, "bit_depth": 12, "unpacked": "SBGGR12"}
+                                    for size in (scanner.HALF_RESOLUTION, scanner.FULL_RESOLUTION)]
+        self.camera.camera_configuration.return_value = self.config()
+        self.camera.create_preview_configuration.side_effect = lambda **kwargs: kwargs
+        self.camera.configure.side_effect = lambda config: setattr(
+            self.camera.camera_configuration, "return_value", self.config(config["raw"]["size"]))
+        self.now = 2_000_000_000
+        clock = patch.object(scanner.time, "monotonic_ns", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.gpio = MagicMock()
+        self.gpio.input.side_effect = lambda pin: scanner.current_resolution_switch
         self.controls = {}
         self.camera.set_controls.side_effect = self.controls.update
         state = scanner.State()
@@ -61,7 +79,7 @@ class Capture(unittest.TestCase):
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
             arduino=MagicMock(), arduino_i2c_address=42, _scan_idle_since=None,
-            current_resolution_switch=0,
+            current_resolution_switch=1, GPIO=self.gpio, last_resolution_label="2K Raw",
             camera_running=True, shutter_speed=None, display=scanner.monitor.Monitor(),
             last_status_screen=None, ready_to_scan=False, ready_screen_polling=True,
             RAW_DIRS_PATH=str(queue) + "/", _selected_route=lambda: scanner.storage_location,
@@ -89,17 +107,17 @@ class Capture(unittest.TestCase):
 
     def gate_frame(self, *, level=3865, sample=None, gain=1, exposure=None, edge=None, data=None):
         request = MagicMock()
-        request.config = {"raw": {"size": (32, 24), "format": "SGRBG12"},
-                          "main": {"size": (640, 480)}}
+        request.config = self.config()
+        self.now += 100_000_000
         request.get_metadata.return_value = {
+            "SensorTimestamp": self.now,
             "ExposureTime": exposure or self.controls["ExposureTime"], "AnalogueGain": gain}
         request.save_dng.side_effect = lambda out, name: out.write(data if data is not None else fixture()[0])
-        raw = np.full((24, 40), 4095, dtype="<u2")
-        raw[:, :32] = level
+        raw = np.full((1520, 2028), level, dtype="<u2")
         if sample is not None:
-            raw[9, 15] = sample
+            raw[759, 1015] = sample
         if edge is not None:
-            raw[0, 6] = edge
+            raw[0, 366] = edge
         main = np.zeros((480, 640, 4), dtype="u1")
 
         def mapped(_, name, **kwargs):
@@ -115,7 +133,7 @@ class Capture(unittest.TestCase):
     def arm_gate(self):
         self.send(scanner.Command.IDLE)
         self.assertIsNotNone(scanner.state.flat_capture)
-        scanner.state.flat_capture.after = 0
+        self.now += 1_000_000_000
 
     def confirm_gate(self, **kwargs):
         self.gate_frame().save_dng.assert_not_called()
@@ -328,11 +346,15 @@ class Capture(unittest.TestCase):
         scanner.shutter_speed = 23000
         scanner.preview_zoom = 3
         self.camera.capture_metadata.return_value = {"ScalerCrop": (0, 0, *scanner.FULL_RESOLUTION)}
-        self.camera.camera_configuration.return_value["raw"] = {"size": scanner.FULL_RESOLUTION}
-        self.camera.create_preview_configuration.side_effect = lambda **kwargs: kwargs
+        self.camera.camera_configuration.return_value = self.config(scanner.FULL_RESOLUTION)
         req = self.camera.capture_request.return_value
-        req.config = {"raw": {"size": (2028, 1520)}}
-        req.get_metadata.return_value = {"ExposureTime": 23000, "AnalogueGain": 1}
+        req.config = self.config()
+
+        def metadata():
+            self.now += 100_000_000
+            return {"ExposureTime": 23000, "AnalogueGain": 1, "SensorTimestamp": self.now}
+
+        req.get_metadata.side_effect = metadata
         for error in (None, ValueError("encoder failed")):
             job = display.controls.request_frame("2k", display.controls.ticket(display.context), display.context)
             with patch.object(scanner, "_encode_scan_dng", return_value=b"dng", side_effect=error), \
@@ -352,6 +374,29 @@ class Capture(unittest.TestCase):
             self.assertEqual(display.advances, 0)
         self.assertEqual(req.release.call_count, 2)
         scanner.arduino.write_i2c_block_data.assert_not_called()
+
+    def test_download_from_focus_rejects_stale_gain_shutter_and_time(self):
+        scanner.shutter_speed = 300
+        scanner.preview_zoom = 6
+        for kind, size, stale, settled in (("2k", scanner.HALF_RESOLUTION, 493, 296),
+                                           ("4k", scanner.FULL_RESOLUTION, 497, 276)):
+            self.camera.camera_configuration.return_value = self.config(size)
+            requests = [MagicMock(config=self.config(size)) for _ in range(4)]
+            cutoff = self.now
+            for req, speed, gain, stamp in zip(requests, (settled, stale, settled, settled),
+                                                (1, 1, 1.01, 1), (cutoff, None, None, None)):
+                def metadata(speed=speed, gain=gain, stamp=stamp):
+                    self.now += 100_000_000
+                    return dict(ExposureTime=speed, AnalogueGain=gain, SensorTimestamp=stamp or self.now)
+
+                req.get_metadata.side_effect = metadata
+            self.camera.capture_request.side_effect = requests
+            with patch.object(scanner, "_encode_scan_dng", return_value=b"dng") as encode:
+                self.assertEqual(scanner._download_frame(kind), b"dng")
+                encode.assert_called_once_with(requests[-1], size)
+            self.assertEqual(scanner.preview_zoom, 6)
+            for req in requests:
+                req.release.assert_called_once()
 
     def test_jpeg_waits_for_auto_colour_then_restores_scan_settings(self):
         preview = self.camera.camera_configuration.return_value
@@ -453,8 +498,9 @@ class Capture(unittest.TestCase):
         clock = patch.object(scanner.time, "monotonic_ns")
         clock.start().side_effect = iter(range(0, 100_000_000_000, 1_000_000_000))
         self.addCleanup(clock.stop)
+        request.config = self.config()
         request.get_metadata.side_effect = lambda: {
-            "ExposureTime": scanner.shutter_speed,
+            "ExposureTime": scanner.shutter_speed, "AnalogueGain": 1,
             "SensorTimestamp": scanner.time.monotonic_ns(),
         }
 
@@ -462,18 +508,62 @@ class Capture(unittest.TestCase):
         scanner.current_resolution_switch = 1
         for speed in (300, 10_000, 10_001, 44_416, 500_000):
             scanner.shutter_speed = speed
+            scanner.state.scan_exposure = None
             stop = 5_000_000_000
             stamp = stop + scanner.FILM_SETTLE_NS + speed * 1000
             requests = [MagicMock() for _ in range(5)]
             for req, ts, exp in zip(requests, (stop - 1, stamp - 1, stamp, stamp, stamp),
                                     (speed, speed, speed + 1, speed * 2 + 200, speed)):
-                req.get_metadata.return_value = {"SensorTimestamp": ts, "ExposureTime": exp}
+                req.get_metadata.return_value = {"SensorTimestamp": ts, "ExposureTime": exp, "AnalogueGain": 1}
             self.camera.capture_request.side_effect = requests
             with patch.object(scanner.time, "monotonic_ns", return_value=stop + 2_000_000_000):
                 self.assertIs(scanner._capture_settled(stop), requests[-1])
             for req in requests[:-1]:
                 req.release.assert_called_once()
             requests[-1].release.assert_not_called()
+
+    def test_roll_rejects_wrong_gain_and_pins_measured_shutter(self):
+        for mode, speed, measured, stale in ((1, 300, 296, 490), (0, 300, 276, 490),
+                                             (1, 500000, 499998, 480000), (0, 500000, 499991, 480000)):
+            scanner.current_resolution_switch = mode
+            scanner.shutter_speed = speed
+            scanner.state.scan_exposure = None
+            requests = []
+            for actual, gain in ((stale, 1), (measured, 4), (measured, None), (measured, 1),
+                                 (measured - 1, 1), (measured, 1)):
+                req = MagicMock()
+                req.get_metadata.return_value = dict(ExposureTime=actual, SensorTimestamp=self.now,
+                                                     AnalogueGain=gain, DigitalGain=1.5)
+                requests.append(req)
+            queue = requests[:4] + ([MagicMock()] if mode == 0 else []) + requests[4:]
+            if mode == 0:
+                queue.insert(0, MagicMock())
+            self.camera.capture_request.side_effect = queue
+            for expected in (requests[3], requests[5]):
+                accepted = scanner._capture_settled(0)
+                self.assertIs(accepted, expected)
+                accepted.release()
+            for req in queue:
+                req.release.assert_called_once()
+
+    def test_persistent_gain_error_stops_before_save_or_advance(self):
+        scanner.shutter_speed = 300
+        scanner.state.scanning = True
+        scanner.state.frame_sequence = 1
+        req = self.camera.capture_request.return_value
+        req.get_metadata.side_effect = lambda: self._bad_gain_frame()
+        with self.assertLogs(level="ERROR"), patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
+            self.send(scanner.Command.SHOOT_RAW, 1)
+        req.save_dng.assert_not_called()
+        self.assertEqual(req.release.call_count, 12)
+        self.assertFalse(scanner.state.scanning)
+        self.assertEqual(scanner.state.raw_count, 0)
+        scanner._end_transport.assert_any_call(scanner.Command.ABORT_SCAN, self.token)
+        scanner.arduino.write_i2c_block_data.assert_not_called()
+
+    def _bad_gain_frame(self):
+        self.now += 100_000_000
+        return dict(ExposureTime=296, SensorTimestamp=self.now, AnalogueGain=2)
 
     def test_discard_count_by_resolution_and_warmup(self):
         scanner.shutter_speed = 5000
@@ -482,13 +572,14 @@ class Capture(unittest.TestCase):
             scanner.current_resolution_switch = mode
             scanner.state.warmup_needed = warmup
             req = MagicMock()
-            req.get_metadata.return_value = {"SensorTimestamp": 100_000_000, "ExposureTime": 5000}
+            req.get_metadata.return_value = {"SensorTimestamp": 100_000_000, "ExposureTime": 5000, "AnalogueGain": 1}
             self.camera.capture_request.return_value = req
             self.assertIs(scanner._capture_settled(0), req)
             self.assertEqual(req.release.call_count, minimum)
             self.assertFalse(scanner.state.warmup_needed)
 
     def test_missing_or_future_timestamps_stop_without_advancing(self):
+        scanner.current_resolution_switch = 0
         state = scanner.state
         scanner.shutter_speed = 44_416
         state.scanning = True
@@ -931,6 +1022,55 @@ class Capture(unittest.TestCase):
         self.assertEqual(scanner.state.raw_count, 1)
         self.assertFalse(self.path.exists())
 
+    def test_flat_requires_continuous_checked_empty_gate(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 400)
+        self.send(cmd.LAMP_ON)
+        read = scanner.arduino.read_i2c_block_data
+        # A dropped film notification leaves the cached empty flag set.
+        self.assertTrue(scanner.state.gate_empty)
+        for flags, mode, damage in ((5, 0, 0), (129, 0, 0), (135, 0, 0), (133, 1, 0), (133, 0, 1)):
+            data = list(struct.pack("<BBBBIHH", 142, flags, 100, mode, self.token, 1, 500))
+            data.append(scanner._crc8(data) ^ damage)
+            read.return_value = data
+            with patch.object(scanner, "_read_transport_status", read_status), \
+                    patch.object(scanner.logging, "error"):
+                self.send(cmd.IDLE)
+                self.assertIsNone(scanner.state.flat_capture)
+            self.arm_gate()
+            self.confirm_gate()
+            self.assertIsNotNone(scanner.state.flat_capture.dng)
+            read.reset_mock()
+            with patch.object(scanner, "_read_transport_status", read_status), \
+                    patch.object(scanner.logging, "error"):
+                self.send(cmd.IDLE)
+            read.assert_called_once()
+            self.assertIsNone(scanner.state.flat_dng)
+            self.assertIsNone(scanner.state.flat_capture)
+            self.assertEqual(self.controls["ExposureTime"], scanner.shutter_speed)
+
+    def test_flat_waits_for_exposure_start_and_status_after_encoding(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 400)
+        self.send(cmd.LAMP_ON)
+        self.send(cmd.IDLE)
+        capture = scanner.state.flat_capture
+        self.now += 905_000_000  # Callback after warmup, first row 5 ms too early.
+        self.gate_frame()
+        self.assertIsNone(capture.next_shutter)
+        self.gate_frame()
+        self.send(cmd.IDLE)
+
+        def finish_during_status(**kwargs):
+            self.gate_frame().save_dng.assert_called_once()
+            return self.controller_status(**kwargs)
+
+        with patch.object(scanner, "_read_transport_status", finish_during_status):
+            self.send(cmd.IDLE)
+        self.assertIsNone(scanner.state.flat_dng)
+        self.send(cmd.IDLE)
+        self.assertIsNotNone(scanner.state.flat_dng)
+
     def test_flat_survives_film_shutter_changes(self):
         cmd = scanner.Command
         self.send(cmd.SET_INITVALUES, 400)
@@ -1082,12 +1222,13 @@ class Capture(unittest.TestCase):
 
     def meter_frame(self, signal, *, exposure=None, gain=1):
         preview = scanner.raw_preview
-        meta = {"ExposureTime": exposure or self.controls["ExposureTime"], "AnalogueGain": gain}
+        self.now += 600_000_000
+        meta = {"ExposureTime": exposure or self.controls["ExposureTime"], "AnalogueGain": gain,
+                "SensorTimestamp": self.now}
         request = MagicMock()
-        request.config = {"raw": {"size": (32, 24), "format": "SGRBG12"}}
-        raw = np.full((24, 40), 4095, dtype="<u2")
-        raw[:, 6:30] = 256
-        raw[:4:2, 7:11:2] = 256 + signal
+        request.config = self.config(scanner._raw_size())
+        raw = np.full(scanner._raw_size()[::-1], 256, dtype="<u2")
+        raw[:4:2, 801:805:2] = 256 + signal
         preview._refresh_histogram(request, raw.view("u1"), meta)
 
     def lock_exposure(self):
@@ -1257,6 +1398,31 @@ class Capture(unittest.TestCase):
         self.assertFalse(scanner.raw_preview.metering)
         self.assertIsNone(scanner.state.calibration)
         self.assertFalse(Path(scanner.EXPOSURE_LOCK_FILE).exists())
+
+    def test_auto_exposure_ignores_stale_short_exposures_and_duplicate_frames(self):
+        cmd = scanner.Command
+        for mode, pot, old, measured in ((1, 21, 310, 338), (0, 18, 303, 331),
+                                         (1, 5, 296, 310), (0, 62, 442, 469)):
+            scanner.current_resolution_switch = mode
+            self.send(cmd.SET_EXP, 6)
+            self.send(cmd.LAMP_ON)
+            self.send(cmd.SET_EXP, pot)
+            self.send(cmd.TOGGLE_EXPOSURE, pot)
+            for _ in range(2):
+                self.meter_frame(3609, exposure=old)
+                self.assertIsNone(scanner.raw_preview.reading)
+                self.send(cmd.IDLE, pot, 1)
+            self.assertIsNone(scanner._load_exposure_lock())
+            self.meter_frame(3609, exposure=measured)
+            self.send(cmd.IDLE, pot, 1)
+            self.now -= 600_000_000  # Replay the same sensor timestamp.
+            self.meter_frame(3609, exposure=measured)
+            self.send(cmd.IDLE, pot, 1)
+            self.assertIsNone(scanner._load_exposure_lock())
+            self.meter_frame(3609, exposure=measured)
+            self.send(cmd.IDLE, pot, 1)
+            self.assertEqual(scanner._load_exposure_lock(), (scanner.shutter_speed, pot))
+            self.send(cmd.TOGGLE_EXPOSURE, pot)
 
     def test_clipping_on_confirmation_requires_another_measurement(self):
         cmd = scanner.Command
@@ -1438,10 +1604,81 @@ class Capture(unittest.TestCase):
                     self.assertAlmostEqual(x + w / 2, left + width / 2, delta=0.5)
                     self.assertAlmostEqual(y + h / 2, top + height / 2, delta=0.5)
 
+    def test_start_rechecks_resolution_before_claiming_roll_and_discards_old_flat(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 450)
+        self.camera.capture_metadata.return_value = {}
+        for selected, size, suffix in ((0, scanner.FULL_RESOLUTION, " @4K"),
+                                        (1, scanner.HALF_RESOLUTION, " @2K")):
+            scanner.state.flat_dng = b"previous resolution"
+            scanner.state.scan_exposure = 1234
+            self.gpio.input.side_effect = [selected, selected]
+            at_reservation = []
+
+            def reserve():
+                at_reservation.append((scanner._resolution_suffix(), scanner.state.flat_dng,
+                                       scanner.state.scan_exposure))
+
+            with patch.object(scanner.state, "set_raws_path", reserve):
+                self.send(cmd.START_SCAN, 1)
+            self.assertTrue(scanner.state.scanning)
+            self.assertEqual(at_reservation, [(suffix, None, None)])
+            config = self.camera.configure.call_args.args[0]
+            self.assertEqual(config["sensor"], {"output_size": size, "bit_depth": 12})
+            self.assertEqual(config["raw"]["size"], size)
+            self.send(cmd.STOP_SCAN, 1)
+
+    def test_unstable_switch_or_wrong_sensor_mode_rejects_start(self):
+        scanner.state.set_raws_path = MagicMock()
+        self.gpio.input.side_effect = [1, 0, 1, 1]
+        with self.assertLogs(level="WARNING"):
+            self.send(scanner.Command.START_SCAN, 1)
+        self.camera.camera_configuration.return_value = self.config(scanner.FULL_RESOLUTION)
+        with self.assertLogs(level="ERROR"):
+            self.send(scanner.Command.START_SCAN, 1)
+        scanner.state.set_raws_path.assert_not_called()
+        self.assertEqual(scanner._end_transport.call_args_list,
+                         [call(scanner.Command.SCAN_REJECTED, self.token)] * 2)
+        self.assertFalse(scanner.state.scanning)
+        scanner.arduino.write_i2c_block_data.assert_not_called()
+
+    def test_pending_shot_rechecks_mode_before_resume(self):
+        scanner.state.continue_dir = True
+        scanner.shutter_speed = 10000
+        scanner.state.set_raws_path = MagicMock()
+        self.gpio.input.side_effect = [0, 0]
+        self.camera.sensor_modes[1]["bit_depth"] = 10
+        with self.assertLogs(level="ERROR"):
+            self.send(scanner.Command.SHOOT_RAW, 4)
+        self.camera.configure.assert_not_called()
+        scanner.state.set_raws_path.assert_not_called()
+        self.camera.capture_request.assert_not_called()
+        scanner._end_transport.assert_called_once_with(scanner.Command.ABORT_SCAN, self.token)
+        self.assertFalse(scanner.state.scanning)
+
+    def test_dng_rejects_wrong_sensor_stream_or_encoded_geometry(self):
+        request = MagicMock()
+        for stream, key, value in (("sensor", "output_size", scanner.FULL_RESOLUTION),
+                                   ("sensor", "bit_depth", 10), ("raw", "format", "SRGGB12"),
+                                   ("raw", "format", "SGRBG12_CSI2P"), ("raw", "stride", 4052),
+                                   ("raw", "stride", 4058), ("raw", "framesize", 4096),
+                                   ("raw", "size", scanner.FULL_RESOLUTION)):
+            with self.subTest(key=key, value=value):
+                request.config = self.config()
+                request.config[stream][key] = value
+                with self.assertRaises(ValueError):
+                    scanner.save_scan_dng(request, self.path)
+        request.save_dng.assert_not_called()
+        scanner.current_resolution_switch = 0
+        request.config = self.config(scanner.FULL_RESOLUTION)
+        request.save_dng.side_effect = lambda out, name: out.write(fixture()[0])
+        with self.assertRaisesRegex(ValueError, "DNG"):
+            scanner.save_scan_dng(request, self.path)
+        self.assertFalse(self.path.exists())
+
     def test_resolution_switch(self):
         self.send(scanner.Command.SET_EXP, 450)
         self.send(scanner.Command.LAMP_ON)
-        self.camera.camera_configuration.return_value = {"sensor": {"output_size": (2028, 1520)}}
         self.camera.capture_metadata.return_value = {}
         for zoom in (1, 3, 6):
             scanner._show_preview(zoom)
@@ -1533,11 +1770,10 @@ class Capture(unittest.TestCase):
     def test_preview_wb_only_changes_display(self):
         self.send(scanner.Command.SET_EXP, 600)
         request = MagicMock()
-        request.config = {"raw": {"size": (16, 16), "format": "SGRBG12"},
-                          "main": {"size": (640, 480)}}
+        request.config = self.config()
         request.get_metadata.return_value = {"ExposureTime": scanner.shutter_speed,
                                              "AnalogueGain": 1.0, "ColourGains": (2.0, 4.0)}
-        raw = np.tile(np.array([[2176, 1216], [736, 2176]], dtype="<u2"), (8, 8))
+        raw = np.tile(np.array([[2176, 1216], [736, 2176]], dtype="<u2"), (760, 1014))
         raw.flags.writeable = False
         main = np.zeros((480, 640, 4), dtype="u1")
         original, _ = fixture()
@@ -1690,6 +1926,7 @@ class Capture(unittest.TestCase):
     def test_dng(self):
         original, offsets = fixture()
         request = MagicMock()
+        request.config = self.config()
         request.save_dng.side_effect = lambda out, name: out.write(original)
         scanner.save_scan_dng(request, self.path)
         expected = bytearray(original)
@@ -1720,8 +1957,59 @@ class Capture(unittest.TestCase):
 
 
 class Histogram(unittest.TestCase):
+    def test_queue_rejects_previous_line_and_accepts_all_quantized_knob_settings(self):
+        # Default IMX477 line lengths in pixel clocks at 840 MHz.
+        for size, clocks in ((scanner.HALF_RESOLUTION, 11856), (scanner.FULL_RESOLUTION, 23213)):
+            for pot in range(1025):
+                requested = int(300 * np.exp(pot * scanner.EXPOSURE_VAL_FACTOR)) if pot < 1024 else 500000
+                lines = requested * 840 // clocks
+                actual = lines * clocks // 840
+                meta = dict(AnalogueGain=1, SensorTimestamp=1_000_000_000, ExposureTime=actual)
+                self.assertEqual(raw_histogram.settled_exposure(meta, size, requested, 0), actual)
+                meta["ExposureTime"] = (lines - 1) * clocks // 840
+                self.assertIsNone(raw_histogram.settled_exposure(meta, size, requested, 0, queued=True))
+
+    def test_single_clipped_site_is_rechecked_before_accepting_a_dim_result(self):
+        for size in (scanner.HALF_RESOLUTION, scanner.FULL_RESOLUTION):
+            meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, size)
+            trial = 9998
+            history = []
+            for index in range(8):
+                peak = round(3609 * trial / 50000)
+                history.append((trial, peak))
+                trial = meter.next_shutter(trial, trial, peak, index == 0)
+                if trial is None:
+                    break
+            self.assertIsNone(trial)
+            self.assertEqual([u for u, _ in history[:3]], [9998, 4999, 9998])
+            self.assertEqual(history[-1], history[-2])
+            self.assertAlmostEqual(history[-1][1] / 3839, .94, delta=.002)
+            meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, size)
+            self.assertEqual(meter.next_shutter(10000, 10000, 722, True), 5000)
+            self.assertEqual(meter.next_shutter(5000, 5000, 361, False), 10000)
+            with self.assertRaisesRegex(ValueError, "Repeated clipping"):
+                meter.next_shutter(10000, 10000, 722, True)
+
+    def test_verify_measured_shutter_and_signal_across_sensor_lines(self):
+        for size, line in ((scanner.HALF_RESOLUTION, 14.1143), (scanner.FULL_RESOLUTION, 27.6345)):
+            meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, size)
+            for actual in (9997, 9998):
+                self.assertEqual(meter.next_shutter(10000, actual, 3609, False), 10000)
+            self.assertIsNone(meter.next_shutter(10000, 9998, 3609, False))
+            for start, target in ((300, 339), (300, 495000), (500000, 340), (500000, 500000)):
+                meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, size)
+                trial = start
+                for _ in range(20):
+                    actual = int((trial // line) * line)
+                    peak = round(3609 * actual / target)
+                    trial = meter.next_shutter(trial, actual, min(3839, peak), peak >= 3839)
+                    if trial is None:
+                        break
+                self.assertIsNone(trial)
+                self.assertLessEqual(abs(actual - target), max(line / 2 + 1, .02 * target))
+
     def test_exposure_limits_reject_unusable_frames(self):
-        meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE)
+        meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, scanner.HALF_RESOLUTION)
         self.assertEqual(meter.next_shutter(496000, 496000, 500, False), 500000)
         with self.assertRaises(ValueError):
             meter.next_shutter(500000, 500000, 500, False)
