@@ -162,9 +162,10 @@ def _sync(repo, drive, paired):
 
 def sync_host_resources(user_and_host, destination):
     """Send the paired drive contents over the same cable as the scans."""
-    shell = ["ssh", "-i", "/home/pi/.ssh/id_filmkorn-scanner_ed25519",
-             "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", *manage.active_ssh_options()]
     try:
+        options = manage.active_ssh_options(user_and_host, destination)
+        shell = ["ssh", "-i", "/home/pi/.ssh/id_filmkorn-scanner_ed25519",
+                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", *options]
         # Stage only links. rsync follows them locally and replaces each changed
         # file on the Mac after the transfer completes. Never delete host files.
         with tempfile.TemporaryDirectory() as temp:

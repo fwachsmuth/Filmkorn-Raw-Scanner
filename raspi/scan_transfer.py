@@ -36,7 +36,7 @@ class Destination:
             self.rsync = manage.rsync_path()
             self.ssh = ["ssh", "-i", str(manage.SSH / manage.IDENTITY), "-o", "BatchMode=yes",
                         "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10",
-                        "-o", "ServerAliveCountMax=3", *manage.active_ssh_options()]
+                        "-o", "ServerAliveCountMax=3", *manage.active_ssh_options(self.host, self.root)]
 
     def _command(self, action, name, roll_id, folder=None, **extra):
         if folder is not None:

@@ -66,7 +66,7 @@ class TwoScanners(unittest.TestCase):
             self.assertIn(public, auth)
             if f"{public} filmkorn-pending-" in auth:
                 op = "pending"
-        with patch.multiple(manage, APP=root, SSH=root / ".ssh", LOCK=root / "lock",
+        with patch.multiple(manage, APP=root, SSH=root / ".ssh", LOCK=root / "lock", HOST_KEY=root / "host.pub",
                             RAMDISK=root / "ramdisk", OTP=root / "otp", scanner_id=lambda: unit,
                             _check_cable=lambda: None, _probe=self.probe), \
                 patch.object(Path, "is_mount", return_value=True), \
@@ -207,3 +207,149 @@ class TwoScanners(unittest.TestCase):
                 self.pair(A)
         self.assertEqual(self.reg.records, {})
         self.assertFalse(self.reg.authorized.exists())
+
+    def test_prepare_reply_lost_reuses_record_and_keys(self):
+        self.pair(B)
+        previous = self.devices[B].test()
+        def lose(*args):
+            self.ssh(*args)
+            raise ConnectionError("Cable disconnected")
+        with patch.object(connection, "_remote", lose), self.assertRaises(ConnectionError):
+            self.pair(A)
+        key = self.reg.key(A).read_bytes()
+        self.assertTrue(self.reg.records[A]["preparing"])
+        with self.assertRaisesRegex(ValueError, "already uses"):
+            self.reg.check_destination(B, self.folders[A])
+        self.assertFalse(self.devices[A].resume(RSYNC)["pending"])
+        self.assertEqual(self.reg.key(A).read_bytes(), key)
+        self.assertEqual(self.devices[B].test(), previous)
+
+    def test_unpair_refusal_does_not_remove_the_transfer_grant(self):
+        self.pair(A)
+        key = self.reg.authorized.read_bytes()
+        (self.root / A / "ramdisk/pending.dng").touch()
+        with self.assertRaisesRegex(ValueError, "transferring"):
+            self.devices[A].unpair()
+        self.assertEqual(self.reg.authorized.read_bytes(), key)
+        self.assertIn(A, self.reg.records)
+
+    def test_disconnect_after_unpair_requires_explicit_local_forget(self):
+        self.pair(A)
+        self.pair(B)
+        previous = self.devices[B].test()
+        def lose(*args):
+            result = self.ssh(*args)
+            if args[1].endswith(" unpair"):
+                raise ConnectionError("Cable disconnected")
+            return result
+        with patch.object(connection, "_remote", lose), self.assertRaisesRegex(ValueError, "not confirmed"):
+            self.devices[A].unpair()
+        self.assertIn(A, self.reg.records)
+        self.assertNotIn(A, (self.root / A / ".ssh/authorized_keys").read_text())
+        self.reg.forget(A)
+        self.assertNotIn(A, self.reg.authorized.read_text())
+        self.assertEqual(self.devices[B].test(), previous)
+
+    def test_moved_card_blocks_ssh_and_transfer_before_reset(self):
+        self.pair(A)
+        self.pair(B)
+        saved = self.devices[B].test()
+        card = self.root / A
+        # The card and its original credentials are now in a different Pi.
+        auth = card / ".ssh/authorized_keys"
+        other = self.hosts[B] + " manually-added\n"
+        auth.write_text(auth.read_text() + other)
+        with patch.multiple(manage, APP=card, SSH=card / ".ssh", LOCK=card / "lock",
+                            RAMDISK=card / "ramdisk", HOST_KEY=card / "host.pub",
+                            scanner_id=lambda: B, OTP=card / "otp", _run=self.run_command), \
+                patch.object(Path, "is_mount", return_value=True):
+            self.assertFalse(manage.is_paired())
+            with self.assertRaises(ValueError):
+                manage.active_ssh_options()
+            self.assertFalse(manage.reconcile(before_ssh=True))
+            self.assertEqual(auth.read_text(), other)
+            self.assertTrue((manage.SSH / manage.QUARANTINE).exists())
+            with manage.idle():
+                manage.factory_reset()
+            self.assertFalse((manage.SSH / manage.QUARANTINE).exists())
+            self.assertFalse((manage.SSH / manage.IDENTITY).exists())
+            self.assertEqual(auth.read_text(), other)
+        self.assertEqual(self.devices[B].test(), saved)
+
+    def test_changed_host_key_and_restored_paths_do_not_grant_access(self):
+        self.pair(A)
+        card = self.root / A
+        with patch.multiple(manage, APP=card, SSH=card / ".ssh", LOCK=card / "lock",
+                            HOST_KEY=card / "host.pub", scanner_id=lambda: A):
+            self.assertTrue(manage.is_paired())
+            manage.HOST_KEY.write_text(self.hosts[B])
+            self.assertFalse(manage.reconcile(before_ssh=True))
+            self.assertFalse(manage.is_paired())
+            self.assertNotIn(A, (manage.SSH / "authorized_keys").read_text())
+            (manage.SSH / manage.QUARANTINE).unlink()
+            (manage.SSH / manage.OWNER).unlink()
+            self.assertFalse(manage.is_paired())
+
+    def test_crash_after_each_pairing_write(self):
+        self.interrupt_writes(removing=False)
+
+    def test_crash_after_each_unpair_write(self):
+        self.interrupt_writes(removing=True)
+
+    def interrupt_writes(self, *, removing):
+        # Reopen the Mac registry and run the actual Pi boot reconciliation
+        # after each individual write on either side of the connection.
+        for module in (manage, registry):
+            index = 0
+            while True:
+                case = TwoScanners()
+                case.setUp()
+                try:
+                    if removing:
+                        case.pair(A)
+                    writes = []
+                    write = module._write
+                    def interrupt(path, data):
+                        write(path, data)
+                        writes.append(path.name)
+                        if len(writes) == index + 1:
+                            raise KeyboardInterrupt
+                    with patch.object(module, "_write", interrupt):
+                        try:
+                            if removing:
+                                case.devices[A].unpair()
+                            else:
+                                case.pair(A)
+                        except KeyboardInterrupt:
+                            pass
+                        else:
+                            break
+                    with self.subTest(module=module.__name__, index=index, path=writes[-1]):
+                        card = case.root / A
+                        with patch.multiple(manage, APP=card, SSH=card / ".ssh", LOCK=card / "lock",
+                                            HOST_KEY=card / "host.pub", scanner_id=lambda: A):
+                            manage.reconcile(before_ssh=True)
+                        case.reg.__exit__(None, None, None)
+                        with Registry() as case.reg:
+                            device = case.devices[A]
+                            device.reg = case.reg
+                            if removing:
+                                auth = card / ".ssh/authorized_keys"
+                                if A in auth.read_text():
+                                    device.unpair()
+                                elif A in case.reg.records:
+                                    case.reg.forget(A)
+                                self.assertNotIn(A, auth.read_text())
+                                self.assertNotIn(A, case.reg.authorized.read_text())
+                            else:
+                                if A not in case.reg.records:
+                                    case.pair(A)
+                                elif case.reg.records[A]["pending"]:
+                                    device.resume(RSYNC)
+                                self.assertEqual(device.test()["destination"], str(case.folders[A]))
+                                device.unpair()
+                            self.assertNotIn(A, case.reg.records)
+                    index += 1
+                finally:
+                    case.doCleanups()
+            self.assertGreater(index, 5)

@@ -29,10 +29,8 @@ git_cmd=(git -c safe.directory="$(dirname "$app")" -C "$app")
 version=$("${git_cmd[@]}" describe --tags --exact-match 2>/dev/null ||
           "${git_cmd[@]}" rev-parse --short HEAD || echo unknown)
 [[ "$version" =~ ^[a-zA-Z0-9._+-]{1,64}$ ]] || version=unknown
-available=1
-if [[ -f "$app/.user_and_host" && -f "$app/.host_path" ]]; then
-    available=0
-fi
+available=$(sudo -H -u pi python3 -B "$app/pairing/manage.py" available)
+[[ "$available" =~ ^[01]$ ]] || exit 1
 cat > "$work/service" <<EOF
 <?xml version="1.0" standalone="no"?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">

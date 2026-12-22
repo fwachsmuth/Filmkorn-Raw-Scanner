@@ -105,6 +105,7 @@ def installed_files():
         yield UNIT / name
         yield UNIT / "multi-user.target.wants" / name
     yield UNIT / "ssh.service.d/filmkorn-otp.conf"
+    yield UNIT / "ssh.service.d/filmkorn-pairing.conf"
     yield Path("/etc/udev/rules.d/99-usb-mount-largest.rules")
     yield Path("/etc/polkit-1/rules.d/50-filmkorn-network-manager.rules")
     yield Path("/etc/avahi/avahi-daemon.conf")

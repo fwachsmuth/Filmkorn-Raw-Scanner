@@ -4675,11 +4675,7 @@ def _ensure_usb_mount() -> bool:
     return _usb_checked()
 
 def _is_paired() -> bool:
-    """True iff both .user_and_host and .host_path exist in the raspi dir."""
-    raspi_dir = os.path.dirname(os.path.abspath(__file__))
-    uah = os.path.join(raspi_dir, ".user_and_host")
-    hp = os.path.join(raspi_dir, ".host_path")
-    return os.path.isfile(uah) and os.path.isfile(hp)
+    return manage.is_paired()
 
 
 def _find_usb_disk_name() -> Optional[str]:

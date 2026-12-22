@@ -35,7 +35,7 @@ class Transfers(unittest.TestCase):
         (root / ".user_and_host").write_text("test@mac.local")
         (root / ".scan_destination").write_text(str(self.drive))
         stack.enter_context(patch.multiple(manage, APP=root, SSH=root, RAMDISK=self.queue,
-                                           rsync_path=lambda: shutil.which("rsync")))
+                                           rsync_path=lambda: shutil.which("rsync"), is_paired=lambda *args: True))
         stack.enter_context(patch.object(transfer, "USB", self.drive))
         # Execute rsync's actual server command locally, including shell quoting.
         shell = root / "ssh"

@@ -179,6 +179,9 @@ class Registry:
                     if not isinstance(record, dict) or record.get("id") != scanner_id:
                         raise ValueError(f"Invalid scanner entry in {self.path}.")
                     self._validate(record)
+                for unit, record in list(self.records.items()):
+                    if record.get("forgetting"):
+                        self.forget(unit)
             return self
         except BaseException:
             self.lock.close()
@@ -204,9 +207,11 @@ class Registry:
     def pin(self, scanner_id):
         path = self.key(scanner_id).with_name("known_hosts")
         if scanner_id in self.records and (path.exists() or path.is_symlink()):
-            expected = f"{alias(scanner_id)} {self.records[scanner_id]['host_key']}\n".encode()
-            if _read(path) != expected:
-                raise ValueError("The SSH host key differs from the saved scanner pairing.")
+            saved = _read(path)
+            if not self.records[scanner_id].get("preparing"):
+                expected = f"{alias(scanner_id)} {self.records[scanner_id]['host_key']}\n".encode()
+                if saved != expected:
+                    raise ValueError("The SSH host key differs from the saved scanner pairing.")
         return path
 
     def ensure_key(self, scanner_id):
@@ -264,12 +269,26 @@ class Registry:
                 continue
             if not Path(_line(record.get(field), "scan destination")).is_absolute():
                 raise ValueError("Invalid scan destination.")
-        _public(record.get("public_key"))
-        _public(record.get("host_key"))
+        if record.get("preparing"):
+            if not record.get("pending") or record.get("legacy"):
+                raise ValueError("Invalid pairing request.")
+            _public(record.get("server_key"))
+        else:
+            _public(record.get("public_key"))
+            _public(record.get("host_key"))
         if not all(isinstance(record.get(k), bool) for k in ("pending", "legacy")):
             raise ValueError("Invalid scanner pairing status.")
         if record["pending"] and not record["legacy"] and not isinstance(record.get("expires"), int):
             raise ValueError("Missing expiry for an unfinished pairing.")
+
+    def prepare(self, scanner_id, user_host, destination, label, server_key):
+        # The scanner may accept a key even if its reply never reaches this Mac.
+        record = dict(id=scanner_id, user_host=user_host, destination=destination, label=label,
+                      server_key=_public(server_key), preparing=True, pending=True, legacy=False,
+                      expires=int(time.time()) + 600)
+        self._validate(record)
+        self._save({**self.records, scanner_id: record})
+        return record
 
     def _install(self, status, host_key, label, legacy=False):
         if status.get("protocol") != 1:
@@ -287,9 +306,12 @@ class Registry:
             record["destination"] = checked
         for other, saved in self.records.items():
             if other == scanner_id:
-                if saved != record:
+                if saved.get("preparing"):
+                    if any(saved[k] != record[k] for k in ("user_host", "destination", "label")):
+                        raise ValueError("The pairing request changed.")
+                elif saved != record:
                     raise ValueError(f"An existing pairing for {alias(scanner_id)} differs.")
-            elif (saved["host_key"] == record["host_key"] or
+            elif not saved.get("preparing") and (saved["host_key"] == record["host_key"] or
                   _public(saved["public_key"]) == _public(record["public_key"])):
                 raise ValueError(f"This scanner shares an SSH key with {saved['label']}.")
 
@@ -387,10 +409,13 @@ class Registry:
     def forget(self, scanner_id):
         record = self.records[scanner_id]
         private = self.key(scanner_id)
-        authorized = _authorized(_read(self.authorized), record, remove=True)
-        config = _config(_read(self.config), scanner_id, remove=True)
-        _write(self.authorized, authorized)
-        _write(self.config, config)
+        if not record.get("forgetting"):
+            self._save({**self.records, scanner_id: dict(record, forgetting=True)})
+        if not record.get("preparing"):
+            authorized = _authorized(_read(self.authorized), record, remove=True)
+            config = _config(_read(self.config), scanner_id, remove=True)
+            _write(self.authorized, authorized)
+            _write(self.config, config)
         for path in (private, private.with_suffix(".pub"), private.with_name("known_hosts")):
             path.unlink(missing_ok=True)
         if private.parent.is_dir() and not any(private.parent.iterdir()):

@@ -65,7 +65,8 @@ class Resources(unittest.TestCase):
             self.assertTrue(list(parts.rglob("*.stl")))
             raise usb.subprocess.TimeoutExpired(command, 30)
 
-        with patch.object(usb.subprocess, "run", side_effect=transfer) as run, self.assertLogs(level="WARNING"):
+        with patch.object(usb.manage, "is_paired", return_value=True), \
+                patch.object(usb.subprocess, "run", side_effect=transfer) as run, self.assertLogs(level="WARNING"):
             usb.sync_host_resources("me@mac.local", "/Volumes/Scan Drive")
         run.assert_called_once()
 

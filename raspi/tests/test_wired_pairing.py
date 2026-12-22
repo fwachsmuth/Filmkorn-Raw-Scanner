@@ -134,7 +134,7 @@ class Identity(unittest.TestCase):
         source = Path(identity.__file__).parent / "pairing/wired-discovery.sh"
         self.script.write_text(source.read_text().replace("/etc/avahi/", str(app) + "/"))
         (app / "scanner_identity.py").write_text("print('0000000000abcdef')")
-        for name, cmd in (("git", "echo v1.3.0"), ("systemctl", 'echo "$@" >> calls; test ! -f fail')):
+        for name, cmd in (("git", "echo v1.3.0"), ("sudo", 'test -f owner && echo 0 || echo 1'), ("systemctl", 'echo "$@" >> calls; test ! -f fail')):
             (app / name).write_text("#!/bin/sh\n" + cmd + "\n")
             (app / name).chmod(0o755)
 
@@ -152,8 +152,7 @@ class Identity(unittest.TestCase):
         self.assertEqual(xml.findtext("service/port"), "22")
         self.assertEqual([e.text for e in xml.findall("service/txt-record")],
                          ["id=0000000000abcdef", "version=v1.3.0", "available=1"])
-        for path in (".user_and_host", ".host_path"):
-            (self.app / path).touch()
+        (self.app / "owner").touch()
         self.publish()
         self.assertIn("available=0", self.service.read_text())
         self.assertEqual((self.app / "calls").read_text(), "try-restart avahi-daemon.service\n")

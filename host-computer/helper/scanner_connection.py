@@ -13,6 +13,10 @@ COMMAND = "python3 ~/Filmkorn-Raw-Scanner/raspi/pairing/manage.py"
 MONITOR = "cat ~/.config/filmkorn/remote.key"
 
 
+class LoginError(ValueError):
+    """A pinned key login failed before the pairing helper could reply."""
+
+
 def _public(key):
     return " ".join(key.split()[:2])
 
@@ -35,12 +39,12 @@ def _remote(endpoint, command, pin, identity, data=""):
         args += ["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-i", str(identity)]
     result = subprocess.run([*args, "pi@" + name, command], input=data, text=True,
                             stdout=subprocess.PIPE, stderr=None if bootstrap else subprocess.PIPE,
-                            timeout=150 if bootstrap else 90)
+                            timeout=150 if bootstrap else 330)
     if result.returncode:
         if result.returncode == 255:
             if bootstrap:
                 raise ValueError("Use the current pairing app and scanner software. Check the fingerprint and two-minute password.")
-            raise ValueError("Cannot verify the scanner over Ethernet. Check the cable and pairing. "
+            raise LoginError("Cannot verify the scanner over Ethernet. Check the cable and pairing. "
                              "If you replaced the SD card, verify the scanner before pairing again.")
         if command == MONITOR:
             raise ValueError("Open Remote Control in the scanner settings first.")
@@ -79,12 +83,12 @@ class Connection:
         pins = self.reg.legacy_pins()
         if len(pins) != 1 or not self.reg.legacy_key.is_file():
             raise ValueError("Cannot identify a unique previous pairing on this Mac.")
+        key = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(self.reg.legacy_key)],
+                                      text=True)
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "known_hosts"
             path.write_text(f"{alias(self.id)} {pins[0]}\n")
-            status = _call(self.endpoint, "status", path, self.reg.legacy_key)
-        key = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(self.reg.legacy_key)],
-                                      text=True)
+            status = _call(self.endpoint, "status", path, self.reg.legacy_key, legacy_key=_public(key))
         if _public(key) != status["control_key"]:
             raise ValueError("The Mac key does not match the previous pairing.")
         return self.reg.migrate(status, pins[0], user_host, label)
@@ -95,33 +99,46 @@ class Connection:
         destination = self.reg.check_destination(self.id, destination)
         private = self.reg.key(self.id)
         created = not private.exists() and not private.with_suffix(".pub").exists()
+        self.reg.ensure_key(self.id)
+        record = self.reg.prepare(self.id, user_host, destination, label, server_key)
         try:
-            key = _public(self.reg.ensure_key(self.id))
-            with tempfile.TemporaryDirectory() as temp:
-                path = Path(temp) / "known_hosts"
-                status = _call(self.endpoint, "prepare", path, None, host_key=key,
-                               server_key=_public(server_key), user_host=user_host)
-                fields = path.read_text().split()
-                if (len(fields) != 3 or fields[0] != alias(self.id) or fields[1] != "ssh-ed25519"
-                        or status["control_key"] != key or status["user_host"] != user_host
-                        or not status["pending"]):
-                    raise ValueError("Could not verify the new pairing. Check the scanner ID.")
-                # Keep the new public key associated with this specific scanner
-                # even if the cable is pulled while committing the destination.
-                status["destination"] = destination
-                with self.reg.pair(status, " ".join(fields[1:]), label):
-                    self._commit(destination, rsync_path)
-        finally:
-            # A cancelled password prompt must leave the previous pairing importable.
-            if created and self.id not in self.reg.records:
-                private.unlink(missing_ok=True)
-                private.with_suffix(".pub").unlink(missing_ok=True)
+            return self._prepare(record, rsync_path)
+        except (KeyboardInterrupt, ValueError):
+            # A cancelled prompt with no accepted key must still allow legacy import.
+            if (created and self.reg.records.get(self.id, {}).get("preparing")
+                    and not self.reg.pin(self.id).exists()):
+                self.reg.forget(self.id)
+            raise
+
+    def _prepare(self, record, rsync_path, *, retry=False):
+        key = _public(self.reg.ensure_key(self.id))
+        path = self.reg.pin(self.id)
+        status = None
+        if retry and path.exists():
+            try:
+                status = self.call("status", host_key=key)
+            except (LoginError, FileNotFoundError):
+                # The pending login may have expired. Keep the same host pin
+                # and control key when the operator supplies a fresh password.
+                pass
+        if status is None:
+            status = _call(self.endpoint, "prepare", path, None, host_key=key,
+                           server_key=record["server_key"], user_host=record["user_host"])
+        fields = path.read_text().split()
+        if (len(fields) != 3 or fields[0] != alias(self.id) or fields[1] != "ssh-ed25519"
+                or status["control_key"] != key or status["user_host"] != record["user_host"]
+                or not status["pending"]):
+            raise ValueError("Could not verify the new pairing. Check the scanner ID.")
+        status["destination"] = self.reg.check_destination(self.id, record["destination"])
+        with self.reg.pair(status, " ".join(fields[1:]), record["label"]):
+            self._commit(record["destination"], rsync_path)
         return self.reg.records[self.id]
 
     def _verify(self, status, *, pending=False):
         record = self.reg.records[self.id]
         if (status["pending"] != pending or status["user_host"] != record["user_host"]
-                or _public(status["public_key"]) != _public(record["public_key"])
+                or (record.get("preparing") and not pending)
+                or (not record.get("preparing") and _public(status["public_key"]) != _public(record["public_key"]))
                 or status["control_key"] != _public(self.reg.ensure_key(self.id))):
             raise ValueError("The scanner and Mac have different pairing details. Check the scanner ID.")
 
@@ -138,6 +155,8 @@ class Connection:
         return status
 
     def resume(self, rsync_path):
+        if self.reg.records[self.id].get("preparing"):
+            return self._prepare(self.reg.records[self.id], rsync_path, retry=True)
         record = self.reg.resume(self.id)
         status = self.call("status", host_key=_public(self.reg.ensure_key(self.id)))
         self._verify(status, pending=status["pending"])
@@ -172,7 +191,11 @@ class Connection:
         state = self.call("status", host_key=_public(self.reg.ensure_key(self.id)))
         self._verify(state, pending=state["pending"])
         operation = "cancel" if state["pending"] else "unpair"
-        result = self.call(operation, host_key=_public(self.reg.ensure_key(self.id)))
+        try:
+            result = self.call(operation, host_key=_public(self.reg.ensure_key(self.id)))
+        except (ConnectionError, subprocess.TimeoutExpired, ValueError) as error:
+            raise ValueError(f"{error} Removal was not confirmed. Retry Unpair. "
+                             "If you verified removal on the scanner, choose Forget on this Mac.") from error
         if result["pending"] or (operation == "unpair" and result["public_key"]):
             raise ValueError("The scanner did not confirm removal. The Mac pairing was kept.")
         self.reg.forget(self.id)

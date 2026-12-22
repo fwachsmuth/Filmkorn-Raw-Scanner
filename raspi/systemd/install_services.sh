@@ -22,6 +22,10 @@ sudo systemctl enable filmkorn-ramdisk.service
 sudo systemctl start filmkorn-ramdisk.service
 storage_guard update
 
+# Check the card before SSH accepts logins on the next boot.
+sudo install -D -m 0644 "${SCRIPT_DIR}/filmkorn-pairing.conf" \
+  /etc/systemd/system/ssh.service.d/filmkorn-pairing.conf
+
 # Set up wired pairing for manual installs as well as OTA updates.
 sudo bash "${SCRIPT_DIR}/../pairing/wired-discovery.sh"
 

@@ -1,7 +1,9 @@
 """Manage one scanner's Ethernet connection to its Mac over SSH."""
 
 from contextlib import contextmanager
+import base64
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -29,6 +31,17 @@ OTP_HELPER = "/usr/local/sbin/filmkorn-otp"
 IDENTITY = "id_filmkorn-scanner_ed25519"
 RSYNC = ("/opt/homebrew/bin/rsync", "/usr/local/bin/rsync")
 COMMAND = "python3 ~/Filmkorn-Raw-Scanner/raspi/pairing/manage.py"
+HOST_KEY = Path("/etc/ssh/ssh_host_ed25519_key.pub")
+OWNER = "filmkorn_owner.json"
+JOURNAL = "filmkorn_transaction.json"
+QUARANTINE = "filmkorn_quarantine"
+APP_FILES = (".user_and_host", ".host_path", ".scan_destination", "lsyncd-to-host.conf")
+SSH_FILES = (IDENTITY, IDENTITY + ".pub", "filmkorn_known_hosts", "filmkorn_rsync_path",
+             "filmkorn_destination_id", "filmkorn_revision", "filmkorn_change", OWNER)
+
+
+class Busy(ValueError):
+    """Another process owns the scan lock."""
 
 
 def _read(path):
@@ -39,7 +52,9 @@ def _read(path):
 
 
 def _run(*args, **kwargs):
-    return subprocess.run(args, check=True, capture_output=True, timeout=20,
+    # A scanner restart waits for controller verification and systemd readiness.
+    timeout = 300 if "filmkorn-scanner.service" in args else 20
+    return subprocess.run(args, check=True, capture_output=True, timeout=timeout,
                           text=True, **kwargs).stdout
 
 
@@ -72,7 +87,7 @@ def _locked(mode):
         try:
             fcntl.flock(lock, mode | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ValueError("The scanner is busy. Stop the scan and try again.") from None
+            raise Busy("The scanner is busy. Stop the scan and try again.") from None
         yield
 
 
@@ -138,7 +153,9 @@ def _ssh_options(pin):
             "-o", f"UserKnownHostsFile={pin}"]
 
 
-def active_ssh_options():
+def active_ssh_options(user_host=None, destination=None):
+    if not is_paired(user_host, destination):
+        raise ValueError("Check the pairing on this scanner before transferring files.")
     pin = SSH / "filmkorn_known_hosts"
     # Earlier releases saved the Mac's key in the user's known_hosts.
     return _ssh_options(pin if pin.exists() else SSH / "known_hosts")
@@ -176,9 +193,18 @@ def _probe(user_host, destination, rsync, identity, options):
             raise ValueError("Cannot transfer a test file. Check the folder and Remote Login permissions.") from exc
 
 
+def _sync_directory(folder):
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _write(path, data):
     if data is None:
         path.unlink(missing_ok=True)
+        _sync_directory(path.parent)
         return
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
         temp = Path(file.name)
@@ -188,6 +214,7 @@ def _write(path, data):
             file.flush()
             os.fsync(file.fileno())
             os.replace(temp, path)
+            _sync_directory(path.parent)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -199,30 +226,201 @@ def _revoke_otp(session=None):
         _run("sudo", "-n", OTP_HELPER, "revoke", session)
 
 
-def _apply(changes, *, restart=False, refresh=False):
-    if any(p.is_symlink() or (p.exists() and not p.is_file()) for p in changes):
+def _encode(data):
+    return None if data is None else base64.b64encode(data).decode()
+
+
+def _decode(data):
+    return None if data is None else base64.b64decode(data, validate=True)
+
+
+def _paths():
+    paths = {p.name: p for p in _clear_pending()}
+    paths.update({name: SSH / name for name in (*SSH_FILES, "authorized_keys", "filmkorn_unpaired",
+                                                 QUARANTINE)})
+    paths.update({name: APP / name for name in APP_FILES})
+    return paths
+
+
+def _contents(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError("Expected regular files for the scanner's pairing settings.")
-    previous = {p: p.read_bytes() if p.exists() else None for p in changes}
+    return path.read_bytes() if path.exists() else None
+
+
+def _complete(transaction, *, boot=False):
+    if transaction["id"] != scanner_id() or transaction["host"] != _host_key():
+        raise ValueError("The unfinished pairing belongs to another scanner.")
+    paths = _paths()
+    changes = {}
+    for name, pair in transaction["changes"].items():
+        path = paths[name]
+        if _encode(_contents(path)) not in pair:
+            raise ValueError(f"Pairing file changed during recovery. Check {name}.")
+        changes[path] = _decode(pair[0 if transaction.get("rollback") else 1])
     sync = (APP / "lsyncd.active.conf").resolve().name == "lsyncd-ethernet.conf"
+    refresh = transaction["refresh"] and not boot
     if refresh and sync:
         _run("sudo", "systemctl", "stop", "filmkorn-lsyncd.service")
-    try:
-        for path, data in changes.items():
-            _write(path, data)
-        if restart:
-            _run("sudo", "systemctl", "restart", "filmkorn-scanner.service")
-    except Exception:
-        for path, data in previous.items():
-            _write(path, data)
-        if refresh and sync:
-            _run("sudo", "systemctl", "start", "filmkorn-lsyncd.service")
-        raise
-    if refresh:
-        # A stale availability flag must not undo the credentials already in effect.
+    # Change incoming permissions last. Until then the old login still
+    # works, and every file can be reconciled against the journal.
+    for path in sorted(changes, key=lambda p: p.name == "authorized_keys"):
+        _write(path, changes[path])
+    if not boot and transaction["restart"]:
+        action = "start" if transaction.get("rollback") else "restart"
+        _run("sudo", "systemctl", action, "filmkorn-scanner.service")
+    if refresh and sync and transaction.get("rollback"):
+        _run("sudo", "systemctl", "start", "filmkorn-lsyncd.service")
+    _write(SSH / JOURNAL, None)
+    if refresh and not transaction.get("rollback"):
         try:
             _run("sudo", "bash", str(APP / "pairing/wired-discovery.sh"))
         except (OSError, subprocess.SubprocessError) as error:
             print(f"Could not refresh Ethernet discovery. {error}", file=sys.stderr)
+
+
+def _apply(changes, *, restart=False, refresh=False):
+    if (SSH / JOURNAL).exists():
+        raise ValueError("Finish the previous pairing first.")
+    transaction = dict(id=scanner_id(), host=_host_key(), restart=restart, refresh=refresh,
+                       changes={p.name: [_encode(_contents(p)), _encode(data)]
+                                for p, data in changes.items()})
+    _write(SSH / JOURNAL, json.dumps(transaction).encode())
+    try:
+        _complete(transaction)
+    except Exception:
+        transaction["rollback"] = True
+        _write(SSH / JOURNAL, json.dumps(transaction).encode())
+        _complete(transaction)
+        raise
+
+
+def _host_key():
+    fields = _read(HOST_KEY).split()
+    if len(fields) < 2 or fields[0] != "ssh-ed25519":
+        raise ValueError("Cannot identify the scanner's SSH host key.")
+    return " ".join(fields[:2])
+
+
+def _owner(identifier, control, changes):
+    def value(path):
+        return changes[path].decode().rstrip("\n") if path in changes else _read(path)
+
+    private = SSH / IDENTITY
+    data = changes[private] if private in changes else _contents(private)
+    return dict(id=identifier, host=_host_key(), control=control,
+                identity=hashlib.sha256(data or b"").hexdigest(),
+                public=value(SSH / (IDENTITY + ".pub")), pin=value(SSH / "filmkorn_known_hosts"),
+                user_host=value(APP / ".user_and_host"), destination=value(APP / ".scan_destination"),
+                rsync=value(SSH / "filmkorn_rsync_path"), revision=value(SSH / "filmkorn_revision"))
+
+
+def is_paired(user_host=None, destination=None):
+    """EEPROM restores may supply folder names. They cannot establish trust."""
+    try:
+        if any((SSH / name).exists() for name in (QUARANTINE, "filmkorn_unpaired", "filmkorn_reset")):
+            return False
+        saved = json.loads(_read(SSH / OWNER) or "{}")
+        if not saved:
+            return False
+        identifier = scanner_id()
+        keys, _ = _authorized(identifier)
+        return ((user_host is None or saved["user_host"] == user_host)
+                and (destination is None or saved["destination"] == destination)
+                and keys == [saved["control"]] and _owner(identifier, keys[0], {}) == saved
+                and (SSH / IDENTITY).is_file() and bool(saved["public"])
+                and saved["destination"] == _read(APP / ".host_path")
+                and bool(_destination(saved["destination"])) and bool(_host(saved["user_host"])))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _quarantine(owner):
+    # Limit removal to Filmkorn's generated entries. A migrated pairing may
+    # still use the old Mac-specific comment instead of the scanner ID.
+    path = SSH / "authorized_keys"
+    previous = _contents(path) or b""
+    kept = []
+    legacy = owner.get("user_host", "").lower().removesuffix(".local")
+    for line in previous.splitlines(keepends=True):
+        fields = line.decode(errors="replace").split()
+        exact_old_key = (len(fields) == 3 and legacy and " ".join(fields[:2]) == owner.get("control")
+                         and fields[2].lower() == "scanning-" + legacy)
+        if (re.fullmatch(rb"ssh-ed25519 [^ ]+ scanning-[0-9a-f]{16}", line.strip()) or
+                exact_old_key or
+                (line.startswith(b'restrict,expiry-time="') and
+                 re.search(rb" filmkorn-pending-[0-9a-f]{16}$", line.strip()))):
+            continue
+        kept.append(line)
+    _write(SSH / QUARANTINE, b"Reset pairing on this scanner before using the card.\n")
+    if previous != b"".join(kept):
+        _write(path, b"".join(kept))
+
+
+def _reconcile(identifier, *, boot=False):
+    journal = json.loads(_read(SSH / JOURNAL) or "{}")
+    owner = json.loads(_read(SSH / OWNER) or "{}")
+    pending = json.loads(_read(SSH / "filmkorn_pending.json") or "{}")
+    auth = (_contents(SSH / "authorized_keys") or b"").decode(errors="replace")
+    labels = re.findall(r"^ssh-ed25519 [^ ]+ scanning-([0-9a-f]{16})$", auth, re.MULTILINE)
+    if ((SSH / QUARANTINE).exists() or any(unit != identifier for unit in labels)
+            or any(entry and (entry["id"] != identifier or ("host" in entry and entry["host"] != _host_key()))
+                   for entry in (owner, journal, pending))):
+        _quarantine(owner)
+        return False
+    if journal:
+        if not boot or RAMDISK.is_mount():
+            _require_empty(RAMDISK)
+        _complete(journal, boot=boot)
+    if (SSH / OWNER).exists() and not (SSH / "filmkorn_reset").exists() and not is_paired():
+        _quarantine(owner)
+        return False
+    return True
+
+
+def reconcile(*, before_ssh=False):
+    """Check grants before SSH starts, even if the RAM disk is not mounted."""
+    if not SSH.is_dir():
+        return True
+    try:
+        with _locked(fcntl.LOCK_EX):
+            identifier = scanner_id()
+            if not _reconcile(identifier, boot=True):
+                return False
+            if not (SSH / "filmkorn_reset").exists():
+                _adopt_existing(identifier, None)
+            return True
+    except Busy:
+        # A pairing or update can itself restart the scanner under this lock.
+        if before_ssh:
+            raise
+        return is_paired()
+
+
+def _adopt_existing(identifier, legacy_key):
+    # The Mac requests import over its pinned SSH connection. Serial-bound
+    # pairings from earlier builds can also be identified by their two keys.
+    if (SSH / OWNER).exists() or (SSH / "filmkorn_unpaired").exists():
+        return
+    active, _ = _authorized(identifier)
+    if len(active) != 1 or not (SSH / IDENTITY).is_file():
+        return
+    record = _owner(identifier, active[0], {})
+    if legacy_key:
+        if _key(legacy_key) != active[0]:
+            raise ValueError("The old Mac control key does not match.")
+    elif (not record["public"].endswith(" pi@filmkorn-" + identifier)
+          or not record["pin"]
+          or f"{active[0]} scanning-{identifier}" not in _read(SSH / "authorized_keys").splitlines()):
+        return
+    derived = _run("ssh-keygen", "-y", "-P", "", "-f", str(SSH / IDENTITY)).strip()
+    if _key(derived) != _key(record["public"]):
+        raise ValueError("The previous scanner key does not match.")
+    if not record["public"] or not record["destination"] or record["destination"] != _read(APP / ".host_path"):
+        raise ValueError("The previous pairing is incomplete.")
+    _host(record["user_host"])
+    _destination(record["destination"])
+    _write(SSH / OWNER, json.dumps(record).encode())
 
 
 def _pending(identifier):
@@ -269,7 +467,7 @@ def _status(identifier, *, staged=False):
     identity = "filmkorn_pending" if pending else IDENTITY
     host = pending.get("user_host") or _read(APP / ".user_and_host")
     return dict(id=identifier, protocol=1, pending=bool(pending), user_host=host,
-                revision=_read(SSH / "filmkorn_revision"),
+                revision=_read(SSH / "filmkorn_revision"), expires=pending.get("expires"),
                 control_key=pending["host_key"] if pending else next(iter(active), ""),
                 destination=_read(APP / ".scan_destination") or _read(APP / ".host_path"),
                 public_key=_read(SSH / (identity + ".pub")) if (SSH / identity).is_file() else "",
@@ -279,17 +477,22 @@ def _status(identifier, *, staged=False):
 def _prepare(identifier, request, key):
     host = request["user_host"]
     _host(host)
-    current = _read(APP / ".user_and_host")
+    current = _read(APP / ".user_and_host") if is_paired() else ""
     if current and current.lower() != host.lower():
         raise ValueError("Unpair the scanner from the other Mac first.")
     server_key = _key(request["server_key"])
     pending = _pending(identifier)
     if pending:
         if (pending["host_key"], pending["user_host"], pending["server_key"]) == (key, host, server_key):
+            session = os.environ.get("FILMKORN_OTP_SESSION")
+            if session and session != pending.get("otp"):
+                pending["otp"] = session
+                _write(SSH / "filmkorn_pending.json", json.dumps(pending).encode())
             return
         raise ValueError("Another pairing is in progress. Cancel it or wait ten minutes.")
     expires = int(time.time()) + 600
     state = dict(id=identifier, host_key=key, user_host=host, server_key=server_key, expires=expires,
+                 host=_host_key(),
                  otp=os.environ.get("FILMKORN_OTP_SESSION", ""))
     stamp = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(expires))
     entry = (f'restrict,expiry-time="{stamp}",command="{COMMAND} pending" '
@@ -345,6 +548,7 @@ def _commit(identifier, request, key):
     changes[SSH / "filmkorn_revision"] = revision.encode()
     changes[SSH / "filmkorn_change"] = None
     changes[SSH / "filmkorn_unpaired"] = None
+    changes[SSH / OWNER] = json.dumps(_owner(identifier, key, changes)).encode()
     _revoke_otp(pending.get("otp", ""))
     _apply(changes, restart=True, refresh=True)
 
@@ -355,10 +559,9 @@ def _unpair(identifier, key=None):
         raise ValueError("This Mac does not own the active pairing.")
     changes.update(_clear_pending())
     changes[SSH / "filmkorn_unpaired"] = b""
-    for name in (IDENTITY, IDENTITY + ".pub", "filmkorn_known_hosts", "filmkorn_rsync_path",
-                 "filmkorn_destination_id", "filmkorn_revision", "filmkorn_change"):
+    for name in (*SSH_FILES, QUARANTINE):
         changes[SSH / name] = None
-    for name in (".user_and_host", ".host_path", ".scan_destination", "lsyncd-to-host.conf"):
+    for name in APP_FILES:
         changes[APP / name] = None
     _revoke_otp()
     _apply(changes, restart=key is not None, refresh=True)
@@ -367,7 +570,10 @@ def _unpair(identifier, key=None):
 def factory_reset():
     """Remove the pairing during physical reset. The caller must hold idle()."""
     SSH.mkdir(mode=0o700, exist_ok=True)
-    _unpair(scanner_id())
+    identifier = scanner_id()
+    if not _reconcile(identifier, boot=True):
+        _write(SSH / JOURNAL, None)
+    _unpair(identifier)
 
 
 def dispatch(operation, request):
@@ -382,15 +588,18 @@ def dispatch(operation, request):
         original = os.environ.get("SSH_ORIGINAL_COMMAND", "")
         operation = original.removeprefix(COMMAND + " ")
         if (original != COMMAND + " " + operation or operation not in ("status", "commit", "cancel")
-                or not _pending(identifier)):
+                or (not _pending(identifier) and not (SSH / JOURNAL).exists())):
             raise ValueError("Start pairing again on the scanner.")
-    if operation == "status" and "begin_change" not in request:
-        with _locked(fcntl.LOCK_SH):
+    with idle():
+        SSH.mkdir(mode=0o700, exist_ok=True)
+        if not _reconcile(identifier):
+            raise ValueError("This card belongs to another scanner. Reset the pairing on the scanner.")
+        if not forced and operation in ("status", "test"):
+            _adopt_existing(identifier, request.get("legacy_key"))
+        if operation == "status" and "begin_change" not in request:
             staged = forced or ("host_key" in request and
                                 _key(request["host_key"]) == _pending(identifier).get("host_key"))
             return _status(identifier, staged=staged)
-    with idle():
-        SSH.mkdir(mode=0o700, exist_ok=True)
         if operation == "status":
             state = _status(identifier)
             if forced or state["pending"] or _key(request["begin_change"]) != state["control_key"]:
@@ -435,6 +644,12 @@ def dispatch(operation, request):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(dispatch(sys.argv[1], json.load(sys.stdin))))
+        if sys.argv[1] == "reconcile":
+            reconcile(before_ssh=True)
+        elif sys.argv[1] == "available":
+            print(int(not any((SSH / name).exists() for name in (OWNER, JOURNAL, QUARANTINE))
+                      and not _authorized(scanner_id())[0]))
+        else:
+            print(json.dumps(dispatch(sys.argv[1], json.load(sys.stdin))))
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

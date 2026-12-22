@@ -87,6 +87,7 @@ Each scanner sends scans to one Mac. A Mac can receive scans from several scanne
 - Use the current Mac app and scanner software together for new pairings. Only the initial login uses TCP port 2222. A separate SSH server listens on eth0 for up to two minutes and permits only the pairing request. It uses the scanner’s usual host key and a private copy of the password database in RAM. The regular SSH service and existing keys continue to use port 22.
 - Pair only trusted devices. The paired Mac can run commands as `pi` on the scanner. The scanner can run commands as your Mac user, including outside the scan folder.
 - `raspi/pairing/manage.py` accepts JSON requests over SSH. A temporary Mac key can finish or cancel pairing for ten minutes. The scanner sends a test file over the cable and checks its contents before it commits the destination. If the reply is lost, the app keeps the pending entry for the next attempt. Destination changes reserve both folders until the scanner confirms which one it uses. The Pi issues a one-time ID for each change. The Mac checks that ID against the committed revision. A new change or a successful connection test cancels any earlier request still in transit. Use the updated pairing app and scanner software together to change folders.
+- Before requesting a pairing the Mac saves its key and folder choice. The Pi keeps a private journal in `~/.ssh` until the files and services agree. On startup and before SSH accepts logins it checks the Pi serial and SSH host key. Moving a paired card to another Pi blocks transfers and removes the managed login. Reset the pairing on the scanner to use that card again.
 - A scan holds a shared file lock through the last transfer and final sync. Pairing changes require exclusive access and no pending files. A roll ID alone does not block a change. The original host and destination files still participate in controller backup. After unpairing, a marker prevents stale EEPROM data from restoring the old destination. A fresh SD image needs new SSH trust even when settings survive.
 - Each Pi runs its own lsyncd and rsync over SSH. `ethernet.py` resolves the Mac on eth0 and binds the SSH socket to that port. If the cable fails, transfers wait for Ethernet. A separate rsync updates **Filmkorn Tools** and **3D-printable Parts** without deleting unrelated files.
 
@@ -113,7 +114,7 @@ If the folder or a frame conflicts, the scanner stops and keeps pending frames i
 | Service | Type | Role |
 |---|---|---|
 | `filmkorn-ramdisk` | oneshot | Creates and mounts the RAM disk at `/mnt/ramdisk`; must be running before the scanner starts |
-| `filmkorn-scanner` | simple | Main Python application — camera, I2C, UI, file routing. Restarts on failure. Requires `filmkorn-ramdisk` |
+| `filmkorn-scanner` | notify | Main Python application — camera, I2C, UI, file routing. Restarts on failure. Requires `filmkorn-ramdisk` |
 | `filmkorn-lsyncd` | simple | Runs lsyncd to sync `/mnt/ramdisk/` → host Mac (net) or `/mnt/usb/` (local). Config symlinked via `lsyncd.active.conf` |
 | `filmkorn-firstboot` | oneshot | One-time setup on first boot: SSH host key generation, swap config, rootfs expansion |
 | `filmkorn-sleep` | oneshot | Triggered by scanner.py to power down non-essential hardware for idle sleep |

@@ -43,6 +43,8 @@ class Pairing(unittest.TestCase):
                                            scanner_id=lambda: ID))
         manage.RAMDISK.mkdir()
         manage.SSH.mkdir()
+        (root / "host.pub").write_text(SERVER)
+        stack.enter_context(patch.object(manage, "HOST_KEY", root / "host.pub"))
         self.auth = manage.SSH / "authorized_keys"
         self.auth.write_bytes(UNRELATED)
         self.identity = manage.SSH / manage.IDENTITY
@@ -186,15 +188,18 @@ class Pairing(unittest.TestCase):
         self.assertEqual(self.services[-1], ("systemctl", "start", "filmkorn-lsyncd.service"))
 
     def test_existing_pairing_needs_no_new_key(self):
-        self.identity.write_text("existing key")
-        self.identity.with_suffix(".pub").write_text(SERVER + " pi@filmkorn-scanner\n")
+        self.real_run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.identity),
+                      "-C", "pi@filmkorn-scanner")
+        previous = self.identity.read_bytes()
         self.auth.write_bytes(UNRELATED + (KEY + " scanning-me@My-Mac\n").encode())
         for name, value in ((".user_and_host", MAC), (".host_path", "/old"), (".scan_destination", "/old")):
             (manage.APP / name).write_text(value + "\n")
-        self.assertEqual(self.call("status")["destination"], "/old")
+        self.assertFalse(manage.is_paired())
+        self.assertEqual(self.call("status", legacy_key=KEY)["destination"], "/old")
+        self.assertTrue(manage.is_paired())
         updated = self.commit()
         self.assertEqual(updated["destination"], str(self.folder))
-        self.assertEqual(self.identity.read_text(), "existing key")
+        self.assertEqual(self.identity.read_bytes(), previous)
         self.assertFalse(self.pin.exists())
         with manage.idle():
             manage.factory_reset()
