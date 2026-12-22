@@ -2,6 +2,7 @@
 
 import ctypes
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -107,6 +108,30 @@ def _open_regular(path, flags):
         os.close(fd)
         raise Conflict(f"Expected a regular file at {path}")
     return fd
+
+
+def frame_numbers(folder):
+    numbers = set()
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if not FRAME.fullmatch(entry.name):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # The worker may have finished transferring this frame.
+            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                raise Conflict(f"Invalid frame at {entry.path}")
+            numbers.add(int(entry.name[:8]))
+    return numbers
+
+
+def frame_digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb", opener=_open_regular) as frame:
+        for block in iter(lambda: frame.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def reserve(name, roll_id):
@@ -221,7 +246,10 @@ def receive(request, args):
         if request["action"] == "resume":
             with tempfile.TemporaryFile(dir=".") as probe:
                 probe.write(b"test")
-            print(json.dumps([int(p[:8]) for p in os.listdir() if FRAME.fullmatch(p)]))
+            numbers = frame_numbers(".")
+            # Only a frame still queued on the Pi can have two copies to compare.
+            copies = {n: frame_digest(f"{n:08d}.dng") for n in numbers.intersection(request["queued"])}
+            print(json.dumps({"numbers": list(numbers), "copies": copies}))
             return
 
     files = request["files"]

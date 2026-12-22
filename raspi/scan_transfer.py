@@ -11,7 +11,7 @@ import time
 import uuid
 
 from pairing import manage
-from roll_receiver import Conflict, FRAME, LOG, MARKER, ROLL, identity, queued_target
+from roll_receiver import Conflict, FRAME, LOG, MARKER, ROLL, frame_digest, frame_numbers, identity, queued_target
 
 RECEIVER = Path(__file__).with_name("roll_receiver.py")
 USB = Path("/mnt/usb")
@@ -92,8 +92,17 @@ class Destination:
         if folder.is_symlink() or not folder.is_dir() or not folder.name.endswith(resolution):
             raise Conflict("Check the roll and the scanner resolution")
         # A file can leave RAM between these two snapshots.
-        numbers = {int(p.stem) for p in folder.iterdir() if FRAME.fullmatch(p.name)}
-        numbers.update(json.loads(self._query("resume", folder.name, identity(folder), folder=folder)))
+        numbers = frame_numbers(folder)
+        saved = json.loads(self._query("resume", folder.name, identity(folder), folder=folder,
+                                       queued=list(numbers)))
+        for number in numbers.intersection(saved["numbers"]):
+            path = folder / f"{number:08d}.dng"
+            try:
+                if frame_digest(path) != saved["copies"].get(str(number)):
+                    raise Conflict(f"Different contents at {path.name}")
+            except FileNotFoundError:
+                pass  # The worker has since received the publication receipt.
+        numbers.update(saved["numbers"])
         numbers.discard(0)
         if len(numbers) != next_frame - 1 or max(numbers, default=0) != next_frame - 1:
             raise Conflict("The requested frame does not follow the saved sequence")

@@ -166,6 +166,35 @@ exit 255
         with self.assertRaises(transfer.Conflict):
             dest.resume(self.queue, " @4K", 3)
 
+    def test_resume_rejects_invalid_frames_and_disagreeing_copies(self):
+        for usb, queue in ((True, self.queue), (False, self.other)):
+            with self.subTest(usb=usb):
+                dest = transfer.Destination(usb)
+                folder = dest.reserve(queue, NAME)
+                source = folder / FRAME
+                final = self.drive / folder.name / FRAME
+                for path in (source, final):
+                    path.mkdir()
+                    with self.assertRaises(transfer.Conflict):
+                        dest.resume(queue, " @4K", 2)
+                    path.rmdir()
+                    path.symlink_to(folder / transfer.MARKER)
+                    with self.assertRaises(transfer.Conflict):
+                        dest.resume(queue, " @4K", 2)
+                    path.unlink()
+                    path.touch()
+                    with self.assertRaises(transfer.Conflict):
+                        dest.resume(queue, " @4K", 2)
+                    path.unlink()
+                source.write_bytes(b"one")
+                final.write_bytes(b"two")
+                with self.assertRaises(transfer.Conflict):
+                    dest.resume(queue, " @4K", 2)
+                self.assertEqual(source.read_bytes(), b"one")
+                self.assertEqual(final.read_bytes(), b"two")
+                final.write_bytes(b"one")
+                self.assertEqual(dest.resume(queue, " @4K", 2), folder)
+
     def test_same_timestamp_shorter_roll_never_inherits_reference_or_tail(self):
         dest = transfer.Destination(False)
         self.drive.chmod(0o700)
