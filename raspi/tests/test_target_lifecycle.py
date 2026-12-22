@@ -31,9 +31,11 @@ class Lifecycle(unittest.TestCase):
     def test_host_test_uses_pinned_ethernet_and_has_deadline(self):
         with patch.multiple(pi, _read_user_and_host=lambda: "user@mac.local",
                             _read_scan_destination=lambda: "/Volumes/My Film", _is_paired=lambda: True), \
+                patch.object(pi.manage, "is_paired", return_value=True) as paired, \
                 patch.object(pi.subprocess, "run") as run:
             run.return_value.returncode = 0
             self.assertEqual(pi._validate_host_target(), [])
+            paired.assert_called_once_with("user@mac.local", "/Volumes/My Film")
             command = run.call_args.args[0]
             self.assertEqual(command[0], "ssh")
             self.assertIn("ProxyUseFdpass=yes", command)

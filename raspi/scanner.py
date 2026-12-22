@@ -4384,7 +4384,8 @@ def _eeprom_restore_all() -> Optional[bytes]:
         if EEPROM_FILE_SCAN_DESTINATION in entries:
             entries.setdefault(EEPROM_FILE_HOST_PATH, entries[EEPROM_FILE_SCAN_DESTINATION])
         restored = 0
-        unpaired = os.path.exists(os.path.expanduser("~/.ssh/filmkorn_unpaired"))
+        unpaired = any((manage.SSH / name).exists() for name in
+                       ("filmkorn_unpaired", manage.QUARANTINE, "filmkorn_reset"))
         for file_id, file_path in EEPROM_BACKUP_FILES:
             if unpaired and file_path in EEPROM_PAIRING_FILES:
                 continue
@@ -4600,13 +4601,6 @@ def _read_scan_destination() -> Optional[str]:
     except Exception:
         return None
 
-def _read_host_path() -> Optional[str]:
-    try:
-        with open(".host_path", "r") as file:
-            return file.read().strip()
-    except Exception:
-        return None
-
 def _ensure_controller_firmware():
     global mcu_flash_in_progress
     # Retire the old on-card cache. A replacement board can have different firmware.
@@ -4718,7 +4712,7 @@ def _probe_remote_path(user_and_host: str, scan_destination: str):
         [
             "ssh", "-i", "/home/pi/.ssh/id_filmkorn-scanner_ed25519",
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-            *manage.active_ssh_options(), user_and_host, remote_cmd,
+            *manage.active_ssh_options(user_and_host, scan_destination), user_and_host, remote_cmd,
         ],
         capture_output=True, text=True, timeout=10,
     )
@@ -5566,6 +5560,8 @@ def setup():
     _ensure_controller_firmware()
     if (manage.SSH / "filmkorn_reset").exists():
         _reset_settings()
+    if not manage.reconcile():
+        logging.warning("No verified host pairing. Network scans are disabled.")
 
     # Restore any dotfiles missing from the filesystem from EEPROM backup,
     # then sync all currently present dotfiles back to EEPROM.
@@ -5638,17 +5634,12 @@ def setup():
         except OSError:
             _eeprom_pairing_mtimes[path] = 0.0
 
-    user_and_host = _read_user_and_host()
-    host_path = _read_host_path()
-    if not user_and_host or not host_path:
-        logging.warning("No host computer paired yet (missing .user_and_host or .host_path).")
-
     # Show a first screen to indicate we are running.
     # Only require host pairing when the active target is the host computer (storage_location == 0).
     # USB and GPIO5-pointing-to-USB targets don't need a paired host to be ready.
     if state.draining:
         show_screen("waiting-for-files-to-sync")
-    elif storage_location != 0 or (user_and_host and host_path):
+    elif storage_location != 0 or _is_paired():
         show_ready_to_scan()
     else:
         show_screen("no-host-computer-paired-yet")

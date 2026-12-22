@@ -2,16 +2,12 @@
 
 from contextlib import nullcontext
 from pathlib import Path
-import sys
 import os
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-hardware = ("RPi", "RPi.GPIO", "smbus2", "picamera2", "libcamera")
-with patch.dict(sys.modules, {name: MagicMock() for name in hardware}):
-    import scanner
+from test_capture import scanner
 
 Command = scanner.Command
 
@@ -260,7 +256,7 @@ class EEPROM(unittest.TestCase):
     def test_unpair_marker_skips_stale_pairing_but_restores_other_settings(self):
         target = self.path.parent / ".scan_destination"
         files = [(scanner.EEPROM_FILE_SCAN_DESTINATION, str(target)), (5, str(self.path))]
-        with patch.dict(os.environ, HOME=str(self.path.parent)), \
+        with patch.object(scanner.manage, "SSH", self.path.parent / ".ssh"), \
                 patch.multiple(scanner, EEPROM_BACKUP_FILES=files, EEPROM_PAIRING_FILES=[str(target)]):
             target.write_bytes(b"/old")
             self.path.write_bytes(b"2")
@@ -276,7 +272,7 @@ class EEPROM(unittest.TestCase):
 
     def test_reset_stops_before_deleting_files_if_wipe_fails(self):
         self.bus.read_i2c_block_data.side_effect = [[0xc7]] * 3
-        with patch.multiple(scanner, create=True, unpair_mode=True, unpair_confirmation_selected=1,
+        with patch.multiple(scanner, create=True, unpair_mode=True, current_screen="unpair_confirm", unpair_confirmation_selected=1,
                             unpair_confirmation_mode=True, show_update_screen=MagicMock(), state=scanner.State(),
                             _transfer_busy=lambda: False, sleep=MagicMock()), \
                 patch.object(scanner.scanner_identity, "scanner_id", return_value="1"*16), \
