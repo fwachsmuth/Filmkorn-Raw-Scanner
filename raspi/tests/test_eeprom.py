@@ -314,6 +314,7 @@ class EEPROM(unittest.TestCase):
             self.assertFalse(scanner._eeprom_backup_all())
         self.assertEqual(self.memory[0], 0)
         self.assertNotIn(0, self.writes)
+        self.assertGreater(scanner._backup_retry_at, 0)
         self.assertTrue(scanner._eeprom_backup_all())
 
     def test_mixed_backup_prefers_hardware_and_restores_both_path_names(self):
@@ -332,6 +333,8 @@ class EEPROM(unittest.TestCase):
             with self.assertLogs(level="WARNING"):
                 self.assertFalse(scanner._eeprom_backup_all())
             self.assertEqual(scanner._eeprom_read_image()[1], {8: b"184", 9: b"2"})
+            self.assertTrue(scanner._backup_incomplete)
+            self.assertEqual(scanner._backup_retry_at, 0)
 
     def test_setting_replace_failure_leaves_controller_and_card_unchanged(self):
         self.path.write_bytes(b"0")
@@ -379,3 +382,22 @@ class EEPROM(unittest.TestCase):
             self.assertFalse(marker.exists())
             self.assertEqual(self.memory, bytes(len(self.memory)))
             self.assertFalse(any(path.exists() for path in prefs.values()))
+
+    def test_board_notification_retries_restore_and_reloads_live_settings(self):
+        board = self.path.parent / "board"
+        state = scanner.State()
+        state.preferences_loaded = True
+        with patch.multiple(scanner, create=True, state=state, BOARD_REV_FILE=board,
+                            FILMEND_FILE=self.path, filmend_stored_idx=0, _load_locale=MagicMock(),
+                            target_stored_idx=0, awb_stored_idx=0, overlay_cache={},
+                            EEPROM_BACKUP_FILES=[(9, str(self.path)), (10, str(board))]):
+            self.memory[:7] = b"\xc7\x04\x00\x09\x00\x012"
+            self.bus.read_i2c_block_data.side_effect = OSError(5, "I/O")
+            with self.assertLogs(level="ERROR"):
+                scanner._eeprom_backup_all()
+            self.bus.read_i2c_block_data.side_effect = self.read
+            scanner._save_board_rev("F")
+            self.assertEqual(scanner.filmend_stored_idx, 2)
+            self.assertTrue(state.needs_setup)
+            self.assertTrue(state.target_failed)
+            scanner._load_locale.assert_called_once()

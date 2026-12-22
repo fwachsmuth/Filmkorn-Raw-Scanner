@@ -594,6 +594,7 @@ class State:
         self.target_failed = False
         self.target_probe = None
         self.retry_target_at = 0
+        self.preferences_loaded = False
         self.frame_sequence = None
         self.remote_step_until = 0
         self.stop_requested = False
@@ -2169,7 +2170,10 @@ def _save_wifi_network(ssid: str):
     # Keep only the last 5
     networks = networks[:5]
     if _save_preference(WIFI_NETWORKS_FILE, json.dumps({"networks": networks}, ensure_ascii=False)):
-        _eeprom_pairing_mtimes[WIFI_NETWORKS_FILE] = os.path.getmtime(WIFI_NETWORKS_FILE)
+        try:
+            _eeprom_pairing_mtimes[WIFI_NETWORKS_FILE] = os.path.getmtime(WIFI_NETWORKS_FILE)
+        except OSError:
+            pass
 
 
 def _show_wifi_menu():
@@ -4153,13 +4157,23 @@ _backup_retry_at = 0.0
 
 def _eeprom_backup_all():
     global _backup_incomplete, _backup_retry_at
-    _backup_incomplete = not _backup_settings()
-    _backup_retry_at = time.monotonic() + 60 if _backup_incomplete else 0
+    restoring = _eeprom_restore_pending
+    result = _backup_settings()
+    if (restoring and not _eeprom_restore_pending and globals().get("state")
+            and state.preferences_loaded):
+        _apply_preferences()
+        state.needs_setup = True
+        state.reset_gate()
+        state.target_failed = True
+        state.target_probe = None
+    _backup_incomplete = not result
+    # Retrying cannot make a smaller EEPROM hold more network history.
+    _backup_retry_at = time.monotonic() + 60 if result is None else 0
     return not _backup_incomplete
 
 
-def _backup_settings():
-    """Restore missing files before the first backup, then save local changes."""
+def _backup_settings() -> Optional[bool]:
+    """Return True for a full backup, False for a capacity limit, None on I/O failure."""
     global _eeprom_restore_pending
     if arduino is None:
         return
@@ -4185,8 +4199,8 @@ def _backup_settings():
         # settings take precedence over names and remembered destinations.
         def size():
             return 3 + sum(3 + len(value) for value in records.values())
-        if size() > EEPROM_BACKUP_SIZE and records.get(1) == records.get(3):
-            records.pop(1, None)
+        if size() > EEPROM_BACKUP_SIZE and records.get(EEPROM_FILE_HOST_PATH) == records.get(EEPROM_FILE_SCAN_DESTINATION):
+            records.pop(EEPROM_FILE_HOST_PATH, None)
         complete = True
         for group in ((EEPROM_FILE_WIFI_NETWORKS,), (EEPROM_FILE_HOST_PATH,
                       EEPROM_FILE_USER_AND_HOST, EEPROM_FILE_SCAN_DESTINATION)):
@@ -4216,11 +4230,11 @@ def _backup_settings():
         if _eeprom_read_bytes(0, len(image)) != b"\0" + image[1:]:
             logging.error("EEPROM contents changed before publication")
             _eeprom_wipe()
-            return False
+            return None
         if not _eeprom_write_bytes(0, image[:1]) or _eeprom_read_bytes(0, len(image)) != image:
             logging.error("Cannot verify published EEPROM contents")
             _eeprom_wipe()
-            return False
+            return None
         logging.info("EEPROM backup verified (%d bytes, %d files)", len(image), file_count)
         return complete
     except Exception as exc:
@@ -5454,6 +5468,7 @@ def setup():
     # then sync all currently present dotfiles back to EEPROM.
     _eeprom_backup_all()
     _apply_preferences()
+    state.preferences_loaded = True
     time.sleep(0.1)
 
     target_value = TARGET_OPTIONS[target_stored_idx][1]
@@ -5559,14 +5574,7 @@ def _check_pairing_file_mtimes() -> None:
             _eeprom_pairing_mtimes[path] = mtime
             changed = True
     if changed or (_backup_retry_at and now >= _backup_retry_at):
-        restoring = _eeprom_restore_pending
         _eeprom_backup_all()
-        if restoring and not _eeprom_restore_pending:
-            _apply_preferences()
-            state.needs_setup = True
-            state.reset_gate()
-            state.target_failed = True
-            state.target_probe = None
 
 
 def loop():
@@ -5586,6 +5594,8 @@ def loop():
         return
     _poll_access(time.monotonic())
     _check_pairing_file_mtimes()
+    if state.needs_setup:
+        return
 
     received = ask_arduino()  # This tells us what to do next. See Command enum.
     if state.exposure_notice_until and time.monotonic() >= state.exposure_notice_until:
