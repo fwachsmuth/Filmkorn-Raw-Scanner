@@ -3,6 +3,8 @@ import tempfile, os, sys, struct, subprocess, shutil, time
 if os.name != "nt":
     import fcntl
 from check_dng_normalize import fixture, TOOL
+sys.path.insert(0, str(TOOL.parent))
+import filmkorn_dng_normalize as writer
 
 base = Path(os.environ.get('FK_TEST_DIR', 'build/dng-tool')).resolve()
 exfat = "--exfat" in sys.argv or bool(os.environ.get('FK_EXFAT'))
@@ -92,6 +94,26 @@ def reference(src,name):
     return (out/'frames'/dng).read_bytes()
 
 for name,data in [('2K',two),('4K',four)]:
+    writer.inspect(data[:4096],len(data))
+    damaged = roll(name+' damaged',data)
+    for fault in ('fraction','offset','truncated'):
+        header=bytearray(data[:4096])
+        if fault=='fraction':
+            struct.pack_into('<I',header,offsets[33434]+4,0)
+        if fault=='offset':
+            for index in range(struct.unpack_from('<H',header,8)[0]):
+                pos=10+12*index
+                if struct.unpack_from('<H',header,pos)[0]==50721:
+                    struct.pack_into('<I',header,pos+8,0xfffffff8)
+        bad=header+data[4096:-1 if fault=='truncated' else None]
+        try:
+            writer.inspect(bad[:4096],len(bad))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError((name,fault))
+        (damaged/dng).write_bytes(bad)
+        assert 'bad=1' in run('check',damaged,expected=1)
     src=roll(name,data,2)
     ref=reference(src,name+' CLI')
     dest=destination(name+' Copy')

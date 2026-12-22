@@ -79,7 +79,7 @@ def inspect(header, size):
     for tag, value in EXPECTED.items():
         if fields[tag] != value:
             raise ValueError(f"unsupported value for tag {tag}")
-    for tag, fmt in ((50721, "<ii"), (50728, "<II")):
+    for tag, fmt in ((50721, "<ii"), (50728, "<II"), (33434, "<II")):
         for a, b in struct.iter_unpack(fmt, fields[tag]):
             if b <= 0 or (tag == 50728 and a == 0):
                 raise ValueError(f"invalid rational in tag {tag}")

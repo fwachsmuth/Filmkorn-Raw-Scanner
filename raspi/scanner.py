@@ -3037,7 +3037,7 @@ def _menu_select():
 
 def _remote_menu(command):
     global remote_panel, current_screen, pending_overlay
-    if not menu_mode or state.scanning:
+    if not menu_mode or state.scanning or no_camera or camera is None or not overlay_supported:
         return
     if command == Command.REMOTE_CANCEL:
         remote_panel = None
@@ -3749,7 +3749,7 @@ class _TargetProbe(threading.Thread):
 
 
 def _poll_target(now):
-    if state.scanning or sleep_mode or shutting_down or state.continue_dir or _transfer_busy() or _menu_active():
+    if state.scanning or sleep_mode or shutting_down or (state.continue_dir and state.recovering) or _transfer_busy() or _menu_active():
         return
     route = _selected_route()
     probe = state.target_probe
@@ -4166,11 +4166,6 @@ def _configure_controller():
     mode = FILMEND_OPTIONS[filmend_stored_idx][1]
     status = _read_transport_status()
     if status and (status.scanning or status.stopping):
-        # Only an explicit --continue-at may adopt a pending shot.
-        if (state.continue_dir and status.shooting and status.armed and status.lit
-                and not status.fault and (status.duty, status.mode) == (duty, mode)):
-            state.needs_setup = False
-            return
         # A restarted service must never inherit an unknown roll.
         _end_transport(Command.ABORT_SCAN, status.token)
         show_screen("transport-error")
@@ -5066,7 +5061,36 @@ def save_scan_dng(request, path):
     _write_dng(path, _encode_scan_dng(request))
 
 
-def _auto_jpeg():
+def _camera_offline():
+    global no_camera, camera, camera_running, preview_started, overlay_ready, current_screen, idle_since
+    global preview_zoom, raw_preview
+    no_camera = True
+    display.controls.ready = False
+    display.controls.reset()
+    current_screen = "no-camera-connected"
+    idle_since = time.monotonic()
+    preview_zoom, raw_preview = 0, None
+    state.calibration = None
+    state.reset_gate()
+    if camera is not None:
+        for action in (camera.stop_preview, camera.stop, camera.close):
+            try:
+                action()
+            except Exception:
+                logging.debug("Camera already stopped", exc_info=True)
+    camera_running = preview_started = overlay_ready = False
+    camera = None
+    display.screen(mode="No camera connected")
+    _show_tty_warning("No Camera Connected")
+
+
+def _check_download(download):
+    if download and (download.done.is_set() or shutting_down or time.monotonic() >= download.created + 14):
+        _send_remote_button(stop_only=True)
+        raise TimeoutError("Preview request cancelled")
+
+
+def _auto_jpeg(download=None):
     # Keep the ISP output separate from the RAW preview and its histogram.
     preview = camera.camera_configuration()
     still = camera.create_still_configuration(
@@ -5080,8 +5104,10 @@ def _auto_jpeg():
     stable = 0
     try:
         camera.switch_mode(still)
+        deadline = time.monotonic() + 8
         for i in range(20):
-            request = camera.capture_request()
+            _check_download(download)
+            request = _capture_before(deadline, download)
             try:
                 meta = request.get_metadata()
                 exposure = meta["ExposureTime"] * meta["AnalogueGain"] * meta.get("DigitalGain", 1)
@@ -5099,19 +5125,24 @@ def _auto_jpeg():
             finally:
                 request.release()
     finally:
-        camera.switch_mode(preview)
-        _apply_camera_controls()
-        _apply_zoom()
+        try:
+            camera.switch_mode(preview)
+            _apply_camera_controls()
+            _apply_zoom()
+        except Exception:
+            _camera_offline()
+            raise
     with io.BytesIO() as output:
         image.save(output, "JPEG", quality=95, subsampling=0)
         return output.getvalue()
 
 
-def _download_frame(kind):
+def _download_frame(kind, download=None):
     global preview_zoom
+    _check_download(download)
     _cancel_flat()
     if kind == "jpg":
-        return _auto_jpeg()
+        return _auto_jpeg(download)
     # Focus zoom uses automatic exposure. Capture the full DNG at the scan shutter.
     original_zoom = preview_zoom
     original_size = camera.camera_configuration()["raw"]["size"]
@@ -5125,7 +5156,8 @@ def _download_frame(kind):
         after_ns = time.monotonic_ns()
         deadline = time.monotonic() + 4.5
         for index in range(12):
-            request = _capture_before(deadline)
+            _check_download(download)
+            request = _capture_before(deadline, download)
             try:
                 meta = request.get_metadata()
                 if (request.config["raw"]["size"] != size
@@ -5138,10 +5170,14 @@ def _download_frame(kind):
         raise RuntimeError(f"No settled download at {shutter_speed} µs, last metadata {meta}")
     finally:
         preview_zoom = original_zoom
-        if size != original_size:
-            _reconfigure_camera(original_size, temporary=True)
-        elif original_zoom != 1:
-            _apply_zoom()
+        try:
+            if size != original_size:
+                _reconfigure_camera(original_size, temporary=True)
+            elif original_zoom != 1:
+                _apply_zoom()
+        except Exception:
+            _camera_offline()
+            raise
 
 
 def _poll_download(idle):
@@ -5152,7 +5188,7 @@ def _poll_download(idle):
     try:
         if (idle and preview_zoom and not current_screen and not sleep_mode and not shutting_down
                 and camera_running and shutter_speed and not state.scanning and not state.calibration):
-            data = _download_frame(job.kind)
+            data = _download_frame(job.kind, job)
     except Exception:
         logging.exception("Could not capture a preview frame")
     finally:
@@ -5166,18 +5202,26 @@ def _release_late_request(job):
         logging.exception("Camera request failed after timeout")
 
 
-def _capture_before(deadline):
+def _capture_before(deadline, download=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Camera deadline expired")
     job = camera.capture_request(wait=False)
     try:
-        request = job.get_result(timeout=remaining)
+        while True:
+            _check_download(download)
+            try:
+                request = job.get_result(timeout=min(remaining, .1) if download else remaining)
+                break
+            except TimeoutError:
+                remaining = deadline - time.monotonic()
+                if not download or remaining <= 0:
+                    raise
     except TimeoutError:
         # The camera may still complete the queued job. Return its buffer once.
         threading.Thread(target=_release_late_request, args=(job,), daemon=True).start()
         raise
-    if time.monotonic() >= deadline:
+    if time.monotonic() >= deadline or (download and download.done.is_set()):
         request.release()
         raise TimeoutError("Late camera request")
     return request
@@ -5219,21 +5263,10 @@ def shoot_raw(arg_bytes):
         status = _read_transport_status()
         if not status or not status.shooting or sequence != status.sequence:
             return
-        if (not state.continue_dir or shutting_down or power_warning_active or update_deadline or update_in_progress
-                or not state._prepare_roll_camera()):
-            _end_transport(Command.ABORT_SCAN, status.token)
-            return
-        with _target_lock:
-            state.token = status.token
-            if not state._claim_storage(Command.ABORT_SCAN):
-                state.continue_dir = False
-                return
-            state.scanning = True
-            state.last_progress = time.monotonic()
-            state.frame_sequence = sequence
-            state.set_raws_path()
-            if not state.scanning:
-                return
+        logging.error("Declining a pending shot without a confirmed roll. Press Start to resume.")
+        _end_transport(Command.ABORT_SCAN, status.token)
+        show_screen("transport-error")
+        return
     if sequence != state.frame_sequence:
         if sequence == ((state.frame_sequence - 1) & 0xffff):
             logging.debug("Repeated SHOOT %d, frame %d already saved", sequence, state.raw_count - 1)
@@ -5620,6 +5653,7 @@ def setup():
     dng_packing.enable()
     monitor.start(display)
     global no_camera
+    camera = None
     try:
         if not Picamera2.global_camera_info():
             raise RuntimeError("No camera detected")
@@ -5645,11 +5679,7 @@ def setup():
         _apply_overlay_if_ready()
     except Exception as exc:
         logging.error("Camera initialization failed: %s", exc)
-        no_camera = True
-        camera = None
-        current_screen = "no-camera-connected"
-        display.screen(mode="No camera connected")
-        _show_tty_warning("No Camera Connected")
+        _camera_offline()
 
     # A service restart can leave an earlier roll waiting in the same RAM disk.
     if _ramdisk_has_files():
@@ -6036,7 +6066,7 @@ if __name__ == '__main__':
 
     parser.add_argument(
         '--continue-at', default=-1, type=int,
-        help="continue in the previous directory on the next scan or pending shot",
+        help="continue in the previous directory on the next Start. Recheck film position after an interruption",
         metavar="<next image no>")
 
     args = parser.parse_args()

@@ -92,7 +92,7 @@ class Capture(unittest.TestCase):
             pending_overlay=None, preview_size=(640, 480),
             _check_pairing_file_mtimes=MagicMock(), tell_arduino=MagicMock(),
             _read_transport_status=self.controller_status, _end_transport=MagicMock(return_value=True),
-            _capture_before=lambda deadline: self.camera.capture_request(),
+            _capture_before=lambda deadline, download=None: self.camera.capture_request(),
             show_screen=MagicMock(), sleep=MagicMock(), check_available_disk_space=MagicMock(),
         )
         mocks.start()
@@ -439,6 +439,35 @@ class Capture(unittest.TestCase):
         self.camera.capture_request.return_value.release.assert_called_once()
         self.camera.switch_mode.assert_called_with(self.camera.camera_configuration.return_value)
         self.assertEqual(self.controls["ScalerCrop"], scanner._centred_crop(3))
+
+    def test_stop_cancels_download_during_first_unusable_request(self):
+        job = scanner.monitor.FrameDownload("2k", scanner.display.context)
+        req = self.camera.capture_request.return_value
+        req.config = self.config()
+        req.get_metadata.side_effect = lambda: job.done.set() or {}
+        scanner.preview_zoom = 1
+        scanner.shutter_speed = 10000
+        with self.assertRaises(TimeoutError):
+            scanner._download_frame("2k", job)
+        req.release.assert_called_once()
+        self.camera.capture_request.assert_called_once()
+
+    def test_failed_restore_closes_camera_and_blocks_private_menu(self):
+        scanner.preview_zoom = 1
+        self.camera.camera_configuration.return_value["transform"] = "scanner"
+        self.camera.switch_mode.side_effect = [None, RuntimeError("restore")]
+        self.camera.capture_request.return_value.get_metadata.side_effect = RuntimeError("sensor")
+        with patch.multiple(scanner, no_camera=False, idle_since=None, _show_tty_warning=MagicMock(),
+                            menu_mode=True, RemotePanel=MagicMock()):
+            with self.assertRaisesRegex(RuntimeError, "restore"):
+                scanner._download_frame("jpg")
+            self.camera.close.assert_called_once()
+            self.assertTrue(scanner.no_camera)
+            self.assertFalse(scanner.camera_running)
+            self.assertIsNotNone(scanner.idle_since)
+            self.assertEqual(scanner.current_screen, "no-camera-connected")
+            scanner._remote_menu(scanner.Command.REMOTE_ENTER)
+            scanner.RemotePanel.assert_not_called()
 
     def test_empty_gate_then_film_sequence(self):
         cmd = scanner.Command
@@ -1757,12 +1786,10 @@ class Capture(unittest.TestCase):
         self.assertFalse(scanner.state.scanning)
         scanner.arduino.write_i2c_block_data.assert_not_called()
 
-    def test_pending_shot_rechecks_mode_before_resume(self):
+    def test_pending_shot_without_start_cannot_adopt_a_roll(self):
         scanner.state.continue_dir = True
         scanner.shutter_speed = 10000
         scanner.state.set_raws_path = MagicMock()
-        self.gpio.input.side_effect = [0, 0]
-        self.camera.sensor_modes[1]["bit_depth"] = 10
         with self.assertLogs(level="ERROR"):
             self.send(scanner.Command.SHOOT_RAW, 4)
         self.camera.configure.assert_not_called()
