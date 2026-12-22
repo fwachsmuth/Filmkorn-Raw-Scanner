@@ -60,3 +60,38 @@ class Lifecycle(unittest.TestCase):
             pi._poll_target(2)
             pi._TargetProbe.assert_called_once_with(1)
             pi.switch_lsyncd_config.assert_not_called()
+
+    def test_failed_or_superseded_restart_never_admits_a_roll(self):
+        for failure in ("restart", "switch", "shutdown", "unmount"):
+            state = pi.State()
+            mounted = True
+            route = 1
+
+            def restart(*args, **kwargs):
+                nonlocal route, mounted
+                self.assertIsNone(pi.storage_location)
+                self.assertEqual(state.requested_target, 1)
+                if failure == "restart":
+                    raise subprocess.TimeoutExpired("restart", 10)
+                if failure == "switch":
+                    route = 0
+                if failure == "shutdown":
+                    pi.shutting_down = True
+                if failure == "unmount":
+                    mounted = False
+
+            with self.subTest(failure=failure), patch.multiple(
+                    pi, create=True, state=state, _selected_route=lambda: route, _usb_checked=lambda: mounted,
+                    storage_location=0, ethernet_sync_ready=True, sleep_mode=False, shutting_down=False,
+                    _transfer_busy=lambda: False, _menu_active=lambda: False, _roll_conflict=lambda: False,
+                    _is_paired=lambda: True, _end_transport=MagicMock(), _atomic_symlink=MagicMock(),
+                    ready_to_scan=True, show_screen=MagicMock(), sync_usb_resources=MagicMock()), \
+                    patch.object(pi.subprocess, "run", side_effect=restart):
+                expected = {"restart": pi.TargetOutcome.FAILED, "shutdown": pi.TargetOutcome.BUSY}
+                self.assertIs(pi.switch_lsyncd_config(1), expected.get(failure, pi.TargetOutcome.WAITING))
+                self.assertIsNone(pi.storage_location)
+                self.assertEqual(state.requested_target, route)
+                self.assertTrue(state.target_failed)
+                self.assertFalse(pi.ethernet_sync_ready)
+                self.assertFalse(state._claim_storage(pi.Command.SCAN_REJECTED))
+                pi.sync_usb_resources.assert_not_called()

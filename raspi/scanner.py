@@ -598,6 +598,7 @@ class State:
         self.manual_pot = None
         self.disk_wait = None
         self.last_progress = None
+        self.requested_target = None
         self.target_failed = False
         self.target_probe = None
         self.retry_target_at = 0
@@ -3551,6 +3552,13 @@ def showReadyToScan(arg_bytes=None):
         else:
             last_status_screen = "ready-to-scan"
 
+class TargetOutcome(enum.Enum):
+    BUSY = enum.auto()
+    WAITING = enum.auto()
+    FAILED = enum.auto()
+    ACTIVE = enum.auto()
+
+
 class _TargetProbe(threading.Thread):
     """Probe only. The controller loop owns target changes and service restarts."""
     def __init__(self, target):
@@ -3566,38 +3574,42 @@ class _TargetProbe(threading.Thread):
 
 
 def _poll_target(now):
-    if state.scanning or sleep_mode or shutting_down or (state.continue_dir and state.recovering) or _transfer_busy() or _menu_active():
-        return
+    if (state.scanning or sleep_mode or shutting_down or (state.continue_dir and state.recovering)
+            or _transfer_busy() or _menu_active()):
+        return TargetOutcome.BUSY
     route = _selected_route()
     probe = state.target_probe
     if probe:
         if probe.is_alive():
-            return
+            return TargetOutcome.WAITING
         state.target_probe = None
         if probe.target == route and probe.available:
-            switch_lsyncd_config(route)
-            return
+            return switch_lsyncd_config(route)
     if route == storage_location and not state.target_failed:
-        if not route or _usb_checked():
-            return
-    if now < state.retry_target_at and route == storage_location:
-        return
+        if (route and _usb_checked()) or (not route and _is_paired()):
+            return TargetOutcome.ACTIVE
+    if now < state.retry_target_at and route == state.requested_target and state.target_failed:
+        return TargetOutcome.WAITING
     state.retry_target_at = now + 3
     _await_target(route)
     if route or _is_paired():
         state.target_probe = _TargetProbe(route)
         state.target_probe.start()
+    return TargetOutcome.WAITING
 
 
 def _await_target(route):
-    global storage_location, ethernet_sync_ready
-    storage_location = route
+    global storage_location, ethernet_sync_ready, ready_to_scan
+    state.requested_target = route
+    storage_location = None
+    ready_to_scan = False
     ethernet_sync_ready = False
     state.target_failed = True
     screen = "no-drive-connected" if route else (
         "storage-error" if _is_paired() else "no-host-computer-paired-yet")
     if current_screen != screen and not _menu_active():
         show_screen(screen)
+    return TargetOutcome.WAITING
 
 
 def _roll_conflict():
@@ -3721,7 +3733,10 @@ def show_ready_to_scan():
         return
     if state.target_failed:
         ready_to_scan = False
-        _await_target(storage_location)
+        if state.draining:
+            show_screen("waiting-for-files-to-sync")
+        else:
+            _await_target(_selected_route())
         return
     ready_to_scan = True
     if storage_location == 1:
@@ -4718,40 +4733,54 @@ def _probe_remote_path(user_and_host: str, scan_destination: str):
     )
 
 
-def switch_lsyncd_config(storage_location_param: int) -> None:
+def switch_lsyncd_config(route: int) -> TargetOutcome:
+    global ready_to_scan
     with _target_lock:
         if state.scanning or sleep_mode or shutting_down or _transfer_busy():
-            return
-        _switch_lsyncd_config(storage_location_param)
+            return TargetOutcome.BUSY
+        outcome = _switch_lsyncd_config(route)
+    if outcome is TargetOutcome.FAILED:
+        ready_to_scan = False
+        show_screen("storage-error")
+    elif outcome is TargetOutcome.ACTIVE:
+        if not shutting_down and not _menu_active():
+            show_ready_to_scan()
+        if route:
+            # The USB helper pins the mount by descriptor during the copy.
+            sync_usb_resources(_is_paired(), force=True)
+        else:
+            threading.Thread(target=sync_host_resources, args=(_read_user_and_host(), _read_scan_destination()),
+                             daemon=True).start()
+    return outcome
 
 
 def _switch_lsyncd_config(route):
     global storage_location, ethernet_sync_ready
-    storage_location = route
+    state.requested_target = route
+    storage_location = None
     ethernet_sync_ready = False
     _clear_usb_speed_warning()
     state.target_failed = True
     target_conf = LSYNCD_CONF_LOCAL if route else LSYNCD_CONF_NET
     if (route and not _usb_checked()) or (not route and not _is_paired()):
-        _await_target(route)
-        return
+        return _await_target(route)
     try:
         _atomic_symlink(target_conf, LSYNCD_ACTIVE_CONF)
         subprocess.run(["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"],
                        timeout=10, check=True)
     except (OSError, subprocess.SubprocessError):
         logging.exception("Cannot switch scan target")
-        show_screen("storage-error")
-        return
+        return TargetOutcome.FAILED
+    # The physical switch or media may have changed during the restart.
+    if shutting_down or sleep_mode:
+        return TargetOutcome.BUSY
+    selected = _selected_route()
+    if selected != route or (route and not _usb_checked()) or (not route and not _is_paired()):
+        return _await_target(selected)
+    storage_location = route
     state.target_failed = False
     ethernet_sync_ready = not route
-    if route:
-        sync_usb_resources(_is_paired(), force=True)
-    else:
-        threading.Thread(target=sync_host_resources, args=(_read_user_and_host(), _read_scan_destination()),
-                         daemon=True).start()
-    if not shutting_down and not _menu_active():
-        show_ready_to_scan()
+    return TargetOutcome.ACTIVE
 
 
 def get_available_disk_space():
@@ -5497,7 +5526,7 @@ def _apply_preferences():
 
 
 def setup():
-    global arduino, arduino_i2c_address, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
+    global arduino, arduino_i2c_address, state, camera, preview_size, overlay_ready, overlay_supported, overlay_retry_count, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
     _claim_instance()
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
     
@@ -5570,16 +5599,8 @@ def setup():
     state.preferences_loaded = True
     time.sleep(0.1)
 
-    target_value = TARGET_OPTIONS[target_stored_idx][1]
-    if target_value == 2:
-        # GPIO5 mode - read from GPIO
-        storage_location = GPIO.input(5)
-        logging.info(f"GPIO 5 state (1=HDD/local, 0=Net/remote): {storage_location}")
-    else:
-        # Manual mode - use stored value
-        storage_location = target_value
-        logging.info(f"Manual target mode: storage_location={storage_location} (ignoring GPIO5)")
-    
+    state.requested_target = _selected_route()
+    logging.info("Requested scan target (1=USB, 0=Ethernet): %s", state.requested_target)
 
     # GPIO 26 (BCM) input. Sleep/wake button (momentary, active low).
     GPIO.setup(26, GPIO.IN, pull_up_down=GPIO.PUD_OFF)
@@ -5625,7 +5646,7 @@ def setup():
         state.target_failed = True
         _poll_target(time.monotonic())
 
-    if storage_location != 1:
+    if state.requested_target != 1:
         sync_usb_resources(_is_paired())
     # Seed pairing file mtimes so the first loop() check doesn't trigger a spurious backup
     for path in EEPROM_WATCH_FILES:
@@ -5639,7 +5660,7 @@ def setup():
     # USB and GPIO5-pointing-to-USB targets don't need a paired host to be ready.
     if state.draining:
         show_screen("waiting-for-files-to-sync")
-    elif storage_location != 0 or _is_paired():
+    elif state.requested_target != 0 or _is_paired():
         show_ready_to_scan()
     else:
         show_screen("no-host-computer-paired-yet")
