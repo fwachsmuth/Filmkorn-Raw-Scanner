@@ -122,7 +122,7 @@ If the folder or a frame conflicts, the scanner stops and keeps pending frames i
 | `filmkorn-otp-<session>` | transient | Accepts a pairing request over Ethernet for up to two minutes |
 | `filmkorn-wifi@<session>` | oneshot | Runs Wi-Fi setup and restores wlan0 after cancellation or failure |
 | `usb-mount-largest@` | oneshot | Udev-triggered: mounts the largest partition of a plugged-in USB drive to `/mnt/usb` |
-| `usb-umount@` | oneshot | Udev-triggered: unmounts and syncs the USB drive on removal |
+| `usb-umount@` | oneshot | Compatibility unit for older installations. Current udev rules use `usb-mount-largest@` and its `ExecStop` on removal. |
 
 ### Updates and manual service installation
 

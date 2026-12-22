@@ -84,7 +84,7 @@ class Capture(unittest.TestCase):
             last_status_screen=None, ready_to_scan=False, ready_screen_polling=True,
             RAW_DIRS_PATH=str(queue) + "/", _selected_route=lambda: scanner.storage_location,
             last_shutter_value=None, last_fps_label=None,
-            preview_zoom=0, raw_preview=None, current_screen=None, ssh_subprocess=None,
+            preview_zoom=0, raw_preview=None, current_screen=None,
             awb_stored_idx=scanner.AWB_ON, awb_selected=0, awb_mode=False,
             AWB_FILE=str(self.path.parent / ".awb_mode"),
             EXPOSURE_LOCK_FILE=str(self.path.parent / ".exposure_lock"),

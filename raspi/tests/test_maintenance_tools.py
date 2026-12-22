@@ -127,3 +127,16 @@ class MaintenanceTools(unittest.TestCase):
         self.assertEqual(len(git("diff", "--name-only", "HEAD~", "HEAD").splitlines()), 2)
         self.assertEqual(publish().returncode, 0)
         self.assertNotIn("sudo", self.log.read_text())
+
+    def test_removal_follows_the_mounted_device(self):
+        units = ROOT / "raspi/systemd"
+        install = (units / "install_services.sh").read_text()
+        rule = "99-usb-mount-largest.rules"
+        self.assertIn(rule, install)
+        self.assertIn("usb-mount-largest@%k.service", (units / rule).read_text())
+        self.assertIn("usb-mount-largest@.service", install)
+        unit = (units / "usb-mount-largest@.service").read_text()
+        self.assertIn("BindsTo=dev-%i.device", unit)
+        self.assertIn("ExecStop=/usr/local/sbin/mount-largest-usb.sh %I remove", unit)
+        self.assertIn("/usr/local/sbin/mount-largest-usb.sh", install)
+        self.assertIn('== remove', (ROOT / 'raspi/scanner-helpers/mount-largest-usb.sh').read_text())

@@ -52,7 +52,7 @@ display = monitor.Monitor()
 
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.append(os.path.join(repo_root, "host-computer", "dng-tool", "tools"))
-import filmkorn_dng_normalize as dng
+import filmkorn_dng_profile as dng
 
 # basic configuration variables
 RAW_DIRS_PATH = "/mnt/ramdisk/" # This is where the camera saves to. Has to end with a slash
@@ -2168,13 +2168,9 @@ def _save_wifi_network(ssid: str):
     networks.insert(0, {"ssid": ssid, "timestamp": int(time.time())})
     # Keep only the last 5
     networks = networks[:5]
-    try:
-        with open(WIFI_NETWORKS_FILE, "w") as f:
-            json.dump({"networks": networks}, f)
-        logging.info("wifi: saved network %s", ssid)
-        _eeprom_backup_all()
-    except IOError as e:
-        logging.error("wifi: failed to save network: %s", e)
+    if _save_preference(WIFI_NETWORKS_FILE, json.dumps({"networks": networks}, ensure_ascii=False)):
+        _eeprom_pairing_mtimes[WIFI_NETWORKS_FILE] = os.path.getmtime(WIFI_NETWORKS_FILE)
+
 
 def _show_wifi_menu():
     """Display the WiFi setup menu with configured networks."""
@@ -3778,9 +3774,6 @@ def camera_start():
     camera.start()
     camera_running = True
 
-def camera_stop():
-    return
-
 def _cancel_flat():
     if state.flat_capture is not None:
         state.flat_capture = None
@@ -4323,20 +4316,6 @@ def _eeprom_wipe() -> bool:
     logging.info("EEPROM backup: wiped")
     return True
 
-
-def poll_ssh_subprocess():
-    global ssh_subprocess
-
-    if ssh_subprocess is not None and ssh_subprocess.poll():
-        # Command is done; check if the command was successful
-        if ssh_subprocess.returncode == 0:
-            print('Remote script exited successfully.')
-        else:
-            print(f'Error executing remote script. Return code: {ssh_subprocess.returncode}')
-            print('Output:', ssh_subprocess.stdout.read().decode())
-            print('Error:', ssh_subprocess.stderr.read().decode())
-
-        ssh_subprocess = None
 
 def _request_shutdown(_signum=None, _frame=None):
     global shutting_down, shutdown_requested_at
@@ -5407,7 +5386,7 @@ def _apply_preferences():
 
 
 def setup():
-    global arduino, arduino_i2c_address, ssh_subprocess, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
+    global arduino, arduino_i2c_address, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
     _claim_instance()
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
     
@@ -5560,7 +5539,6 @@ def setup():
         show_screen("no-host-computer-paired-yet")
     # The first main-loop iteration verifies configuration after CLI recovery options.
     state.needs_setup = True
-    ssh_subprocess = None
 
 def _check_pairing_file_mtimes() -> None:
     """Detect externally-written pairing files and trigger EEPROM backup when they change."""
@@ -5608,7 +5586,6 @@ def loop():
         return
     _poll_access(time.monotonic())
     _check_pairing_file_mtimes()
-    poll_ssh_subprocess()
 
     received = ask_arduino()  # This tells us what to do next. See Command enum.
     if state.exposure_notice_until and time.monotonic() >= state.exposure_notice_until:
