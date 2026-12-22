@@ -23,6 +23,10 @@ archive_files() {
     "$app"/{.locale,.mcu_hex_hash,.motor_calibration,.board_revision}
     "$app"/{scanner.log,.capture_latency,.exposure_lock*,.awb_mode,.filmend_mode,.scan_target_mode}
     ./home/pi/.config/filmkorn ./root/.config/filmkorn
+    # Pairing transactions and ownership belong to the source controller,
+    # even on a private image that keeps the operator's SSH keys.
+    './home/pi/.ssh/filmkorn_owner.json*' './home/pi/.ssh/filmkorn_transaction.json*'
+    './home/pi/.ssh/filmkorn_quarantine*'
   )
   if [[ "$keep_ssh" != true ]]; then
     excluded+=(./home/pi/.ssh ./root/.ssh)
@@ -39,6 +43,37 @@ archive_files() {
     "${excluded[@]/#/--exclude=}" -I 'gzip -1' -cf - . ./boot/firmware
 }
 
+# Files copied by raspi/systemd/install_services.sh. First boot installs none
+# of these, so a clean checkout alone cannot confirm the image is usable.
+service_files() {
+  local name
+  for name in filmkorn-{scanner,ramdisk,lsyncd,sleep,wake,otp-schedule,wifi@} usb-{mount-largest,umount}@; do
+    echo "644 systemd/$name.service etc/systemd/system/$name.service"
+  done
+  for name in filmkorn-{otp,pairing}; do
+    echo "644 systemd/$name.conf etc/systemd/system/ssh.service.d/$name.conf"
+  done
+  for name in mount-largest-usb filmkorn-{otp-revoke,otp-schedule,sleep,wake}; do
+    echo "755 scanner-helpers/$name.sh usr/local/sbin/$name.sh"
+  done
+  echo '755 scanner-helpers/filmkorn_otp.py usr/local/sbin/filmkorn-otp'
+  echo '755 scanner-helpers/create_ramdisk.sh usr/local/sbin/filmkorn-create-ramdisk.sh'
+  echo '644 systemd/99-usb-mount-largest.rules etc/udev/rules.d/99-usb-mount-largest.rules'
+  echo '644 systemd/50-filmkorn-network-manager.rules etc/polkit-1/rules.d/50-filmkorn-network-manager.rules'
+}
+
+verify_services() {
+  local app=home/pi/Filmkorn-Raw-Scanner/raspi mode source installed
+  while read -r mode source installed; do
+    if [[ ! -f "$installed" || -L "$installed" ||
+          "$(stat -c '%u:%g:%a' "$installed")" != "0:0:$mode" ]] ||
+       ! cmp -s "$app/$source" "$installed"; then
+      echo "Check /$installed. Run raspi/systemd/install_services.sh on the scanner before imaging." >&2
+      return 1
+    fi
+  done < <(service_files)
+}
+
 source_identity() {
   local repo=/home/pi/Filmkorn-Raw-Scanner revision changes digest
   revision=$(sudo -u pi git -C "$repo" rev-parse --verify HEAD) || return 1
@@ -47,6 +82,7 @@ source_identity() {
     echo "The scanner checkout has local changes. Commit or remove them before imaging." >&2
     return 1
   fi
+  verify_services || return 1
   digest=$(sha256sum "$repo/scan-controller/build/arduino.avr.pro/scan-controller.ino.with_bootloader.hex") || return 1
   printf '%s %s\n' "$revision" "${digest%% *}"
 }

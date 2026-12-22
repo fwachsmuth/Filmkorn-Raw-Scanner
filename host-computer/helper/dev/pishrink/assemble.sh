@@ -28,6 +28,8 @@ boot=boot/firmware
 test -s "$boot/cmdline.txt"
 test -s "$boot/config.txt"
 test -s "$app/scanner.py"
+source /usr/local/bin/capture.sh
+verify_services
 if [[ -n "${1:-}" ]]; then
   hex=home/pi/Filmkorn-Raw-Scanner/scan-controller/build/arduino.avr.pro/scan-controller.ino.with_bootloader.hex
   [[ "$(sha256sum "$hex")" == "$1  $hex" ]] || { echo "Controller HEX changed during capture." >&2; exit 1; }
@@ -37,6 +39,8 @@ fi
 find . \( -name 'system-connections*' -o -name '*.nmconnection*' -o \
           -name '.wifi_networks*' -o -path './etc/wpa_supplicant/*.conf*' -o \
           -path '*/.config/filmkorn' -o -name '.exposure_lock*' -o \
+          -path './home/pi/.ssh/filmkorn_owner.json*' -o -path './home/pi/.ssh/filmkorn_transaction.json*' -o \
+          -path './home/pi/.ssh/filmkorn_quarantine*' -o -path './var/lib/filmkorn/*' -o \
           -name 'filmkorn-password.conf*' -o -name 'otp_expires_at*' -o \
           -path './etc/shadow-*' -o -path './etc/gshadow-*' -o -name 'machine-id' -o \
           -name 'imaging-*.tgz' -o -path './etc/.git' \) -print -quit > /unexpected

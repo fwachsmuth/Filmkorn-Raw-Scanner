@@ -11,4 +11,5 @@ COPY pishrink.sh /usr/local/bin/pishrink
 RUN chmod +x /usr/local/bin/pishrink
 ENTRYPOINT [ "/usr/local/bin/pishrink" ]
 
+COPY capture.sh /usr/local/bin/capture.sh
 COPY assemble.sh /usr/local/bin/assemble.sh

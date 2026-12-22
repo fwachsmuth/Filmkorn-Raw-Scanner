@@ -22,6 +22,14 @@ echo 'host-name=filmkorn-scanner-0123456789abcdef' > etc/avahi/avahi-daemon.conf
 echo 'id=0123456789abcdef' > etc/avahi/services/filmkorn.service
 mkdir -p home/pi/.config/filmkorn/tmp "$profiles" etc/.git/objects etc/ssh home/pi/.ssh root var/lib/filmkorn-imaging var/lib/NetworkManager \
   "$app"/{scanner-helpers,systemd} etc/wpa_supplicant usr/share/dbus-1/system.d
+private_state=(
+  home/pi/.ssh/filmkorn_{owner.json,transaction.json,quarantine}
+  var/lib/filmkorn/controller/pending.eep var/lib/filmkorn/update/status.json
+)
+mkdir -p var/lib/filmkorn/{controller,update}
+for path in "${private_state[@]}"; do
+  echo 'private-controller-data' > "$path"
+done
 for file in "$profiles/Home Wi-Fi.nmconnection" "$profiles/.hidden" "$profiles/legacy" \
   "$app/.wifi_networks" 'etc/.git/objects/history' var/lib/filmkorn-imaging/imaging-config.tgz \
   etc/wpa_supplicant/wpa_supplicant.conf boot/firmware/wpa_supplicant.conf; do
@@ -37,6 +45,21 @@ for file in "$app"/{scanner.py,scanner-helpers/filmkorn-firstboot.sh,systemd/fil
   boot/firmware/{cmdline.txt,config.txt} usr/share/dbus-1/system.d/wpa_supplicant.conf; do
   echo 'expected-test-file' > "$file"
 done
+while read -r mode src dest; do
+  echo "fixture $src" > "$app/$src"
+  install -Dm "$mode" "$app/$src" "$dest"
+done < <(service_files)
+verify_services
+otp=usr/local/sbin/filmkorn-otp
+mv "$otp" /missing
+if verify_services 2>/error; then exit 1; fi
+grep -q "$otp" /error
+mv /missing "$otp"
+chmod 644 "$otp"
+if verify_services 2>/error; then exit 1; fi
+grep -q "$otp" /error
+chmod 755 "$otp"
+verify_services
 truncate -s 194M /disk
 parted -s /disk mklabel msdos mkpart primary fat32 1MiB 65MiB mkpart primary ext4 65MiB 193MiB
 header() {
@@ -45,11 +68,19 @@ header() {
 }
 archive_files true true true | tar -xzO > /retained
 grep -aq private-test-data /retained
-if grep -aEq 'synthetic-test-secret' /retained; then exit 1; fi
+if grep -aEq 'synthetic-test-secret|private-controller-data' /retained; then exit 1; fi
+# A stale unit in the archive must also fail the independent check inside Docker.
+scanner=etc/systemd/system/filmkorn-scanner.service
+echo 'Type=simple' > "$scanner"
+if { header; archive_files false false false; } | bash /usr/local/bin/assemble.sh > /rejected 2>/error; then exit 1; fi
+grep -q "$scanner" /error
+[[ ! -s /rejected ]]
+mv /tree /stale
+cp "$app/systemd/filmkorn-scanner.service" "$scanner"
 { header; archive_files false false false; } | bash /usr/local/bin/assemble.sh | gzip -dc > /result
 [[ $(stat -c%s /result) == $((193 * 1024 * 1024)) ]]
 cmp -n 512 /result /disk
-if grep -aEq 'private-test-data|private-scanner-data|synthetic-test-secret|[=-]0123456789abcdef' /result; then exit 1; fi
+if grep -aEq 'private-test-data|private-scanner-data|private-controller-data|synthetic-test-secret|[=-]0123456789abcdef' /result; then exit 1; fi
 mtype -i /result@@1M ::cmdline.txt | grep -q expected-test-file
 dd if=/result of=/rootfs bs=1M skip=65 status=none
 debugfs -R "cat /etc/shadow" /rootfs | grep -q '^pi:!:19700:'
@@ -63,7 +94,7 @@ mv /tree /checked
 if { header; tar -czf - .; } | bash /usr/local/bin/assemble.sh > /rejected 2>/error; then exit 1; fi
 grep -q 'Found private network' /error
 [[ ! -s /rejected ]]
-for path in home/pi/.config/filmkorn/remote.key "$app/.exposure_lock" etc/shadow- etc/machine-id \
+for path in "${private_state[@]}" home/pi/.config/filmkorn/remote.key "$app/.exposure_lock" etc/shadow- etc/machine-id \
     var/lib/dbus/machine-id var/lib/filmkorn/otp_expires_at etc/ssh/sshd_config.d/filmkorn-password.conf; do
   mv /tree "/unfiltered-${path//\//-}"
   mkdir -p "/injection/$(dirname "$path")"
