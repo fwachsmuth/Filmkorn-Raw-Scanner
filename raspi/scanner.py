@@ -590,6 +590,7 @@ class State:
         self.recovering = False
         self.token = None
         self.needs_setup = False
+        self.startup_confirmed = False
         self.panel = None
         self.displayed_panel = None
         self.setup_request = None
@@ -2526,6 +2527,9 @@ def _unpair_confirm(_args=None):
     global unpair_in_progress
     if not unpair_mode:
         return
+    if current_screen != "unpair_confirm":
+        _enter_unpair_mode()
+        return
     if unpair_confirmation_selected == 0:
         _unpair_cancel()
         return
@@ -2934,6 +2938,11 @@ def _poll_overlay():
 
 def _apply_overlay_if_ready():
     global pending_overlay
+    if pending_overlay is None and menu_mode:
+        # The same page and row may now mean Yes instead of No.
+        state.displayed_panel = state.overlay_retry = None
+        display.controls.suspend()
+        return
     if pending_overlay is None or shutting_down or sleep_mode or no_camera:
         return
     overlay, pending_overlay = pending_overlay, None
@@ -4612,8 +4621,12 @@ def _ensure_controller_firmware():
         else:
             result.check_returncode()
         sleep(2)  # The programmer resets the controller even on a read.
-        if _read_transport_status() is None or _read_panel_status() is None:
-            raise RuntimeError("The controller did not confirm the transport and panel protocols")
+        for attempt in range(3):
+            if attempt:
+                sleep(.1)
+            if _read_transport_status() is not None and _read_panel_status() is not None:
+                return
+        raise RuntimeError("The controller did not confirm the transport and panel protocols")
     finally:
         mcu_flash_in_progress = False
 
@@ -5668,6 +5681,10 @@ def loop():
     _poll_overlay()
     _poll_controller()
     _ack_panel()
+    if (not state.startup_confirmed and not state.needs_setup and not shutting_down
+            and state.panel and state.setup_request is None and (no_camera or not state.panel.event)):
+        _notify_ready()
+        state.startup_confirmed = True
 
 
 def _poll_controller():
@@ -5682,8 +5699,6 @@ def _poll_controller():
         return
     if state.needs_setup:
         _configure_controller()
-        if not state.needs_setup:
-            _notify_ready()
         return
     _poll_access(time.monotonic())
     _check_pairing_file_mtimes()

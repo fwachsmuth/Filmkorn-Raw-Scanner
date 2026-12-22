@@ -946,8 +946,11 @@ void handleMenuSystem() {
     // Drop keys sampled across a display change. A second arrow may
     // replace a pending main-menu arrow because the row is absolute.
     if (!armed || revision != panelRevision || menuState == MENU_IDLE) return;
-    if (panelEvent && !((panelEvent == CMD_MENU_PREV || panelEvent == CMD_MENU_NEXT) &&
-                        (currentButton == REV1 || currentButton == FWD1))) return;
+    // Stop can leave a submenu even if its new selection never reached HDMI.
+    // Preserve a completed calibration until the Pi has saved its result.
+    if (panelEvent && !(currentButton == STOP && panelEvent != CMD_MOTOR_CALIB_RESULT) &&
+        !((panelEvent == CMD_MENU_PREV || panelEvent == CMD_MENU_NEXT) &&
+          (currentButton == REV1 || currentButton == FWD1))) return;
     Command action = menuAction(currentButton);
     if (!action) return;
     ++panelRevision;

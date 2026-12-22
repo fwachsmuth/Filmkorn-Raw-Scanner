@@ -294,6 +294,48 @@ class Buttons(ControllerFixture):
         self.remote("step")
         self.main(6)
 
+    def test_lost_confirmation_pixels_cannot_authorize_reset(self):
+        self.settings(9)
+        self.press("ok")
+        with patch.object(pi, "_reset_settings") as reset:
+            with patch.object(pi, "_build_menu_overlay", return_value=None):
+                self.press("down")
+            self.press("ok")
+            reset.assert_not_called()
+            self.assertFalse(pi.display.controls.ready)
+            self.press("stop")
+            self.idle()
+
+    def test_busy_notice_cannot_authorize_reset(self):
+        self.settings(9)
+        self.press("ok")
+        self.press("down")
+        with patch.object(pi, "_reset_settings") as reset:
+            with patch.object(pi, "_transfer_busy", return_value=True):
+                self.press("ok")
+            self.assertNotEqual(pi.current_screen, "unpair_confirm")
+            self.press("ok")
+            self.assertEqual(pi.current_screen, "unpair_confirm")
+            self.assertEqual(pi.unpair_confirmation_selected, 0)
+            reset.assert_not_called()
+
+    def test_service_waits_for_panel_ack_before_reporting_ready(self):
+        pi.state.startup_confirmed = False
+        pi.state.needs_setup = True
+        pi._reset_panel()
+        with patch.object(pi, "_notify_ready") as ready:
+            pi.loop()
+            ready.assert_not_called()
+            pi.loop()
+            ready.assert_not_called()
+            self.board.fault = "lost"
+            pi.loop()
+            ready.assert_not_called()
+            self.board.fault = None
+            pi.loop()
+            pi.loop()
+            ready.assert_called_once()
+
     def test_confirmed_reset_restarts_before_any_other_press(self):
         self.settings(9)
         with patch.object(pi, "_reset_settings") as reset, patch.object(pi, "_transfer_busy", return_value=False), \

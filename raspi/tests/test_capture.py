@@ -1069,7 +1069,7 @@ class Capture(unittest.TestCase):
             scanner._notify_ready.assert_not_called()
             scanner._configure_controller.side_effect = lambda: setattr(state, "needs_setup", False)
             self.assertTrue(service.step(2))
-            scanner._notify_ready.assert_called_once()
+            scanner._notify_ready.assert_not_called()
             poll(3, cmd.IDLE, 0, .1)
             poll(4, cmd.START_SCAN, 1, .01)
             poll(4.1, cmd.SHOOT_RAW, 1, .01)
