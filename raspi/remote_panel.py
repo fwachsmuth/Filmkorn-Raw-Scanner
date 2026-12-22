@@ -1,4 +1,4 @@
-"""Physical scanner display for the private remote link."""
+"""Private HDMI screens for remote access and Wi-Fi setup."""
 
 import json
 import logging
@@ -28,11 +28,14 @@ def _host():
 
 
 def _qr_image(key):
+    return _qr_code(f"http://{_host()}:{monitor.ADDRESS[1]}/#remote={key}")
+
+
+def _qr_code(text):
     # Project Nayuki's qrcodegen 1.8.0 is bundled for offline scanner updates.
     from vendor.qrcodegen import QrCode
 
-    url = f"http://{_host()}:{monitor.ADDRESS[1]}/#remote={key}"
-    code = QrCode.encode_text(url, QrCode.Ecc.MEDIUM)
+    code = QrCode.encode_text(text, QrCode.Ecc.MEDIUM)
     size = code.get_size()
     pixels = np.full((size + 8, size + 8), 255, dtype=np.uint8)
     for y in range(size):
@@ -49,6 +52,32 @@ def _font(size):
         return ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", size)
     except OSError:
         return ImageFont.load_default(size=size)
+
+
+def wifi_setup_overlay(name, password, translate):
+    """Render the scanner hotspot and its manual fallback for HDMI only."""
+    # The scanner generates the network name and password from letters, digits,
+    # spaces and hyphens, so neither field needs escaping in the Wi-Fi payload.
+    qr = _qr_code(f"WIFI:T:WPA;S:{name};P:{password};;")
+    image = Image.new("RGBA", (640, 480), "#0c111b")
+    draw = ImageDraw.Draw(image)
+    draw.text((320, 38), translate("wifi.portal-connect"), anchor="mm", font=_font(28), fill="white")
+    image.paste(qr, (175 - qr.width // 2, 233 - qr.height // 2))
+
+    def line(y, text, size, color="white"):
+        font = _font(size)
+        while size > 14 and draw.textlength(text, font=font) > 280:
+            size -= 1
+            font = _font(size)
+        draw.text((480, y), text, anchor="mm", font=font, fill=color)
+
+    line(142, name, 28)
+    line(211, translate("wifi.portal-password"), 19)
+    line(249, password, 27, "#ffce78")
+    line(333, "http://192.168.4.1", 22)
+    draw.line((20, 415, 620, 415), fill="#41689a")
+    draw.text((185, 445), translate("btn.back"), anchor="mm", font=_font(19), fill="white")
+    return np.array(image)
 
 
 class RemotePanel:
