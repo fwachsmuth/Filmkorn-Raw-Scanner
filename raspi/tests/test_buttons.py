@@ -46,9 +46,13 @@ class Board:
     def write_byte(self, address, register):
         self.write_i2c_block_data(address, register, [])
 
+    def film(self, present, samples=1):
+        for _ in range(samples):
+            self.transfer(0, -1, int(present))
+
     def key(self, name):
         a, b = {"up": (50, 0), "back": (140, 0), "down": (0, 310), "ok": (0, 140),
-                "stop": (0, 1023), "release": (0, 0)}[name]
+                "stop": (0, 1023), "lamp": (1023, 0), "release": (0, 0)}[name]
         self.transfer(0, a, b)
 
 
@@ -76,6 +80,7 @@ class Buttons(ControllerFixture):
                    default_scaler_crop=None, _transfer_busy=lambda: False, target_validation_failures=[],
                    RemotePanel=MagicMock(), _enter_pairing_mode=self.pairing)
         self.patch(pi.subprocess, run=MagicMock(return_value=MagicMock(returncode=0)))
+        pi.camera.camera_properties = {"ScalerCropMaximum": (0, 0, *pi.FULL_RESOLUTION)}
         pi.camera.capture_metadata.return_value.get_result.return_value = {"ScalerCrop": (0, 0, *pi.FULL_RESOLUTION)}
         self.private = np.full((480, 640, 4), 35, dtype=np.uint8)
         pi.RemotePanel.return_value.render.return_value = self.private
@@ -313,6 +318,32 @@ class Buttons(ControllerFixture):
         self.idle()
         self.assertIsNotNone(pi.shutter_speed)
         self.assertTrue(pi.display.controls.ready)
+
+    def test_forward_preview(self):
+        self.press("ok")
+        self.assertNotEqual(self.board.motor, 0)
+        self.assertEqual((pi.preview_zoom, pi.current_screen), (1, None))
+        self.press("lamp")
+        self.press("release")
+        self.assertEqual(pi.preview_zoom, 0)
+        self.assertNotEqual(self.board.motor, 0)
+        self.press("stop")
+        self.assertEqual(self.board.motor, 0)
+
+    def test_forward_threading(self):
+        self.board.film(False, 52)  # Let the 500 ms film-end debounce expire.
+        pi.loop()
+        self.assertTrue(pi.state.gate_empty)
+        self.press("ok")
+        self.assertEqual(pi.preview_zoom, 0)
+        self.board.film(True)
+        pi.loop()
+        self.assertEqual((pi.preview_zoom, pi.current_screen), (1, None))
+        pi.loop()
+        self.assertFalse(pi.state.gate_empty)
+        self.assertEqual((pi.preview_zoom, pi.current_screen), (1, None))
+        self.press("lamp")
+        self.assertEqual((pi.preview_zoom, pi.current_screen), (0, "ready-to-scan-net"))
 
     def test_menu_stop_brakes_wind(self):
         self.press("ok")

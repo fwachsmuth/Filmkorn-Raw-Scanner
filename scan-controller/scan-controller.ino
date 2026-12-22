@@ -247,6 +247,8 @@ bool filmEndArmed = false;
 int dummyread; // for throw-away ADC reads (avoids multiplex-carryover of S&H cap charges)
 
 volatile bool lampMode = false;
+bool lightOnFilm = false;
+volatile Command windLampCmd = CMD_NONE;
 volatile bool lampModeBeforeScan = false;  // saved on SCAN entry, restored on SCAN_REJECTED
 volatile bool isScanning = false;
 uint8_t scanExtraFrames = 0;  // frames to continue after film end detected
@@ -445,6 +447,7 @@ void openSettings() {
     menuSelected = 0;
     stopButtonPressed = false;
     prevButton = currentButton = NONE;
+    windLampCmd = CMD_NONE;
     nextPiCmd = CMD_NONE;
     ++panelRevision;
     panelEvent = CMD_MENU_ENTER;
@@ -692,12 +695,18 @@ void loop() {
         default:
           break;
         case ZOOM:
+          lightOnFilm = false;
+          windLampCmd = CMD_NONE;
           setZoomMode((zoomMode == Z10_1) ? Z1_1 : (ZoomMode)((uint8_t)zoomMode + 1));
           nextPiCmd = (Command)((uint8_t)CMD_Z1_1 + (uint8_t)zoomMode);
           break;
         case LIGHT:
+          lightOnFilm = false;
           setLampMode(!lampMode);
-          nextPiCmd = (Command)((uint8_t)CMD_LAMP_OFF + lampMode);
+          if (motorState == FWD || windLampCmd)
+            windLampCmd = lampMode ? CMD_LAMP_ON : CMD_LAMP_OFF;
+          else
+            nextPiCmd = lampMode ? CMD_LAMP_ON : CMD_LAMP_OFF;
           break;
         case LIGHT_HOLD:
           ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
@@ -740,7 +749,10 @@ void loop() {
           gateInterrupted = true;
           transportMoved = true;
           if (motorState == REV && !stopBriefly()) break;
-          if (motorState != FWD) resetFilmDetection();
+          if (motorState != FWD) {
+            resetFilmDetection();
+            lightOnFilm = !lampMode;
+          }
           motorState = FWD;
           Serial.print(F("Motor: >> at Speed "));
           Serial.println(fps18MotorPower);
@@ -753,6 +765,7 @@ void loop() {
             stopMotor();
             break;
           }
+          windLampCmd = CMD_NONE;
           lampModeBeforeScan = lampMode;
           resetFilmDetection();
           filmEjectAdvances = 0;  // cancel any pending eject
@@ -780,6 +793,13 @@ void loop() {
       readExposurePot();
       readFilmEndSensor(filmPresent);
     }
+  }
+
+  // Check again after the ramp. Film may arrive at any point during threading.
+  if (motorState == FWD && lightOnFilm && readFilmEndPin()) {
+    lightOnFilm = false;
+    setLampMode(true);
+    windLampCmd = CMD_LAMP_ON;
   }
 
   if (!isScanning && !singleStepInProgress && motorState != STOPPED) {
@@ -1383,6 +1403,7 @@ void i2cReceive(int howMany) {
       menuSelected = 0;
       panelEvent = CMD_NEEDS_SETUP;
       remotePending = 0;
+      windLampCmd = CMD_NONE;
       nextPiCmd = CMD_NONE;
       gateInterrupted = true;
       transportToken = token;
@@ -1589,6 +1610,12 @@ void i2cRequest() {
     return;
   }
   Command cmdToSend = nextPiCmd;
+  // Film and lamp can change in one pass. Keep the sensor report for the next poll.
+  if (windLampCmd && (cmdToSend == CMD_NONE || cmdToSend == CMD_SET_EXP ||
+                      cmdToSend == CMD_SHOW_READY_TO_SCAN || cmdToSend == CMD_SHOW_INSERT_FILM)) {
+    cmdToSend = windLampCmd;
+    windLampCmd = CMD_NONE;
+  }
   // Response layout is always 5 bytes: [cmd, b1, b2, b3, check]
   // where check = ~cmd.  Unused payload slots are zero-padded so that the
   // check byte is always at index 4.
@@ -1640,5 +1667,5 @@ void i2cRequest() {
   }
   Wire.write(response, 5);
 
-  nextPiCmd = CMD_NONE;
+  if (cmdToSend == nextPiCmd) nextPiCmd = CMD_NONE;
 }

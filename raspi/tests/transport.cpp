@@ -156,7 +156,8 @@ void paired() {
   while (std::scanf("%d", &n) == 1) {
     if (n == 0) {
       CHECK(std::scanf("%d%d", &a, &b) == 2);
-      panel(a,b);
+      if (a == -1) pins[FILM_END_PIN] = b;
+      else panel(a,b);
       panel();
     } else {
       Wire.index = 0;
@@ -253,14 +254,62 @@ int main(int argc, char **argv) {
     CHECK(!emptyGate() && emptyGate());
     filmEndSensorMode = FILMEND_NONE;
     CHECK(!emptyGate() && !emptyGate());
+  } else if (!std::strcmp(test, "wind-light")) {
+    positionForward();
+    CHECK(!lampMode);
+    panel(140);
+    CHECK(motorState == REV && !lampMode);
+    panel();
+    panel(0, 140);
+    CHECK(motorState == FWD && lampMode && pins[LAMP_PIN] && pins[FAN_PIN] && !emptyGate());
+    panel();
+    panel(1023);  // Manual off before the Pi polls.
+    CHECK(!lampMode && !pins[LAMP_PIN] && !pins[FAN_PIN]);
+    i2cRequest();
+    CHECK(Wire.data[0] == CMD_LAMP_OFF);
+    panel();
+    panel(0, 140);  // Already winding.
+    filmFor(false, 600);
+    filmFor(true, 600);
+    CHECK(motorState == FWD && !lampMode);
+    panel(0, 1023);
+    braked();
+    panel();
+    panel(0, 140);
+    CHECK(lampMode && motorState == FWD);
+    i2cRequest();
+    CHECK(Wire.data[0] == CMD_LAMP_ON);
+    i2cRequest();
+    CHECK(Wire.data[0] == CMD_SHOW_READY_TO_SCAN);
+    panel(0, 1023);
+    braked();
+    panel();
+    panel(310);  // Keep the existing zoom on a new run.
+    panel();
+    panel(0, 140);
+    i2cRequest();
+    CHECK(Wire.data[0] == CMD_Z3_1);
+    i2cRequest();
+    CHECK(Wire.data[0] != CMD_LAMP_ON && zoomMode == Z3_1);
+  } else if (!std::strcmp(test, "wind-remote")) {
+    pins[FILM_END_PIN] = LOW;
+    filmAt = ticks + 25 * 64;
+    send({CMD_REMOTE_BUTTON, RUNFWD, uint8_t(~RUNFWD)});
+    panel();
+    CHECK(remoteRun && motorState == FWD && lampMode && !emptyGate());
+    delay(1000 * 64);  // No heartbeat or command poll.
+    panel();
+    braked();
+    i2cRequest();
+    CHECK(Wire.data[0] == CMD_LAMP_ON);
   } else if (!std::strcmp(test, "wind-scan")) {
-    for (bool forward : {true, false}) {
+    for (bool forward : {false, true}) {
       panel(forward ? 0 : 140, forward ? 140 : 0);
       CHECK(motorState == (forward ? FWD : REV));
       panel();
       panel(0, 50);
       braked();
-      CHECK(!isScanning && !lampMode && nextPiCmd != CMD_START_SCAN && !steps);
+      CHECK(!isScanning && lampMode == forward && nextPiCmd != CMD_START_SCAN && !steps);
       panel();
     }
     startScan();
@@ -438,6 +487,7 @@ int main(int argc, char **argv) {
       stopAt = ticks + 25 * 64;
       panel(0, 140);
       braked();
+      CHECK(!lampMode);
       delay(100 * 64);
       panel();
       braked();
@@ -487,10 +537,11 @@ int main(int argc, char **argv) {
     if (!std::strcmp(test, "inverted")) filmEndSensorMode = FILMEND_INVERTED;
     filmFor(false, 600);
     panel(0, 140);
+    CHECK(!lampMode);
     // Keep bouncing past the old 30-second timer.
     for (int i = 0; i < 10; ++i) {
       filmFor(true, 10000);  // 9.99 seconds between the first and last samples.
-      CHECK(!filmEndArmed);
+      CHECK(!filmEndArmed && lampMode);
       filmFor(false, 800);
       CHECK(motorState == FWD && pins[MOTOR_A_PIN] > 0);
     }
@@ -535,6 +586,7 @@ int main(int argc, char **argv) {
   } else if (!std::strcmp(test, "disabled")) {
     filmEndSensorMode = FILMEND_NONE;
     panel(0, 140);
+    CHECK(lampMode);
     filmFor(true, 10500);
     filmFor(false, 1000);
     CHECK(motorState == FWD);
