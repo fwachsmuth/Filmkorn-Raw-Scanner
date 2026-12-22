@@ -71,10 +71,12 @@ def wifi_setup_overlay(name, password, translate):
             font = _font(size)
         draw.text((480, y), text, anchor="mm", font=font, fill=color)
 
-    line(142, name, 28)
-    line(211, translate("wifi.portal-password"), 19)
-    line(249, password, 27, "#ffce78")
-    line(333, "http://192.168.4.1", 22)
+    line(111, name, 28)
+    line(161, translate("wifi.portal-password"), 19)
+    line(196, password, 27, "#ffce78")
+    draw.multiline_text((480, 284), translate("wifi.portal-hint"), anchor="mm", align="center",
+                        spacing=6, font=_font(19), fill="white")
+    line(367, "http://192.168.4.1", 22)
     draw.line((20, 415, 620, 415), fill="#41689a")
     draw.text((185, 445), translate("btn.back"), anchor="mm", font=_font(19), fill="white")
     return np.array(image)

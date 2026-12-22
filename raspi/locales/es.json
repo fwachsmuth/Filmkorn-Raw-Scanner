@@ -101,6 +101,7 @@
   "wifi.update-firmware": "Actualiza el firmware.",
   "wifi.portal-connect": "Conecta a la red WiFi:",
   "wifi.portal-password": "Contrase\u00f1a",
+  "wifi.portal-hint": "Espera unos segundos.\nSi la página no se abre,\nescribe esta dirección\nen el navegador.",
 
   "ethernet.title": "Ethernet requerido",
   "ethernet.line1": "No se puede escanear al host",

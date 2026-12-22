@@ -36,6 +36,21 @@ class WifiOverlay(unittest.TestCase):
                 for channel in range(3):
                     np.testing.assert_array_equal(qr[:, :, channel], expected)
 
+    def test_setup_hint_fits_between_password_and_address(self):
+        for path in (RASPI / "locales").glob("*.json"):
+            with self.subTest(locale=path.stem):
+                labels = json.loads(path.read_text())
+                credentials = ("Filmkorn 4F3A", "RW9KCTP73BFX")
+                image = remote_panel.wifi_setup_overlay(*credentials, labels.__getitem__)
+                labels["wifi.portal-hint"] = ""
+                blank = remote_panel.wifi_setup_overlay(*credentials, labels.__getitem__)
+                y, x = np.where(np.any(image != blank, axis=2))
+                self.assertGreater(len(x), 0)
+                self.assertGreaterEqual(x.min(), 330)
+                self.assertLess(x.max(), 630)
+                self.assertGreaterEqual(y.min(), 220)
+                self.assertLess(y.max(), 350)
+
     def test_new_password_changes_the_code_and_the_text(self):
         first, second = [remote_panel.wifi_setup_overlay("Filmkorn 4F3A", password, str)
                          for password in ("RW9KCTP73BFX", "W9ZMY6C8MRT3")]

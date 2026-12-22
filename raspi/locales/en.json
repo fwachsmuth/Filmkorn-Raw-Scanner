@@ -101,6 +101,7 @@
   "wifi.update-firmware": "Please update firmware.",
   "wifi.portal-connect": "Connect to WiFi network:",
   "wifi.portal-password": "Password",
+  "wifi.portal-hint": "Wait a few seconds.\nIf the page doesn’t open,\nenter this address\nin your browser.",
 
   "ethernet.title": "Ethernet Required",
   "ethernet.line1": "Cannot scan to Host Computer",

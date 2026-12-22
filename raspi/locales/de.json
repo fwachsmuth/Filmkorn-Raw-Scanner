@@ -101,6 +101,7 @@
   "wifi.update-firmware": "Bitte Firmware aktualisieren.",
   "wifi.portal-connect": "Mit WLAN-Netz verbinden:",
   "wifi.portal-password": "Passwort",
+  "wifi.portal-hint": "Ein paar Sekunden warten.\nÖffnet sich die Seite nicht,\ndiese Adresse\nim Browser eingeben.",
 
   "ethernet.title": "Ethernet benötigt",
   "ethernet.line1": "Kein Scan zum Host möglich",

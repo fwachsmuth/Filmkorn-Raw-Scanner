@@ -101,6 +101,7 @@
   "wifi.update-firmware": "Aggiornare il firmware.",
   "wifi.portal-connect": "Connettiti alla rete WiFi:",
   "wifi.portal-password": "Password",
+  "wifi.portal-hint": "Attendi qualche secondo.\nSe la pagina non si apre,\ndigita questo indirizzo\nnel browser.",
 
   "ethernet.title": "Ethernet richiesto",
   "ethernet.line1": "Impossibile scansionare",

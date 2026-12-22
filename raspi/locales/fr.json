@@ -101,6 +101,7 @@
   "wifi.update-firmware": "Mettre \u00e0 jour le firmware.",
   "wifi.portal-connect": "Connectez-vous au r\u00e9seau\u00a0:",
   "wifi.portal-password": "Mot de passe",
+  "wifi.portal-hint": "Attendez quelques secondes.\nSi la page ne s’ouvre pas,\nsaisissez cette adresse\ndans votre navigateur.",
 
   "ethernet.title": "Ethernet requis",
   "ethernet.line1": "Impossible de num\u00e9riser",
