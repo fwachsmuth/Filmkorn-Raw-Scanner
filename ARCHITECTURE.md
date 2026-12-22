@@ -32,6 +32,10 @@ The Pi checks controller firmware before restoring settings. It requests up to 2
 
 The Pi retries a failed chunk up to twice. If the backup still fails validation, it reads the whole image once more before giving up. It leaves the files and backup untouched if both reads fail.
 
+Command 150 writes a chunk with a CRC over the offset and data. The Pi checks the entire backup before and after setting the valid marker. If space runs short, the Pi keeps calibration and scanner settings first. Settings shows a warning if network history or host details did not fit.
+
+Factory reset clears the backup region, pairing, remote link, language, exposure lock, calibration and scanner preferences. It removes Wi-Fi profiles marked as scanner-owned. The Pi verifies the controller defaults before restarting. An interrupted reset resumes on the same board at startup.
+
 The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, `1` and `2` all load as On. Changing the setting saves `3` for Off or `2` for On. Older firmware falls back to Daylight when it reads `3`.
 
 ### Browser monitor and remote control
@@ -71,7 +75,7 @@ The PCB is built around an **ATmega328P** (Pretty much an Arduino Pro Mini at 3.
 - **Buttons and potentiometers** (analog pins A0–A3, A6) — navigation buttons, step/continuous speed knobs, exposure pot.
 - **Board revision detection** (A7) — voltage divider that identifies PCB revision at runtime.
 
-The firmware acts as an I2C slave. The Pi polls it; the controller queues one command at a time in `nextPiCmd` and returns it on the next `Wire.onRequest()` call.
+The Pi polls the controller over I2C. A `CMD_PANEL_EVENT` (83) tells the Pi to read `CMD_PANEL_STATUS` (147), which includes the session, revision, page, row and pending event. The controller retains the event until the Pi confirms the displayed page and row with `CMD_PANEL_ACK` (148). A new selection changes the revision, so a delayed acknowledgement cannot confirm it. Stop can interrupt a pending selection. The camera must be available to display controls and enable motion.
 
 For an empty-gate reference, the Pi also reads `CMD_TRANSPORT_STATUS` (142). Bit 7 of the flags confirms the gate stayed empty with the lamp on and the transport stopped since the previous status read. The controller remembers interruptions even if another command replaces the film notification. A missing or invalid reply cancels the measurement. Older firmware leaves this bit clear, so scans proceed without an automatic reference.
 
@@ -93,7 +97,7 @@ Each scanner sends scans to one Mac. A Mac can receive scans from several scanne
 
 For Wi-Fi setup, connect your phone to the WPA2 network shown on the scanner. Each session has a new network name and password. Open http://192.168.4.1 on that network and select your home Wi-Fi. The setup network closes when you submit your choice, press Back or reach the five-minute limit. Check the scanner display for the result. The scanner checks the new profile’s UUID on wlan0 before retiring a previous Filmkorn profile for the same network. Factory reset leaves older profiles without a Filmkorn ownership marker in place.
 
-Without a paired host, scans go to a USB drive mounted at `/mnt/usb`. The mount helper checks the unmounted filesystem without repairing it. If the check fails, inspect the drive on a computer. A second drive cannot replace the mounted drive. On removal the helper verifies which disk owns the mount.
+Choose USB to scan to a drive mounted at `/mnt/usb`. When the selected destination is unavailable, the Pi keeps checking it while Settings stays accessible. The Pi enables scanning only after the transfer service starts and the selected destination still matches. The mount helper checks the unmounted filesystem without repairing it. If the check fails, inspect the drive on a computer. A second drive cannot replace the mounted drive. On removal the helper verifies which disk owns the mount.
 
 ### Scan folders and retries
 
@@ -105,7 +109,7 @@ A new or resumed scan needs at least 64 MiB free on the destination. Each batch 
 
 lsyncd starts `scan_transfer.py` at startup and when the RAM disk changes. The worker sends closed frames in batches. `roll_receiver.py` runs locally for USB or travels with the SSH command to the Mac. It checks the ID, stages the files in the reserved folder and publishes each DNG with an exclusive rename. A retry can reuse a frame only if the bytes match. The Pi removes the source files after the receiver confirms the batch.
 
-If the folder or a frame conflicts, the scanner stops and keeps pending frames in RAM. Leave it powered on. Reconnect the original destination or move the conflicting file aside after inspecting both copies. The worker retries after two seconds, doubling the wait up to 30 seconds. The scanner shows the current target and pending file count while the queue drains. Wait for the final sync before starting another roll, changing targets or putting the scanner to sleep. Manual `--continue-at` requires one matching roll, the same resolution and the next frame number across RAM and the destination.
+If the folder or a frame conflicts, the scanner stops and keeps pending frames in RAM. Leave it powered on. Reconnect the original destination or move the conflicting file aside after inspecting both copies. The worker retries after two seconds, doubling the wait up to 30 seconds. The scanner shows the current target and pending file count while the queue drains. Wait for the final sync before starting another roll, changing targets or putting the scanner to sleep. Manual `--continue-at` requires one matching roll, the same resolution and the next frame number across RAM and the destination. After an interruption, check film position and press Start. The scanner rejects a pending shot from an earlier session.
 
 ---
 
@@ -131,7 +135,7 @@ The confirmation screen shows the tag and commit. Back cancels the five-second w
 
 The programmer reads the connected ATmega328P at each startup. Before a chip erase it saves EEPROM under `/var/lib/filmkorn/controller`, programs EESAVE if needed and reads back the fuse. A failed read or changed EEPROM stops startup. Keep `pending.eep` if recovery is needed.
 
-An update succeeds once the scanner confirms its controller settings and both scanner and transfer services stay up. On failure the installer restores the previous checkout, firmware and installed service files. If recovery fails, inspect `/var/lib/filmkorn/update/status.json` and the saved files alongside it before another update.
+The scanner reports readiness to systemd after the controller accepts the settings and acknowledges the initial display. With no camera it reports degraded operation and keeps motion disabled. The updater then checks that the scanner and transfer services stay up. On failure the installer restores the previous checkout, firmware and installed service files. If recovery fails, inspect `/var/lib/filmkorn/update/status.json` and the saved files alongside it before another update.
 
 Older updaters first run the new checks in `preflight.sh`, after checkout and before flashing. That hook checks for a stopped scanner, pending files and EEPROM protection. The older installer still controls rollback. The new installer refuses downgrades that lack the storage checks or cannot confirm startup.
 
