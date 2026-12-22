@@ -6,6 +6,7 @@ from typing import Optional
 import argparse
 import enum
 import errno
+import fcntl
 import io
 import math
 import subprocess
@@ -35,6 +36,8 @@ from usb_resources import sync_host_resources, sync_usb_resources
 import monitor
 from remote_panel import RemotePanel
 import ethernet
+import scanner_identity
+from pairing import manage
 import dng_packing
 
 display = monitor.Monitor()
@@ -544,6 +547,7 @@ class State:
         self.raw_count = 0
         self.continue_dir = False
         self.scanning = False
+        self.scan_lock = None
         self.frame_sequence = None
         self.remote_step_until = 0
         self.stop_requested = False
@@ -609,6 +613,17 @@ class State:
             _show_ethernet_warning()
             return
 
+        # Keep a pairing change from restarting the service during a scan.
+        try:
+            self.scan_lock = open(manage.LOCK, "a", opener=lambda path, flags:
+                                  os.open(path, flags | os.O_NOFOLLOW, 0o600))
+            fcntl.flock(self.scan_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as exc:
+            self._release_scan_lock()
+            logging.warning("Could not start a scan while checking pairing: %s", exc)
+            tell_arduino(Command.SCAN_REJECTED)
+            return
+
         if not self.continue_dir:
             self.raw_count = 1  # Reserve frame zero even when there is no reference.
         self.gate_empty = False
@@ -641,6 +656,11 @@ class State:
         sleep(1.0)  # allow lamp to reach full brightness
         say_ready()
 
+    def _release_scan_lock(self):
+        if self.scan_lock is not None:
+            self.scan_lock.close()
+            self.scan_lock = None
+
     def stop_scan(self, arg_bytes=None):
         global _scan_idle_since
         if arg_bytes is not None:
@@ -652,6 +672,7 @@ class State:
         self.reset_gate()
         self.continue_dir = False
         self.scanning = False
+        self._release_scan_lock()
         self.frame_sequence = None
         self.stop_requested = False
         _scan_idle_since = None
@@ -1283,10 +1304,11 @@ def _build_menu_overlay(lines, button_labels=None, scroll_offset=0, highlighted_
 def show_update_screen(lines, footer_left=None, footer_right=None, button_labels=None):
     global current_screen, pending_overlay, idle_since, overlay_ready
     overlay_key = "update:" + "|".join(lines) + f"|{footer_left}|{footer_right}|{button_labels}"
-    overlay = overlay_cache.get(overlay_key)
+    overlay = None if pairing_mode else overlay_cache.get(overlay_key)
     if overlay is None:
         overlay = _build_update_overlay(lines, footer_left=footer_left, footer_right=footer_right, button_labels=button_labels)
-        overlay_cache[overlay_key] = overlay
+        if not pairing_mode:
+            overlay_cache[overlay_key] = overlay
     current_screen = "update"
     idle_since = None
     pending_overlay = overlay
@@ -2513,7 +2535,7 @@ def _exit_pairing_mode_screen():
     pairing_mode = False
     if state.scanning:
         logging.info("pairing: forcing scan state to stopped")
-        state.scanning = False
+        state.stop_scan()
     pairing_exit_pending = True
     if not sleep_mode:
         show_ready_to_scan()
@@ -2529,7 +2551,7 @@ def _cancel_pairing_mode():
     pairing_exit_pending = True
     if state.scanning:
         logging.info("pairing: forcing scan state to stopped")
-        state.scanning = False
+        state.stop_scan()
     # If we came from menu, go back to menu; otherwise show ready screen
     if menu_mode:
         _show_menu_screen()
@@ -2547,13 +2569,24 @@ def _enter_pairing_mode():
         update_mode,
     )
     pairing_mode = True
+    try:
+        unit = scanner_identity.short_id()
+        fingerprint = subprocess.check_output(
+            ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub", "-E", "sha256"],
+            text=True, timeout=3).split()[1]
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        logging.exception("Cannot identify the scanner for pairing")
+        show_update_screen([_("pairing.failed"), _("pairing.ssh-error")], button_labels={2: _("btn.back")})
+        return
     code = f"{secrets.randbelow(1000000):06d}"
     expires_at = int(time.time()) + 120
     if not _enable_pairing_password(code, expires_at):
         show_update_screen([_("pairing.failed"), _("pairing.ssh-error")], button_labels={2: _("btn.back")})
         return
     logging.info("pairing: otp code generated")
-    show_update_screen([_("pairing.code-title"), code, _("pairing.code-hint")], button_labels={2: _("btn.back")})
+    show_update_screen([f"Filmkorn {unit}", _("pairing.code-title"), code,
+                        _("pairing.code-hint"), fingerprint[:17] + "…"],
+                       button_labels={2: _("btn.back")})
     threading.Timer(120.0, _exit_pairing_mode_screen).start()
 
 def _export_logs() -> str:
@@ -2661,37 +2694,18 @@ def _unpair_confirm(_args=None):
     unpair_mode = False
     unpair_confirmation_mode = False
     unpair_in_progress = True
-    if not _eeprom_wipe():
-        logging.error("Factory reset stopped because the EEPROM wipe could not be verified")
-        unpair_in_progress = False
-        _unpair_cancel()
-        return
     try:
-        monitor.change_control(display, False, factory_reset=True)
-    except OSError:
-        logging.exception("Factory reset stopped because remote access could not be revoked")
+        with manage.idle():
+            if not _eeprom_wipe():
+                raise ValueError("Could not verify the EEPROM wipe")
+            monitor.change_control(display, False, factory_reset=True)
+            manage.factory_reset()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        logging.exception("Factory reset stopped")
         unpair_in_progress = False
         _unpair_cancel()
         return
-    unpair_script = os.path.join(os.path.dirname(__file__), "pairing", "unpair-from-client.sh")
-    if not os.path.exists(unpair_script):
-        logging.error("unpair: script not found at %s", unpair_script)
-    else:
-        try:
-            result = subprocess.run(
-                ["sudo", unpair_script],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            logging.info("unpair: stdout: %s", result.stdout.strip())
-            if result.stderr.strip():
-                logging.warning("unpair: stderr: %s", result.stderr.strip())
-            if result.returncode != 0:
-                logging.error("unpair: script failed code=%s", result.returncode)
-        except Exception as exc:
-            logging.exception("unpair: failed to run script: %s", exc)
-    
+
     if state.locked_pot is not None:
         _return_to_manual([state.locked_pot & 255, state.locked_pot >> 8])
     # Delete all preference dotfiles
@@ -4172,7 +4186,10 @@ def _eeprom_restore_all() -> Optional[bytes]:
                 return None
         image, entries = result
         restored = 0
+        unpaired = os.path.exists(os.path.expanduser("~/.ssh/filmkorn_unpaired"))
         for file_id, file_path in EEPROM_BACKUP_FILES:
+            if unpaired and file_path in EEPROM_PAIRING_FILES:
+                continue
             if file_id == EEPROM_FILE_MOTOR_CALIB:
                 # A previous release could store 255 on the card or in EEPROM.
                 if os.path.isfile(file_path):
@@ -4663,7 +4680,7 @@ def _probe_remote_path(user_and_host: str, scan_destination: str):
         [
             "ssh", "-i", "/home/pi/.ssh/id_filmkorn-scanner_ed25519",
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-            *ethernet.SSH_OPTIONS, user_and_host, remote_cmd,
+            *manage.active_ssh_options(), user_and_host, remote_cmd,
         ],
         capture_output=True, text=True,
     )

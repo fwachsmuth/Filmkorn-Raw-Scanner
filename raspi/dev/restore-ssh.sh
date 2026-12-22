@@ -4,7 +4,5 @@ set -euo pipefail
 sudo ssh-keygen -A
 sudo systemctl restart ssh
 sudo systemctl status ssh --no-pager
-sudo passwd pi
-./../pairing/unpair-from-client.sh
-echo "Next: Run ./host-computer/helper/unpair.sh on your host computer to complete the unpairing."
-echo "Then: Run ./host-computer/install_remote_scanning.sh on your host computer to pair again."
+echo "If the scanner's SSH key changed, forget this scanner in the Mac app."
+echo "Select Start Pairing on the scanner and check its fingerprint before pairing again."

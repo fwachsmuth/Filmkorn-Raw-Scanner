@@ -10,6 +10,9 @@ source /scripts/capture.sh
 cd /fixture
 app=home/pi/Filmkorn-Raw-Scanner/raspi
 profiles=etc/NetworkManager/system-connections
+mkdir -p etc/avahi/services
+echo 'host-name=filmkorn-scanner-0123456789abcdef' > etc/avahi/avahi-daemon.conf
+echo 'id=0123456789abcdef' > etc/avahi/services/filmkorn.service
 mkdir -p home/pi/.config/filmkorn/tmp "$profiles" etc/.git/objects etc/ssh home/pi/.ssh root var/lib/filmkorn-imaging var/lib/NetworkManager \
   "$app"/{scanner-helpers,systemd} etc/wpa_supplicant usr/share/dbus-1/system.d
 for file in "$profiles/Home Wi-Fi.nmconnection" "$profiles/.hidden" "$profiles/legacy" \
@@ -39,7 +42,7 @@ if grep -aEq 'private-scanner-data|synthetic-test-secret' /retained; then exit 1
 { header; archive_files false false false; } | bash /usr/local/bin/assemble.sh | gzip -dc > /result
 [[ $(stat -c%s /result) == $((193 * 1024 * 1024)) ]]
 cmp -n 512 /result /disk
-if grep -aEq 'private-test-data|private-scanner-data|synthetic-test-secret' /result; then exit 1; fi
+if grep -aEq 'private-test-data|private-scanner-data|synthetic-test-secret|[=-]0123456789abcdef' /result; then exit 1; fi
 mtype -i /result@@1M ::cmdline.txt | grep -q expected-test-file
 dd if=/result of=/rootfs bs=1M skip=65 status=none
 debugfs -R "cat /$app/scanner.py" /rootfs | grep -q expected-test-file

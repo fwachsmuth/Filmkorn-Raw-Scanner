@@ -1,7 +1,9 @@
 """Exercise the controller's single-use read buffer without scanner hardware."""
 
+from contextlib import nullcontext
 from pathlib import Path
 import sys
+import os
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -253,11 +255,28 @@ class EEPROM(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.bus.write_byte.assert_not_called()
 
+    def test_unpair_marker_skips_stale_pairing_but_restores_other_settings(self):
+        target = self.path.parent / ".scan_destination"
+        files = [(scanner.EEPROM_FILE_SCAN_DESTINATION, str(target)), (5, str(self.path))]
+        with patch.dict(os.environ, HOME=str(self.path.parent)), \
+                patch.multiple(scanner, EEPROM_BACKUP_FILES=files, EEPROM_PAIRING_FILES=[str(target)]):
+            target.write_bytes(b"/old")
+            self.path.write_bytes(b"2")
+            scanner._eeprom_backup_all()
+            self.path.unlink()
+            target.unlink()
+            marker = self.path.parent / ".ssh/filmkorn_unpaired"
+            marker.parent.mkdir()
+            marker.touch()
+            scanner._eeprom_restore_all()
+            self.assertFalse(target.exists())
+            self.assertEqual(self.path.read_bytes(), b"2")
+
     def test_reset_stops_before_deleting_files_if_wipe_fails(self):
         self.bus.read_i2c_block_data.side_effect = [[0xc7]] * 3
         with patch.multiple(scanner, unpair_mode=True, unpair_confirmation_selected=1,
                             unpair_confirmation_mode=True, _unpair_cancel=MagicMock()), \
-                patch.object(scanner.subprocess, "run") as run, patch.object(scanner.os, "remove") as remove, \
+                patch.object(scanner.manage, "idle", nullcontext), patch.object(scanner.subprocess, "run") as run, patch.object(scanner.os, "remove") as remove, \
                 self.assertLogs(level="ERROR"):
             scanner._unpair_confirm()
             self.assertFalse(scanner.unpair_in_progress)

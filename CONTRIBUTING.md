@@ -10,13 +10,17 @@ Changes flow through Git — push from the host, pull on the Raspi. Arduino firm
 ## Recommended Editor: VS Code 
 
 It let's you edit python, shell scripts as well as C code easily and comfortable, and has a built-in terminal to control the raspi or watch its logs. For Raspi control,
-* `ssh pi@filmkorn-scanner.local` (after pairing to not need a password)
-* `cd Filmkorn-Scanner` to enter the repo
+* `ssh "pi@$FILMKORN_SCANNER_HOST"` after the setup below
+* `cd Filmkorn-Raw-Scanner` to enter the repo
 * use a 2nd terminal with `journalctl -u filmkorn-scanner.service -f` to keep the raspi service logs in view.
 
 ## Prerequisites
 
-Normal user pairing must have been completed first (run `host-computer/install_remote_scanning.sh`) so the host can reach `filmkorn-scanner.local` over SSH.
+Pair or import the scanner on the Mac first. Find its full hostname in `~/.ssh/config` and check the last six characters of the ID against the scanner display. Set the hostname in the terminal you use for the dev key or SD image scripts. Replace this example with your scanner's name.
+
+```bash
+export FILMKORN_SCANNER_HOST=filmkorn-scanner-0123456789abcdef.local
+```
 
 You also need a personal dev SSH key at `~/.ssh/id_filmkorn-scanner-dev_ed25519` on the host. This key is separate from the per-installation pairing key and is what authenticates you to GitHub from the Raspi. 
 

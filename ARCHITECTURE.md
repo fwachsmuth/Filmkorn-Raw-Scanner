@@ -47,7 +47,7 @@ For a separate read-only link until the next reboot, run these commands on the i
 ```sh
 openssl rand -hex 32 | sudo install -o pi -m 600 /dev/stdin /run/filmkorn-monitor.key
 sudo systemctl restart filmkorn-scanner
-echo "http://filmkorn-scanner.local:8777/#$(cat /run/filmkorn-monitor.key)"
+echo "http://filmkorn-scanner-$(python3 ~/Filmkorn-Raw-Scanner/raspi/scanner_identity.py).local:8777/#$(cat /run/filmkorn-monitor.key)"
 ```
 
 The browser layers the existing menus and badges over a 640 × 480 preview. Pairing codes stay on HDMI. While a viewer is connected, the Pi copies up to five previews per second during setup. During a scan it offers the preview from each saved film frame. Slow viewers skip to the latest frame. HTTP threads encode the images and reuse unchanged badges.
@@ -73,14 +73,14 @@ The firmware acts as an I2C slave. The Pi polls it; the controller queues one co
 
 ### Host Computer — Optional Storage (macOS)
 
-The host Mac is entirely optional. When paired over Ethernet:
+Each scanner sends scans to one Mac. A Mac can receive scans from several scanners at once. The Mac app only runs during setup and management.
 
-- When the scanner selects a valid host destination, it also sends **Filmkorn Tools** and **3D-printable Parts** there. This separate rsync checks file contents and leaves unrelated files alone.
-- Receives DNG files from the Raspi in real time via **lsyncd + rsync** (rsync 3.x, SSH over eth0 only).
-- The Pi advertises `filmkorn-scanner.local` on Ethernet. The Mac pairing helper accepts that name only on an active Ethernet port or a wired Internet Sharing bridge. It binds SSH to that interface. The Pi checks the incoming address and return route before installing the Mac’s key.
-- Wi-Fi stays available for the monitor. For a paired Mac, `ethernet.py` resolves the Mac’s `.local` name on eth0 and hands SSH an IPv4 socket bound to that interface. If the cable fails, transfers wait for Ethernet. The Pi uses the same connection method when checking the destination.
-- Source files on the RAM disk are deleted after a successful transfer (`--remove-source-files`), keeping RAM usage flat.
-- Hosts the **pairing scripts** (`host-computer/`) that establish SSH trust, configure file sync paths, and install the Remote Login prerequisite.
+- Avahi advertises `_filmkorn._tcp` on Ethernet. The Bonjour hostname is `filmkorn-scanner-<16-digit Pi serial>.local`. The app uses the full ID to distinguish devices and keeps the friendly name on the Mac. The scanner shows the last six digits and the start of its SSH fingerprint on HDMI.
+- The Mac requires matching service and IPv4 records on a directly routed Ethernet port or wired Internet Sharing bridge. It binds SSH to that interface. The Pi verifies the incoming address and return route. Wi-Fi stays available for the monitor.
+- `host-computer/helper/scanners.py` opens a locked registry in `~/Library/Application Support/Filmkorn Scanner`. The app and command-line helpers share it. Each scanner has a separate SSH identity and host key file under `~/.ssh/filmkorn-scanner/<id>`. Import checks the old host key, SSH login and both public keys before adopting the scanner's saved destination.
+- `raspi/pairing/manage.py` accepts JSON requests over SSH. A temporary Mac key can finish or cancel pairing for ten minutes. The scanner sends a test file over the cable and checks its contents before it commits the destination. If the reply is lost, the app keeps the pending entry for the next attempt. Destination changes reserve both folders until the scanner confirms which one it uses.
+- A scan holds a shared file lock until it stops. Pairing changes require exclusive access and an empty RAM disk. The original host and destination files still participate in controller backup. After unpairing, a marker prevents stale EEPROM data from restoring the old destination. A fresh SD image needs new SSH trust even when settings survive.
+- Each Pi runs its own lsyncd and rsync over SSH. `ethernet.py` resolves the Mac on eth0 and binds the SSH socket to that port. If the cable fails, transfers wait for Ethernet. rsync checks that the folder exists and removes each source file from RAM after successful transfer. A separate rsync updates **Filmkorn Tools** and **3D-printable Parts** without deleting unrelated files.
 
 Without a paired host, scans go to a USB drive mounted at `/mnt/usb`.
 

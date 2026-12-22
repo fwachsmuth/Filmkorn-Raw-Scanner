@@ -44,6 +44,11 @@ if [[ -s /unexpected || "$status" != 1 ]]; then
   exit 1
 fi
 install -d -m 700 etc/NetworkManager/system-connections
+# The destination Pi supplies its own Bonjour identity on first boot.
+rm -f etc/avahi/services/filmkorn.service etc/avahi/services/filmkorn.service.new
+if [[ -f etc/avahi/avahi-daemon.conf ]]; then
+  sed -Ei '/^host-name=filmkorn-scanner-[0-9a-f]{16}$/d' etc/avahi/avahi-daemon.conf
+fi
 install -Dm755 "$app/scanner-helpers/filmkorn-firstboot.sh" usr/local/sbin/filmkorn-firstboot.sh
 install -Dm644 "$app/systemd/filmkorn-firstboot.service" etc/systemd/system/filmkorn-firstboot.service
 mkdir -p etc/systemd/system/multi-user.target.wants

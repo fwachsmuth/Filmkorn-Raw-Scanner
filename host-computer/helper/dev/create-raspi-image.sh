@@ -33,10 +33,9 @@ manual_shrink_hint() {
   warn "pigz  -9 -k ${shrink_img}"
 }
 
-HOST="filmkorn-scanner.local"
+HOST="${FILMKORN_SCANNER_HOST:-}"
 USER="pi"
-# Accept a new host but keep the existing fingerprint when the key changes.
-SSH_OPTS=(-o ConnectTimeout=30 -o ServerAliveInterval=60 -o ServerAliveCountMax=6 -o StrictHostKeyChecking=accept-new)
+SSH_OPTS=(-o ConnectTimeout=30 -o ServerAliveInterval=60 -o ServerAliveCountMax=6 -o StrictHostKeyChecking=yes)
 OUTPUT=""
 KEEP_SSH=false
 KEEP_HOSTKEYS=false
@@ -47,6 +46,8 @@ PISHRINK_CMD="${PISHRINK_CMD:-}"
 usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
+
+Set FILMKORN_SCANNER_HOST to the paired scanner's full Bonjour name.
 
 Options:
   --output <file>         Output image file (.img.gz)
@@ -95,11 +96,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$HOST" || -z "$USER" ]]; then
-  warn "Host/user not configured in script."
-  exit 1
-fi
-
 DEV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$DEV_DIR/../../.." && pwd)"
 OUTPUT_DIR="${REPO_DIR}/images"
@@ -119,6 +115,10 @@ if [[ "$DRY_RUN" == true ]]; then
   info "Would build fresh FAT32 and ext4 filesystems in Docker and verify them before saving $OUTPUT."
   exit 0
 fi
+if [[ ! "$HOST" =~ ^filmkorn-scanner-[0-9a-f]{16}\.local$ ]]; then
+  warn "Set FILMKORN_SCANNER_HOST to the paired scanner's full Bonjour name."
+  exit 1
+fi
 for tool in ssh gzip docker; do
   command -v "$tool" >/dev/null || { warn "$tool is required."; exit 1; }
 done
@@ -134,7 +134,7 @@ umask 077
 partial="$(mktemp "$OUTPUT_DIR/.imaging.XXXXXXXX")"
 trap 'rm -f -- "$partial"' EXIT
 
-info "Copying files and building $OUTPUT..."
+info "Copying files from $HOST and building $OUTPUT..."
 {
   declare -f archive_files capture
   printf 'capture %s %s %s\n' "$KEEP_SSH" "$KEEP_HOSTKEYS" "$KEEP_HISTORY"

@@ -1,5 +1,7 @@
 # Next scanner release
 
+Several scanners can now send scans to one Mac at the same time. Open **Pair Filmkorn-Scanner (Mac)** in **Filmkorn Tools → macOS** to import an existing pairing, add a scanner or test a connection. Give each scanner its own folder. The app is also available on paired drives and in the Mac scan destination.
+
 Open **Filmkorn Tools** on the scan drive for the [Filmkorn Decoder 1.0.1 installers](https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.0.1) and the English and German **Read Me.html**. The scanner moves its tools from the old **Filmkorn** folder and leaves your own files there.
 
 ---

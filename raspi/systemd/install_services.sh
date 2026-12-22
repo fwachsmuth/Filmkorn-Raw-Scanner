@@ -3,6 +3,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Set up wired pairing for manual installs as well as OTA updates.
+sudo bash "${SCRIPT_DIR}/../pairing/wired-discovery.sh"
+
 ###
 ### filmkorn-scanner.service
 ###

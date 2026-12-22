@@ -1,6 +1,7 @@
 """Run without a camera using python3 -m unittest discover -s raspi/tests."""
 
 from pathlib import Path
+import fcntl
 import struct
 import sys
 import tempfile
@@ -32,6 +33,10 @@ class Capture(unittest.TestCase):
         self.controls = {}
         self.camera.set_controls.side_effect = self.controls.update
         state = scanner.State()
+        self.addCleanup(state._release_scan_lock)
+        lock = patch.object(scanner.manage, "LOCK", self.path.parent / "scan.lock")
+        lock.start()
+        self.addCleanup(lock.stop)
         state.raws_path = str(self.path)
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
@@ -91,6 +96,36 @@ class Capture(unittest.TestCase):
         self.gate_frame().save_dng.assert_not_called()
         self.send(scanner.Command.IDLE)
         return self.gate_frame(**kwargs)
+
+    def test_scan_and_pairing_exclude_each_other(self):
+        state = scanner.state
+        with patch.multiple(scanner, storage_location=0, shutter_speed=10000,
+                            _is_paired=lambda: True, ethernet_sync_ready=True,
+                            _is_ethernet_up=lambda: True, say_ready=MagicMock(),
+                            RAW_DIRS_PATH=str(self.path.parent) + "/"), \
+                patch.object(state, "set_raws_path"), scanner.manage.LOCK.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertLogs(level="WARNING"):
+                state.start_scan([1, 0, 0])
+            self.assertFalse(state.scanning)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            state.start_scan([1, 0, 0])
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state.stop_scan()
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_pairing_screen_identifies_the_selected_scanner(self):
+        with patch.object(scanner.scanner_identity, "short_id", return_value="ABCDEF"), \
+                patch.object(scanner.subprocess, "check_output", return_value="256 SHA256:1234567890ABC x"), \
+                patch.object(scanner, "_enable_pairing_password", return_value=True), \
+                patch.object(scanner, "pairing_mode", False), patch.object(scanner.threading, "Timer"), \
+                patch.object(scanner, "show_update_screen") as screen:
+            scanner._enter_pairing_mode()
+            lines = screen.call_args.args[0]
+            self.assertIn("Filmkorn ABCDEF", lines)
+            self.assertIn("SHA256:1234567890…", lines)
+            self.assertRegex(lines[2], "^[0-9]{6}$")
 
     def test_host_scan_requires_wired_sync_and_leaves_wifi_alone(self):
         state = scanner.state
@@ -1151,6 +1186,7 @@ class Capture(unittest.TestCase):
             for mode, expected in ((scanner.AWB_ON, [188, 188, 188]), (scanner.AWB_OFF, [137, 188, 99])):
                 scanner.awb_stored_idx = mode
                 scanner.state.scanning = False
+                scanner.state._release_scan_lock()
                 scanner._apply_camera_controls()
                 for zoom in (3, 6):
                     scanner._show_preview(zoom)

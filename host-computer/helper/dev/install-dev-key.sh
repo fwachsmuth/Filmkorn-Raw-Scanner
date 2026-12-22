@@ -43,14 +43,20 @@ if ! ls ~/.ssh/id_filmkorn-scanner-dev_ed25519* >/dev/null 2>&1; then
   exit 1
 fi
 
-info "Copying dev key to scanner..."
-scp ~/.ssh/id_filmkorn-scanner-dev_ed25519* pi@filmkorn-scanner.local:~/.ssh
+HOST="${FILMKORN_SCANNER_HOST:-}"
+if [[ ! "$HOST" =~ ^filmkorn-scanner-[0-9a-f]{16}\.local$ ]]; then
+  warn "Set FILMKORN_SCANNER_HOST to the paired scanner's full Bonjour name."
+  exit 1
+fi
+
+info "Copying dev key to $HOST..."
+scp -o StrictHostKeyChecking=yes ~/.ssh/id_filmkorn-scanner-dev_ed25519* "pi@$HOST:~/.ssh"
 
 info "Fixing SSH key permissions on the scanner..."
-ssh pi@filmkorn-scanner.local "chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_filmkorn-scanner-dev_ed25519 && chmod 644 ~/.ssh/id_filmkorn-scanner-dev_ed25519.pub"
+ssh -o StrictHostKeyChecking=yes "pi@$HOST" "chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_filmkorn-scanner-dev_ed25519 && chmod 644 ~/.ssh/id_filmkorn-scanner-dev_ed25519.pub"
 
 info "Seeding GitHub host key on the scanner..."
-ssh pi@filmkorn-scanner.local "ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null || true"
+ssh -o StrictHostKeyChecking=yes "pi@$HOST" "ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null || true"
 
 info "Enabling git write access on the scanner..."
-ssh pi@filmkorn-scanner.local "cd Filmkorn-Raw-Scanner/raspi/dev; ./enable-git-write.sh"
+ssh -o StrictHostKeyChecking=yes "pi@$HOST" "cd Filmkorn-Raw-Scanner/raspi/dev; ./enable-git-write.sh"

@@ -54,7 +54,7 @@ class Resources(unittest.TestCase):
             self.assertEqual(tools.name, "Filmkorn Tools")
             self.assertTrue((tools / "Read Me.html").is_file())
             self.assertTrue((tools / "macOS" / self.pkg.name).is_file())
-            self.assertFalse((tools / "macOS" / usb.PAIR).exists())
+            self.assertTrue((tools / "macOS" / usb.PAIR / "Contents/Resources/install/helper/scanners.py").is_file())
             self.assertTrue(list(parts.rglob("*.stl")))
             raise usb.subprocess.TimeoutExpired(command, 30)
 
@@ -64,7 +64,7 @@ class Resources(unittest.TestCase):
 
     def test_paired_drive_and_ota(self):
         self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
-        self.assertFalse((self.drive / usb.MAC / usb.PAIR).exists())
+        self.assertTrue((self.drive / usb.MAC / usb.PAIR / "Contents/Resources/install/helper/registry.py").is_file())
         self.assertFalse((self.drive / "Davinci Resolve Assets").exists())
         self.assertEqual(len(list((self.drive / usb.WINDOWS).glob("*.exe"))), 3)
         self.assertTrue((self.drive / usb.MAC / "Filmkorn DNG Tool.app/Contents/CodeResources").is_file())

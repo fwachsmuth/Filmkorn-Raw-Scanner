@@ -1,36 +1,40 @@
-        Host Computer                                   Raspberry Pi
+Scan straight to a Mac
 
-┌──────────────────────────────────────┐
-│ install_remote_scanning.sh           │
-│ - installs Homebrew + rsync          │
-│ - enables Remote Login               │
-│ - touches .scanner_installed         │
-└──────────────────┬───────────────────┘
-                   │
-                   ▼
-┌──────────────────────────────────────┐
-│ helper/pair.sh                       │
-│ - creates and installs an ssh key    │
-│ - configures raspi keys              │          ┌────────────────────────────────┐
-│ - ensures destination path is set    ├─────────►│ pairing/update-destination.sh  │
-└──────────────────────────────────────┘  calls   │ (via pair.sh)                  │
-                   │                              │ - writes .user_and_host        │
-                   │ if no scan                   │ - writes .scan_destination     │
-                   │ destination                  │ - validates host/path/rsync    │
-                   │ defined yet                  └────────────────────────────────┘
-                   │
-                   ▼
-┌──────────────────────────────────────┐          ┌────────────────────────────────┐
-│ helper/set_scan_destination.sh       │          │ pairing/update-destination.sh  │
-│ - updates local .scan_destination    ├─────────►│ (via set_scan_destination.sh)  │
-│ - calls update-destination           │  calls   │ - writes .user_and_host        │
-└──────────────────────────────────────┘          │ - writes .scan_destination     │
-                                                  │ - validates host/path/rsync    │
-                                                  └────────────────────────────────┘
+Connect the Mac and each scanner to the same Ethernet switch. A direct cable
+also works for one scanner. If you use Internet Sharing, share to the wired
+adapter. Each scanner needs the 1.3 software to appear by ID.
 
-┌──────────────────────────────────────┐          ┌────────────────────────────────┐
-│ helper/unpair.sh                     │          │ pairing/unpair-from-client.sh  │
-│ - removes ssh keys and allowances    ├─────────►│ - removes ssh keys and         │
-│                                      │  calls   │   makes the host computer      │
-└──────────────────────────────────────┘          │   unknown                      │
-                                                  └────────────────────────────────┘
+Open Filmkorn Tools → macOS → Pair Filmkorn-Scanner (Mac). The app opens
+Terminal. Choose a scanner by number. Check its ID under SSH / Pairing on
+the scanner if you have several connected.
+
+Already receiving scans on this Mac?
+Choose Import existing pairing first. The app checks the previous SSH keys
+and keeps the folder configured on that scanner. If the keys differ, check
+the scanner and SD card before setting up a new pairing.
+
+Adding a scanner
+1. Choose Pair and follow the prompts for Remote Login and Homebrew rsync.
+   Pairing gives the scanner SSH access to your Mac account. Use a trusted
+   network. For external drives, check the permissions under System Settings
+   → General → Sharing → Remote Login.
+2. Give the scanner a name and drag an existing folder into Terminal.
+   Give each scanner its own folder, even when both use the same drive.
+3. On the scanner, hold Stop for two seconds and open SSH / Pairing.
+   Match the scanner ID and the start of the SHA256 fingerprint. Only then
+   type yes on the Mac and enter the six-digit password. It lasts two minutes.
+4. Choose Test connection. The scanner sends a small file, checks it and
+   removes it. Select the host computer as the scan target on the scanner.
+   You can close the app while scanning.
+
+To change folders or unpair, stop scanning and wait for transfers to finish.
+If a cable comes loose, reconnect it and choose Continue pairing or Test
+connection. Keep the scanner powered while files are waiting in RAM.
+
+Unpair removes the selected pairing on both devices. Forget on this Mac
+removes its entry and transfer access here. The scanner keeps its settings.
+Use Forget if the scanner was reset or its SD card was replaced. For an
+imported pairing, the original Mac login key may still work until you unpair.
+
+To open Remote Control, enable it on the scanner first. The link can move
+film. Keep it private.

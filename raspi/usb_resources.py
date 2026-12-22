@@ -13,7 +13,7 @@ import secrets
 import time
 import threading
 
-import ethernet
+from pairing import manage
 
 ROOT = Path(__file__).resolve().parents[1]
 USB = Path("/mnt/usb")
@@ -54,14 +54,15 @@ def _resources(repo, drive, paired):
         name = Path("Filmkorn DNG Tool.app/Contents") / item
         yield tools / DNG / name, MAC / name
 
-    # Keep an existing pairing app usable on a paired scanner too.
-    if not paired or any((drive / parent / PAIR).is_dir() for parent in (MAC, LEGACY / "macOS", Path("."))):
-        for item in ("Info.plist", "MacOS/InstallRemoteScanning", "PkgInfo", "Resources/AppIcon.icns"):
-            name = PAIR / "Contents" / item
-            yield helper / name, MAC / name
-        for item in ("install_remote_scanning.command", "install_remote_scanning.sh",
-                     "helper/wired_scanner.py", "helper/pair.sh", "helper/set_scan_destination.sh", "helper/unpair.sh"):
-            yield host / item, MAC / PAIR / "Contents/Resources/install" / item
+    # The app also manages destinations and additional scanners.
+    for item in ("Info.plist", "MacOS/InstallRemoteScanning", "PkgInfo", "Resources/AppIcon.icns"):
+        name = PAIR / "Contents" / item
+        yield helper / name, MAC / name
+    for item in ("install_remote_scanning.command", "install_remote_scanning.sh",
+                 "helper/wired_scanner.py", "helper/pair.sh", "helper/set_scan_destination.sh",
+                 "helper/unpair.sh", "helper/unpair-locally.sh", "helper/registry.py",
+                 "helper/scanner_connection.py", "helper/scanners.py", "helper/setup_mac.sh"):
+        yield host / item, MAC / PAIR / "Contents/Resources/install" / item
 
     for source in (repo / PARTS).rglob("*"):
         relative = source.relative_to(repo)
@@ -162,7 +163,7 @@ def _sync(repo, drive, paired):
 def sync_host_resources(user_and_host, destination):
     """Send the paired drive contents over the same cable as the scans."""
     shell = ["ssh", "-i", "/home/pi/.ssh/id_filmkorn-scanner_ed25519",
-             "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", *ethernet.SSH_OPTIONS]
+             "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", *manage.active_ssh_options()]
     try:
         # Stage only links. rsync follows them locally and replaces each changed
         # file on the Mac after the transfer completes. Never delete host files.
@@ -175,12 +176,12 @@ def sync_host_resources(user_and_host, destination):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.symlink_to(source)
             subprocess.run([
-                "rsync", "-rLtcE", "--protect-args", "--rsync-path=/opt/homebrew/bin/rsync",
+                "rsync", "-rLtcE", "--protect-args", "--rsync-path=" + manage.rsync_command(destination),
                 "-e", shlex.join(shell), "--", str(stage / TOOLS), str(stage / PARTS),
                 f"{user_and_host}:{destination.rstrip('/')}/",
             ], check=True, timeout=30)
         logging.info("Updated Filmkorn Tools and 3D-printable parts on the host")
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logging.warning("Could not update host resources: %s", exc)
 
 
