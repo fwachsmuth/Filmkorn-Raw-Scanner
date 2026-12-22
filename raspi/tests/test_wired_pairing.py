@@ -75,6 +75,15 @@ class Pairing(unittest.TestCase):
         self.routes["192.168.2.4"] = "bridge102"
         self.assertEqual(self.discover(BRIDGE + BRIDGE.replace("192.168.2.3", "192.168.2.4")), [])
 
+    def test_bridge_routes_a_service_resolved_on_its_physical_member(self):
+        serial = "1000000012345678"
+        service = self.service(serial, BRIDGE + ADAPTER, index=33)
+        service[0] += self.service(serial)[0]
+        self.assertEqual(self.discover(**{serial: service})[0].port, "bridge102")
+        self.interfaces["bridge102"] = "member: en9 flags=3"
+        self.interfaces["en9"] = "media: autoselect (2500Base-T)"
+        self.assertEqual(self.discover(**{serial: service}), [])
+
     def test_multiple_scanners_with_same_short_id(self):
         first, second = "1122334455abcdef", "5566778899abcdef"
         self.routes["192.168.2.4"] = "bridge102"

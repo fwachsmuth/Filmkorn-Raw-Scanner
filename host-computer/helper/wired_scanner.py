@@ -97,6 +97,30 @@ def _details(records, hostname, index):
     return {}
 
 
+def _service_details(records, addresses, hostname, indices, route):
+    index, port, address = route
+    if index in indices:
+        details = _details(records, hostname, index)
+        if details:
+            return details
+    if not port.startswith("bridge"):
+        return {}
+    # On Internet Sharing, dns-sd -L may report only the physical member,
+    # even when -B and -G both list the bridge. The socket stays on the bridge.
+    try:
+        info = subprocess.check_output(["/sbin/ifconfig", port], text=True)
+        members = re.findall(r"member: (en[0-9]+)\b", info)
+        for other, name, value in _answers(addresses, 2):
+            if (other in indices and value == str(address) and name.rstrip(".") == hostname
+                    and socket.if_indextoname(other) in members):
+                details = _details(records, hostname, other)
+                if details:
+                    return details
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return {}
+
+
 def discover():
     # Resolve each scanner's service and IPv4 address in parallel. Require
     # the browse, SRV/TXT and address answers on the same wired interface.
@@ -119,8 +143,9 @@ def discover():
             hostname = name + ".local"
             scanner_id = name[-16:]
             for index, port, address in _routes(addresses.result(), hostname):
-                txt = _details(lookup.result(), hostname, index)
-                if index not in instances[name] or txt.get("id") != scanner_id:
+                txt = _service_details(lookup.result(), addresses.result(), hostname,
+                                       instances[name], (index, port, address))
+                if txt.get("id") != scanner_id:
                     continue
                 version = txt.get("version", "")
                 if not re.fullmatch(r"[a-zA-Z0-9._+-]{1,64}", version):
