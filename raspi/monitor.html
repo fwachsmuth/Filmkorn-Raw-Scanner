@@ -104,7 +104,9 @@
     <output class="waiting">Connecting…</output>
   </header>
   <section aria-label="Scanner display"><img id="jpeg" alt=""><img id="png" alt="">
-    <p hidden>Press Back twice on the scanner to start using the remote.</p>
+    <p hidden data-mode="Remote setup">Press Back twice on the scanner to start using the remote.</p>
+    <p hidden data-mode="Pair on the scanner">The pairing code appears only on the scanner display.</p>
+    <p hidden data-mode="Set up Wi-Fi on the scanner">Follow the Wi-Fi instructions on the scanner display. The remote may disconnect during setup.</p>
     <button id="wake" hidden>Wake scanner</button>
   </section>
   <div id="panel" role="group" aria-label="Scanner controls" hidden>
@@ -418,7 +420,9 @@ function updatePanel(view) {
   help.hidden = !view.ticket;
   download.hidden = !view.ticket || mode !== 'Preview' || !!run;
   const remote = privateLink || ticket;
-  document.querySelector('section p').hidden = mode !== 'Remote setup';
+  for (const notice of document.querySelectorAll('section p[data-mode]')) {
+    notice.hidden = notice.dataset.mode !== mode;
+  }
   document.querySelector('header strong').textContent = remote ? 'Filmkorn Scanner' : 'Filmkorn';
   document.querySelector('header span').textContent = remote ? 'Remote' : 'Monitor';
   document.title = remote ? 'Filmkorn Scanner Remote' : 'Filmkorn · Monitor';

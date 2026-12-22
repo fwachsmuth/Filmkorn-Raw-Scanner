@@ -269,6 +269,7 @@ class MonitorTest(unittest.TestCase):
         self.display.screen(mode="Status")
         self.assertEqual(self.display.controls.take(self.display.context, stop_only=True), 69)
         for mode in monitor.PRIVATE_SCREENS:
+            self.assertIn(f'data-mode="{mode}"'.encode(), server.page)
             self.display.screen(mode=mode)
             self.assertNotIn("stopOnly", json.loads(fetch(200, "control")))
             fetch(409, "control", "stop")
