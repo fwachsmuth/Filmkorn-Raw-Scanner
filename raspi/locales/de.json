@@ -9,6 +9,10 @@
   "exposure.manual": "Für manuelle Belichtung 💡 gedrückt halten",
   "exposure.failed": "Messung fehlgeschlagen. Manuelle Belichtung",
 
+  "screen.controller-error.title": "Controller reagiert nicht",
+  "screen.transport-error.title": "Transport gestoppt",
+  "screen.transport-error.description": "Controller und Filmposition prüfen.",
+  "screen.storage-error.title": "Übertragung stockt",
   "screen.dng-error.title": "DNG nicht gespeichert",
   "screen.insert-film.title": "Film einlegen",
   "screen.no-drive-connected.title": "USB-Drive\nanschließen",

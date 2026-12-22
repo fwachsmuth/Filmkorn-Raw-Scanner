@@ -2,7 +2,7 @@
 """Raspi-side Scan Control Glue communicating between Raspi, Arduino and the Raspi HQ Cam"""
 
 from time import sleep
-from typing import Optional
+from typing import NamedTuple, Optional
 import argparse
 import enum
 import errno
@@ -17,6 +17,8 @@ import os
 import os.path
 import shlex
 import secrets
+import struct
+import tempfile
 import atexit
 import threading
 from collections import deque
@@ -77,6 +79,7 @@ EXPOSURE_VAL_FACTOR = math.log(SHUTTER_SPEED_RANGE[1] / SHUTTER_SPEED_RANGE[0]) 
 EXPOSURE_LOCK_FILE = os.path.join(os.path.dirname(__file__), ".exposure_lock")
 
 storage_location = None
+_target_lock = threading.RLock()
 current_screen = None
 ready_screen_polling = False
 camera_running = False
@@ -312,9 +315,25 @@ SCAN_BLOCKING_SCREENS = {
     "no-host-computer-paired-yet",
     "no-camera-connected",
     "dng-error",
+    "transport-error",
+    "storage-error",
+    "controller-error",
 }
 
 SCREEN_DEFINITIONS = {
+    "transport-error": {
+        "icon_name": "warning.png",
+        "title_key": "screen.transport-error.title",
+        "description_key": "screen.transport-error.description",
+    },
+    "controller-error": {
+        "icon_name": "warning.png",
+        "title_key": "screen.controller-error.title",
+    },
+    "storage-error": {
+        "icon_name": "warning.png",
+        "title_key": "screen.storage-error.title",
+    },
     "dng-error": {
         "icon_name": "warning.png",
         "title_key": "screen.dng-error.title",
@@ -451,7 +470,6 @@ class Command(enum.Enum):
 
     # Motor calibration (bidirectional)
     CALIB_MOTOR_START  = 61   # Arduino → Pi: calibration starting (Pi shows status screen, exits menu)
-    SET_MOTOR_CALIB    = 59   # Pi → Arduino: [motorMinDuty] — apply stored calibration on startup
     MOTOR_CALIB_RESULT = 60   # Arduino → Pi: [motorMinDuty] — calibration result to save as dotfile
 
     WIFI_EXIT = 134
@@ -462,7 +480,7 @@ class Command(enum.Enum):
     AWB_EXIT = 131
     TARGET_EXIT = 132
     TARGET_REENTER = 133  # Re-enter target mode (used when returning from validation error)
-    SCAN_REJECTED = 135   # Tell Arduino to abort scan (Pi rejected START_SCAN)
+    SCAN_REJECTED = 135   # Decline a pending START and restore the preview lamp.
     LEGACY_LATENCY_EXIT = 136
 
     LOCALE_ENTER   = 62   # Arduino → Pi: enter language selection submenu
@@ -478,14 +496,18 @@ class Command(enum.Enum):
     FILMEND_NEXT     = 69   # Arduino → Pi
     FILMEND_CONFIRM  = 70   # Arduino → Pi
     FILMEND_CANCEL   = 71   # Arduino → Pi
-    SET_FILMEND_MODE = 72   # Pi → Arduino: [mode] — apply stored film-end sensor mode
     FILMEND_EXIT     = 138  # Pi → Arduino: exit film-end sensor submenu
 
     # Board revision (bidirectional)
     BOARD_REV      = 73   # Arduino → Pi: [letter] — board revision letter (ASCII)
     TELL_BOARD_REV = 139  # Pi → Arduino: request board revision
     REMOTE_BUTTON = 140
-    READY_FRAME = 141     # [sequence low, sequence high, CRC-8]
+    NEEDS_SETUP = 82
+    READY_FRAME = 141
+    TRANSPORT_STATUS = 142
+    CONFIGURE = 143
+    ARM = 144
+    ABORT_SCAN = 145
     TOGGLE_EXPOSURE = 74  # Arduino → Pi: long LIGHT with current pot reading
     REMOTE_ENTER = 75
     REMOTE_PREV = 76
@@ -548,6 +570,12 @@ class State:
         self.continue_dir = False
         self.scanning = False
         self.scan_lock = None
+        self.token = None
+        self.needs_setup = False
+        self.manual_pot = None
+        self.disk_wait = None
+        self.last_progress = None
+        self.target_failed = False
         self.frame_sequence = None
         self.remote_step_until = 0
         self.stop_requested = False
@@ -584,32 +612,79 @@ class State:
 
     def start_scan(self, arg_bytes):
         sequence = int.from_bytes(arg_bytes[:2], "little")
+        status = _read_transport_status()
+        if not status:
+            self.stop_scan()
+            self.needs_setup = True
+            show_screen("transport-error")
+            return
+        if not status.starting or status.sequence != sequence:
+            # STOP can supersede START between the poll and the status read.
+            return
         if self.scanning:
-            if sequence == self.frame_sequence:
-                logging.info("Repeated START %d, retrying READY", sequence)
+            if status.token == self.token and sequence == self.frame_sequence:
                 say_ready()
+            else:
+                logging.error("Controller started another roll during capture")
+                self.stop_scan()
+                _end_transport(Command.SCAN_REJECTED, status.token)
+                show_screen("transport-error")
+            return
+        if _menu_active():
+            # START proves the controller has left settings. Require a fresh press.
+            if _end_transport(Command.SCAN_REJECTED, status.token):
+                _recover_stale_menu()
+            return
+        if shutting_down or power_warning_active or not _target_lock.acquire(blocking=False):
+            _end_transport(Command.SCAN_REJECTED, status.token)
+            return
+        self.token = status.token
+        try:
+            self._start_checked(status)
+        except Exception:
+            logging.exception("Could not start capture")
+            if self.scanning:
+                self.stop_scan()
+            else:
+                _end_transport(Command.SCAN_REJECTED, status.token)
+                self._release_scan_lock()
+            show_screen("dng-error")
+        finally:
+            _target_lock.release()
+
+    def _start_checked(self, status):
+        sequence = status.sequence
+        if not status.armed or not status.lit or status.fault or status.pot > 1023:
+            _end_transport(Command.SCAN_REJECTED, status.token)
+            show_screen("transport-error")
             return
         if no_camera:
             logging.warning("start_scan: blocked - no camera connected")
-            tell_arduino(Command.SCAN_REJECTED)
+            _end_transport(Command.SCAN_REJECTED, self.token)
             return
+        if self.locked_pot is None:
+            _exposure_sample([status.pot & 255, status.pot >> 8, 1], idle=True)
         if shutter_speed is None:
             logging.warning("Waiting for the exposure setting before scanning")
-            tell_arduino(Command.SCAN_REJECTED)
+            _end_transport(Command.SCAN_REJECTED, self.token)
             tell_arduino(Command.TELL_INITVALUES)
+            return
+        if self.target_failed:
+            _end_transport(Command.SCAN_REJECTED, self.token)
+            show_screen("storage-error")
             return
         if storage_location == 1 and not os.path.ismount("/mnt/usb"):
             logging.warning("start_scan: blocked - no USB drive connected")
-            tell_arduino(Command.SCAN_REJECTED)
+            _end_transport(Command.SCAN_REJECTED, self.token)
             return
         if storage_location == 0 and not _is_paired():
             logging.warning("start_scan: blocked - no host computer paired")
-            tell_arduino(Command.SCAN_REJECTED)
+            _end_transport(Command.SCAN_REJECTED, self.token)
             return
 
         if storage_location == 0 and (not _is_ethernet_up() or not ethernet_sync_ready):
             logging.warning("start_scan: Ethernet sync is unavailable")
-            tell_arduino(Command.SCAN_REJECTED)
+            _end_transport(Command.SCAN_REJECTED, self.token)
             _show_ethernet_warning()
             return
 
@@ -621,7 +696,7 @@ class State:
         except OSError as exc:
             self._release_scan_lock()
             logging.warning("Could not start a scan while checking pairing: %s", exc)
-            tell_arduino(Command.SCAN_REJECTED)
+            _end_transport(Command.SCAN_REJECTED, self.token)
             return
 
         if not self.continue_dir:
@@ -629,6 +704,7 @@ class State:
         self.gate_empty = False
         self.flat_capture = None
         self.scanning = True
+        self.last_progress = time.monotonic()
         self.frame_sequence = sequence
         self.pot_movement = 0
         if self.fps_history is not None:
@@ -646,12 +722,6 @@ class State:
             self.set_raws_path()
             if not self.scanning:
                 return
-        if not self.continue_dir and self.flat_dng is not None:
-            try:
-                _write_dng(self.raws_path.format(0), self.flat_dng)
-            except OSError:
-                logging.exception("Could not save the empty gate. Continuing with frame 1.")
-            self.flat_dng = None
         logging.info("Started scanning")
         sleep(1.0)  # allow lamp to reach full brightness
         say_ready()
@@ -663,12 +733,29 @@ class State:
 
     def stop_scan(self, arg_bytes=None):
         global _scan_idle_since
+        fault = False
         if arg_bytes is not None:
-            tell_arduino(Command.ACK_STOP)  # Acknowledge even a repeated STOP.
+            status = _read_transport_status()
+            if not status:
+                # The STOP poll was valid. Release the local roll even if status
+                # is unreadable, then reconcile the controller before another START.
+                self.needs_setup = True
+                self.stop_scan()
+                show_screen("transport-error")
+                return
+            if not status.stopping or status.sequence != int.from_bytes(arg_bytes[:2], "little"):
+                return
+            fault = status.fault or (self.scanning and status.token != self.token)
+            fault = not _end_transport(Command.ACK_STOP, status.token) or fault
             if not self.scanning and not self.continue_dir:
+                if fault:
+                    show_screen("transport-error")
                 return
         elif self.scanning:
-            tell_arduino(Command.SCAN_REJECTED)
+            fault = not _end_transport(Command.ABORT_SCAN, self.token)
+        self.token = None
+        self.disk_wait = None
+        self.last_progress = None
         self.reset_gate()
         self.continue_dir = False
         self.scanning = False
@@ -677,7 +764,13 @@ class State:
         self.stop_requested = False
         _scan_idle_since = None
         logging.info("Scanning stopped")
-        set_lamp_off()
+        try:
+            set_lamp_off()
+        except Exception:
+            logging.exception("Failed to restore preview after STOP")
+        if fault:
+            show_screen("transport-error")
+            return
         try:
             if os.listdir(RAW_DIRS_PATH):
                 show_screen("waiting-for-files-to-sync")
@@ -732,6 +825,24 @@ def _load_motor_calib() -> int:
     return MOTOR_CALIB_DEFAULT
 
 
+def _motor_calib_result(reply):
+    value = reply[1]
+    if reply[2] != (value ^ 255) or _crc8(reply[:3]) != reply[3]:
+        logging.warning("Damaged motor calibration result")
+    elif value == 255:
+        _save_motor_calib(value)
+        return
+    else:
+        status = _read_transport_status()
+        if status and status.armed and status.duty == value:
+            _save_motor_calib(value)
+            return
+        logging.warning("Could not verify calibrated motor duty %d", value)
+    # The controller may already be using the new minimum. Restore the saved one.
+    state.needs_setup = True
+    show_screen("motor-calibration-failed")
+
+
 def _save_motor_calib(value: int):
     if not 0 <= value < 255:
         logging.warning("Motor calibration failed, keeping previous setting")
@@ -746,20 +857,6 @@ def _save_motor_calib(value: int):
     except IOError as e:
         logging.error("motor calib: failed to save: %s", e)
         show_screen("motor-calibration-failed")
-
-
-def _send_motor_calib_to_arduino(value: int):
-    """Send the stored motorMinDuty to the Arduino via CMD_SET_MOTOR_CALIB (59)."""
-    global arduino, arduino_i2c_address
-    if arduino is None:
-        return
-    try:
-        arduino.write_i2c_block_data(arduino_i2c_address,
-                                     Command.SET_MOTOR_CALIB.value,
-                                     [value & 0xFF])
-        logging.info("motor calib: sent motorMinDuty=%d to Arduino", value)
-    except Exception as exc:
-        logging.error("motor calib: failed to send to Arduino: %s", exc)
 
 
 def _load_filmend_setting() -> int:
@@ -783,21 +880,6 @@ def _save_filmend_setting(idx: int):
         _eeprom_backup_all()
     except IOError as e:
         logging.error("filmend: failed to save: %s", e)
-
-
-def _send_filmend_mode_to_arduino(idx: int):
-    """Send the stored film-end sensor mode to the Arduino via CMD_SET_FILMEND_MODE."""
-    global arduino, arduino_i2c_address
-    if arduino is None:
-        return
-    mode_value = FILMEND_OPTIONS[idx][1]
-    try:
-        arduino.write_i2c_block_data(arduino_i2c_address,
-                                     Command.SET_FILMEND_MODE.value,
-                                     [mode_value & 0xFF])
-        logging.info("filmend: sent mode=%d (%s) to Arduino", mode_value, FILMEND_OPTIONS[idx][0])
-    except Exception as exc:
-        logging.error("filmend: failed to send to Arduino: %s", exc)
 
 
 def _load_board_rev() -> Optional[str]:
@@ -1970,7 +2052,7 @@ def _show_target_validation_error():
         threading.Timer(0.2, _apply_overlay_if_ready).start()
 
 def _target_confirm(_args=None):
-    global target_mode, target_stored_idx, target_selected, menu_mode, storage_location, target_validation_error, target_validation_failures
+    global target_mode, target_stored_idx, target_selected, menu_mode, target_validation_error, target_validation_failures
     if not target_mode:
         return
     
@@ -1986,6 +2068,9 @@ def _target_confirm(_args=None):
         _show_target_selection()
         return
     
+    if state.scanning or _ramdisk_has_files():
+        show_update_screen([_("screen.waiting-for-files-to-sync.title")])
+        return
     logging.info("target: confirmed %s", TARGET_OPTIONS[target_selected][0])
     
     # Store previous selection in case validation fails
@@ -2017,19 +2102,8 @@ def _target_confirm(_args=None):
     except Exception as exc:
         logging.warning("target: failed to notify controller to exit target mode: %s", exc)
     
-    # Apply the new target setting
-    if target_value == 2:
-        # GPIO5 mode - read from GPIO
-        storage_location = GPIO.input(5)
-        logging.info("target: switched to GPIO5 mode, current GPIO5 state: %d", storage_location)
-    else:
-        # Manual mode - set storage_location directly
-        storage_location = target_value
-        logging.info("target: switched to manual mode, storage_location: %d", storage_location)
-    
-    # Update lsyncd config (this may block if connection fails, but will respect shutting_down)
-    switch_lsyncd_config(storage_location)
-    
+    switch_lsyncd_config(GPIO.input(5) if target_value == 2 else target_value)
+
     # If we came from menu, go back to menu; otherwise show ready screen
     # Note: show_ready_to_scan() will use the updated storage_location to show the correct screen
     if menu_mode:
@@ -2833,6 +2907,38 @@ def _enter_menu_mode(item_count):
     menu_selected = 0
     _show_menu_screen()
 
+def _menu_active():
+    return (menu_mode or update_mode or pairing_mode or awb_mode or locale_mode or filmend_mode
+            or target_mode or wifi_mode or unpair_mode or logs_mode)
+
+
+def _recover_stale_menu():
+    global menu_mode, remote_panel, update_mode, update_confirmation_mode, awb_mode
+    global target_mode, locale_mode, filmend_mode, unpair_mode, unpair_confirmation_mode, logs_mode
+    global pairing_mode, pairing_exit_pending
+    # Keep active jobs and mandatory destination selection on screen.
+    if update_in_progress or unpair_in_progress or logs_in_progress:
+        return
+    if target_mode and target_validation_error:
+        tell_arduino(Command.TARGET_REENTER)
+        return
+    logging.warning("Rejected scan after missed menu exit")
+    menu_mode = False
+    remote_panel = None
+    update_mode = update_confirmation_mode = False
+    unpair_mode = unpair_confirmation_mode = False
+    awb_mode = locale_mode = filmend_mode = target_mode = logs_mode = False
+    # A deferred PAIRING_EXIT would put the controller back in the main menu.
+    pairing_exit_pending = False
+    if pairing_mode:
+        pairing_mode = False
+        _reset_sleep_button_state()
+    if wifi_mode:
+        _wifi_cancel()
+    else:
+        show_ready_to_scan()
+
+
 def _exit_menu_mode():
     global menu_mode, remote_panel
     remote_panel = None
@@ -2986,7 +3092,7 @@ def _filmend_confirm(_args=None):
         state.reset_gate()
     filmend_stored_idx = filmend_selected
     filmend_mode = False
-    _send_filmend_mode_to_arduino(filmend_stored_idx)
+    _configure_controller()
     try:
         tell_arduino(Command.FILMEND_EXIT)
     except Exception as exc:
@@ -3384,6 +3490,8 @@ def _enter_sleep_mode():
         current_screen = None
         menu_mode = False
     shutter_speed = None
+    state.manual_pot = None
+    state.needs_setup = True
     state.reset_gate()
     state.calibration = None
     state.locked_pot = None
@@ -3485,7 +3593,6 @@ def _exit_sleep_mode():
             threading.Timer(0.5, show_screen, args=(screen_to_show,)).start()
         else:
             threading.Timer(0.5, show_ready_to_scan).start()
-    threading.Timer(1.0, _post_wake_checks).start()
     sleep_mode = False
     power_warning_active = False
     usb3_warning_active = False
@@ -3493,20 +3600,6 @@ def _exit_sleep_mode():
     usb_power_warning_logged = False
     last_usb_power_check = 0.0
     last_usb_speed_check = 0.0
-
-def _post_wake_checks():
-    if not sleep_mode and not state.scanning:
-        # A pot reading can arrive before the first film sensor reading.
-        # Restore the sensor polarity after cycling power to the controller.
-        _send_filmend_mode_to_arduino(filmend_stored_idx)
-        tell_arduino(Command.TELL_INITVALUES)
-    _check_usb_power_warning()
-    if (
-        storage_location == 1
-        and current_screen in {"ready-to-scan-local", "insert-film", "no-usb3-drive"}
-        and not state.scanning
-    ):
-        _check_usb3_speed_warning()
 
 def _poll_sleep_button(now: float) -> bool:
     global last_sleep_button_state, last_sleep_button_change, last_sleep_toggle
@@ -3679,11 +3772,11 @@ def showReadyToScan(arg_bytes=None):
             last_status_screen = "ready-to-scan"
 
 def _ready_screen_poll_loop():
-    global ready_screen_polling, storage_location
+    global ready_screen_polling
     ready_screen_polling = True
     try:
         while (ready_to_scan or current_screen == "no-drive-connected") and not shutting_down:
-            if sleep_mode:
+            if sleep_mode or state.scanning or _ramdisk_has_files():
                 sleep(1)
                 continue
             if storage_location == 1 and not os.path.ismount("/mnt/usb"):
@@ -3695,18 +3788,7 @@ def _ready_screen_poll_loop():
             if target_setting == 2:  # GPIO5 mode
                 new_storage_location = GPIO.input(5)
                 if new_storage_location != storage_location:
-                    storage_location = new_storage_location
-                    logging.info(
-                        f"GPIO 5 changed while ready (1=HDD/local, 0=Net/remote): {storage_location}"
-                    )
-                    if storage_location == 1 and not os.path.ismount("/mnt/usb"):
-                        if not shutting_down:
-                            if current_screen != "no-drive-connected":
-                                show_screen("no-drive-connected")
-                    else:
-                        switch_lsyncd_config(storage_location)
-                        if not shutting_down:
-                            show_ready_to_scan()
+                    switch_lsyncd_config(new_storage_location)
                     sleep(1)
                     continue
             if (
@@ -3721,15 +3803,14 @@ def _ready_screen_poll_loop():
     finally:
         ready_screen_polling = False
 
+def _ramdisk_has_files():
+    return any(files for _, _, files in os.walk(RAW_DIRS_PATH))
+
+
 def _ramdisk_empty_poll_loop():
     global ramdisk_empty_polling
     ramdisk_empty_polling = True
     try:
-        def _ramdisk_has_files() -> bool:
-            for root, _dirs, files in os.walk(RAW_DIRS_PATH):
-                if files:
-                    return True
-            return False
         last_available = get_available_disk_space()
         last_increase_at = time.time()
         restarted_lsyncd = False
@@ -3758,7 +3839,7 @@ def _ramdisk_empty_poll_loop():
             os.sync()
         except OSError:
             pass
-        if not shutting_down and current_screen != "dng-error":
+        if not shutting_down and not state.scanning and current_screen == "waiting-for-files-to-sync":
             if last_status_screen:
                 show_screen(last_status_screen)
             else:
@@ -3964,6 +4045,97 @@ def _crc8(data) -> int:
         for _ in range(8):
             crc = ((crc << 1) ^ (0x07 if crc & 0x80 else 0)) & 0xFF
     return crc
+
+
+class TransportStatus(NamedTuple):
+    flags: int
+    duty: int
+    mode: int
+    token: int
+    sequence: int
+    pot: int
+
+    armed = property(lambda self: bool(self.flags & 1))
+    scanning = property(lambda self: bool(self.flags & 2))
+    lit = property(lambda self: bool(self.flags & 4))
+    stopping = property(lambda self: bool(self.flags & 8))
+    fault = property(lambda self: bool(self.flags & 16))
+    starting = property(lambda self: bool(self.flags & 32))
+    shooting = property(lambda self: bool(self.flags & 64))
+
+
+def _read_transport_status():
+    reg = Command.TRANSPORT_STATUS.value
+    for _ in range(3):
+        try:
+            data = arduino.read_i2c_block_data(arduino_i2c_address, reg, 13)
+            if len(data) == 13 and data[0] == reg and _crc8(data[:-1]) == data[-1]:
+                return TransportStatus(*struct.unpack("<BBBIHH", bytes(data[1:-1])))
+        except OSError:
+            pass
+    logging.error("No valid controller status")
+    return None
+
+
+def _transport_write(command, token, extra=b""):
+    data = list(struct.pack("<I", token) + extra)
+    data.append(_crc8([command.value] + data))
+    try:
+        arduino.write_i2c_block_data(arduino_i2c_address, command.value, data)
+        return True
+    except OSError as exc:
+        # A failed write may have arrived. Only repeat a command for the same roll.
+        logging.warning("%s write failed (%s)", command.name, exc)
+        return False
+
+
+def _end_transport(command, token):
+    for _ in range(3):
+        _transport_write(command, token)
+        status = _read_transport_status()
+        if status and (status.token != token or not (status.scanning or status.stopping)):
+            return True
+        if status and status.stopping and command == Command.SCAN_REJECTED:
+            return False  # The main loop will acknowledge STOP.
+    logging.error("Controller did not confirm %s", command.name)
+    state.needs_setup = True
+    return False
+
+
+def _configure_controller():
+    state.needs_setup = True
+    duty = _load_motor_calib()
+    mode = FILMEND_OPTIONS[filmend_stored_idx][1]
+    status = _read_transport_status()
+    if status and (status.scanning or status.stopping):
+        # Only an explicit --continue-at may adopt a pending shot.
+        if (state.continue_dir and status.shooting and status.armed and status.lit
+                and not status.fault and (status.duty, status.mode) == (duty, mode)):
+            state.needs_setup = False
+            return
+        # A restarted service must never inherit an unknown roll.
+        _end_transport(Command.ABORT_SCAN, status.token)
+        show_screen("transport-error")
+        return
+    token = secrets.randbelow(0xffffffff) + 1
+    for _ in range(3):
+        if not status:
+            status = _read_transport_status()
+            continue
+        _transport_write(Command.CONFIGURE, token, bytes([duty, mode]))
+        status = _read_transport_status()
+        if not status or status.armed or (status.token, status.duty, status.mode) != (token, duty, mode):
+            continue
+        _transport_write(Command.ARM, token)
+        status = _read_transport_status()
+        if status and status.armed and (status.token, status.duty, status.mode) == (token, duty, mode):
+            state.needs_setup = False
+            if current_screen == "controller-error":
+                show_ready_to_scan()
+            tell_arduino(Command.TELL_INITVALUES)
+            return
+    logging.error("Cannot verify controller settings")
+    show_screen("controller-error")
 
 
 _SCAN_COMMANDS = (Command.START_SCAN.value, Command.SHOOT_RAW.value, Command.STOP_SCAN.value)
@@ -4687,6 +4859,14 @@ def _probe_remote_path(user_and_host: str, scan_destination: str):
 
 
 def switch_lsyncd_config(storage_location_param: int) -> None:
+    with _target_lock:
+        if (globals().get("state") and state.scanning) or _ramdisk_has_files():
+            logging.info("Keeping the current target until the last frame transfers")
+            return
+        _switch_lsyncd_config(storage_location_param)
+
+
+def _switch_lsyncd_config(storage_location_param: int) -> None:
     """
     Switch lsyncd config via the lsyncd.active.conf symlink and restart lsyncd.
 
@@ -4697,6 +4877,8 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
     global current_screen, pending_overlay, overlay_ready, preview_started
     global ethernet_sync_ready
     ethernet_sync_ready = False
+    if globals().get("state"):
+        state.target_failed = True
     # Use parameter value, but update global when we change it (e.g., GPIO5 mode)
     storage_location = storage_location_param
     target_conf = LSYNCD_CONF_LOCAL if storage_location == 1 else LSYNCD_CONF_NET
@@ -4705,6 +4887,9 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
             if current_screen != "no-drive-connected":
                 show_screen("no-drive-connected")
             while not os.path.ismount("/mnt/usb") and not shutting_down:
+                if _load_target_setting() == 2 and GPIO.input(5) == 0:
+                    switch_lsyncd_config(0)
+                    return
                 now = time.monotonic()
                 _poll_sleep_button(now)
                 if not sleep_mode and idle_since is not None and (now - idle_since) >= 900.0:
@@ -4787,9 +4972,7 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
                             new_storage_location = GPIO.input(5)
                             if new_storage_location != storage_location:
                                 logging.info("lsyncd: GPIO5 changed from %d to %d, retrying", storage_location, new_storage_location)
-                                storage_location = new_storage_location  # Update global
-                                # Retry with new storage_location
-                                switch_lsyncd_config(storage_location)
+                                switch_lsyncd_config(new_storage_location)
                                 return
                             sleep(1)
                         return  # Don't proceed with lsyncd config
@@ -4802,6 +4985,8 @@ def switch_lsyncd_config(storage_location_param: int) -> None:
         logging.info(f"lsyncd: set active config -> {target_conf}")
         # Requires sudoers rule for pi to restart lsyncd without password.
         subprocess.run(["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"], check=True)
+        if globals().get("state"):
+            state.target_failed = False
         ethernet_sync_ready = target_conf == LSYNCD_CONF_NET
         if ethernet_sync_ready:
             sync_host_resources(user_and_host, scan_destination)
@@ -4829,35 +5014,62 @@ def get_available_disk_space():
 
     return info.f_bavail * info.f_frsize
 
+class DiskWait:
+    def __init__(self, now, available):
+        self.started = self.progress = now
+        self.available = available
+        self.next_check = now + 0.5
+        self.restarted = False
+
+
 def check_available_disk_space():
-    available = get_available_disk_space()
-    if available < DISK_SPACE_WAIT_THRESHOLD:   # 200 MB
-        logging.warning(f"Only {available} bytes left on the volume; waiting for more space")
+    """Hold READY while the RAM disk drains. Keep polling STOP in the main loop."""
+    now = time.monotonic()
+    wait = state.disk_wait
+    if wait and now < wait.next_check:
+        return False
+    try:
+        info = os.statvfs(RAW_DIRS_PATH)
+        available = info.f_bavail * info.f_frsize
+        capacity = info.f_blocks * info.f_frsize
+    except OSError:
+        logging.exception("Cannot check space for the next frame")
+        available = capacity = 0
+
+    low = min(DISK_SPACE_WAIT_THRESHOLD, max(DISK_SPACE_ABORT_THRESHOLD, capacity // 2))
+    high = min(DISK_SPACE_WAIT_THRESHOLD * 2, capacity * 3 // 4)
+    if available < DISK_SPACE_ABORT_THRESHOLD:
+        logging.error("Storage stalled with %d bytes free", available)
+        state.stop_scan()
+        show_screen("storage-error")
+        return False
+    if available >= (high if wait else low):
+        if wait:
+            state.last_progress = now
+            state.disk_wait = None
+            clear_overlay()
+        return True
+    if not wait:
+        state.disk_wait = DiskWait(now, available)
         show_screen("waiting-for-files-to-sync")
-        last_available = available
-        last_increase_at = time.time()
-        restarted_lsyncd = False
-        no_progress_timeout_s = 15
-        while True:
-            sleep(1)
-            available = get_available_disk_space()
-            if available > last_available:
-                last_available = available
-                last_increase_at = time.time()
-            if not restarted_lsyncd and time.time() - last_increase_at >= no_progress_timeout_s:
-                logging.warning("No disk space increase detected; restarting filmkorn-lsyncd.service")
-                subprocess.run(
-                    ["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"],
-                    check=False,
-                )
-                last_increase_at = time.time()
-                restarted_lsyncd = True
-            if available >= DISK_SPACE_WAIT_THRESHOLD * 2:
-                clear_overlay()
-                return
-    if available < DISK_SPACE_ABORT_THRESHOLD:    # 30 MB  
-        logging.error(f"Fatal: Only {available} bytes left on the volume; aborting")
-        sys.exit(1)
+        return False
+    wait.next_check = now + 0.5
+    if available > wait.available:
+        wait.progress = now
+    wait.available = available
+    if not wait.restarted and now - wait.progress >= 15:
+        wait.restarted = True
+        threading.Thread(target=_restart_sync, daemon=True).start()
+    return False
+
+
+def _restart_sync():
+    try:
+        subprocess.run(["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"],
+                       timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        logging.exception("Could not restart file transfer")
+
 
 # Camera Features
 def set_init_values(arg_bytes):
@@ -4982,12 +5194,29 @@ def _encode_scan_dng(request):
 
 
 def _write_dng(path, data):
-    with open(path, "xb") as output:
-        try:
+    directory, name = os.path.split(path)
+    directory = directory or "."
+    if not hasattr(os, "O_TMPFILE"):
+        # macOS development builds lack Linux's unnamed files.
+        with tempfile.NamedTemporaryFile(dir=directory, suffix=".part") as output:
             output.write(data)
-        except OSError:
-            os.unlink(path)
-            raise
+            output.flush()
+            os.link(output.name, path)
+        return
+
+    # The Pi's tmpfs discards an unnamed file if the writer dies. Only the
+    # final link is visible to lsyncd, and it cannot overwrite another frame.
+    folder = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o666, dir_fd=folder)
+        try:
+            with open(fd, "wb", closefd=False) as output:
+                output.write(data)
+            os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=folder, follow_symlinks=True)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(folder)
 
 
 def save_scan_dng(request, path):
@@ -5085,7 +5314,32 @@ def _poll_download(idle):
         display.controls.finish_frame(job, data)
 
 
+def _release_late_request(job):
+    try:
+        job.get_result().release()
+    except Exception:
+        logging.exception("Camera request failed after timeout")
+
+
+def _capture_before(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Camera deadline expired")
+    job = camera.capture_request(wait=False)
+    try:
+        request = job.get_result(timeout=remaining)
+    except TimeoutError:
+        # The camera may still complete the queued job. Return its buffer once.
+        threading.Thread(target=_release_late_request, args=(job,), daemon=True).start()
+        raise
+    if time.monotonic() >= deadline:
+        request.release()
+        raise TimeoutError("Late camera request")
+    return request
+
+
 def _capture_settled(stop_ns):
+    deadline = time.monotonic() + 4.5
     # Picamera2 uses SensorTimestamp minus ExposureTime for the first row.
     # A queued image can arrive late enough to pass a wall-clock delay.
     cutoff_ns = stop_ns + FILM_SETTLE_NS
@@ -5093,12 +5347,12 @@ def _capture_settled(stop_ns):
     if state.warmup_needed:
         minimum = 5
     for _ in range(minimum):
-        camera.capture_request().release()
+        _capture_before(deadline).release()
 
     tolerance = max(200, int(shutter_speed * 0.05))
     # Stop on persistent camera or clock errors instead of advancing with a suspect frame.
     for _ in range(12):
-        candidate = camera.capture_request()
+        candidate = _capture_before(deadline)
         accepted = False
         try:
             meta = candidate.get_metadata()
@@ -5120,34 +5374,45 @@ def _capture_settled(stop_ns):
 def shoot_raw(arg_bytes):
     sequence = int.from_bytes(arg_bytes[:2], "little")
     if not state.scanning:
-        if not state.continue_dir:
-            tell_arduino(Command.SCAN_REJECTED)
+        status = _read_transport_status()
+        if not status or not status.shooting or sequence != status.sequence:
             return
-        # --continue-at can resume a shot still waiting on the controller.
+        if not state.continue_dir or shutting_down or power_warning_active:
+            _end_transport(Command.ABORT_SCAN, status.token)
+            return
+        state.token = status.token
         state.scanning = True
+        state.last_progress = time.monotonic()
         state.frame_sequence = sequence
-        set_lamp_on()
     if sequence != state.frame_sequence:
         if sequence == ((state.frame_sequence - 1) & 0xffff):
-            logging.info("Repeated SHOOT %d, frame %d already saved", sequence, state.raw_count - 1)
+            logging.debug("Repeated SHOOT %d, frame %d already saved", sequence, state.raw_count - 1)
             say_ready()
         else:
             logging.warning("Ignoring shot %d, expected %d", sequence, state.frame_sequence)
         return
     global _last_shoot_raw_end_time
-    if no_camera or shutter_speed is None:
+    if no_camera or shutter_speed is None or shutting_down or power_warning_active:
         state.stop_scan()
         return
     stop_ns = time.monotonic_ns()
-    camera_start()
-    if state.raws_path is None or not os.path.isdir(os.path.dirname(state.raws_path)):
-        logging.error("RAWs path inaccessible; stopping scan")
-        state.stop_scan()
-        return
-    camera.set_controls(_exposure_controls())
     request = None
     try:
+        if state.continue_dir and not preview_zoom:
+            set_lamp_on()
+        if state.raws_path is None or not os.path.isdir(os.path.dirname(state.raws_path)):
+            raise OSError("RAWs path inaccessible")
+        camera_start()
+        camera.set_controls(_exposure_controls())
         request = _capture_settled(stop_ns)
+        status = _read_transport_status()
+        if (not status or not status.armed or not status.lit or status.fault
+                or status.token != state.token or status.sequence != sequence
+                or not (status.shooting or status.stopping)):
+            logging.error("Cannot confirm illumination for frame %d", state.raw_count)
+            state.stop_scan()
+            show_screen("transport-error")
+            return
         save_scan_dng(request, state.raws_path.format(state.raw_count))
         display.capture(request)
     except Exception:
@@ -5159,6 +5424,7 @@ def shoot_raw(arg_bytes):
         if request is not None:
             request.release()
     state.raw_count += 1
+    state.last_progress = time.monotonic()
     display.advances += 1
     state.frame_sequence = (state.frame_sequence + 1) & 0xffff
     now = time.time()
@@ -5188,8 +5454,10 @@ def shoot_raw(arg_bytes):
             _format_shutter_speed(shutter_speed),
         )
     _last_shoot_raw_end_time = now
-    check_available_disk_space()
-    say_ready()
+    if status.stopping:
+        state.stop_scan(arg_bytes)
+    else:
+        say_ready()
 
 def _trial_exposure(shutter):
     global raw_preview
@@ -5298,6 +5566,10 @@ def _exposure_sample(arg_bytes, *, idle=False):
     if state.scanning:
         return
     if not state.calibration and state.locked_pot is None:
+        if idle and state.manual_pot is not None:
+            threshold = 3 if preview_zoom == 1 else 8
+            if abs(int.from_bytes(arg_bytes[:2], "little") - state.manual_pot) < threshold:
+                return
         set_exposure(arg_bytes)
         return
     pot = arg_bytes[1] << 8 | arg_bytes[0]
@@ -5335,6 +5607,7 @@ def set_exposure(arg_bytes):
         return False
 
     _cancel_flat()
+    state.manual_pot = exposure_val
     saved = _load_exposure_lock() if shutter_speed is None else None
     if saved:
         speed, state.locked_pot = saved
@@ -5357,7 +5630,7 @@ def _send_remote_button(stop_only=False):
         state.stop_requested = True
     if stop_only and state.stop_requested:
         button = monitor.BUTTONS["stop"]
-    if button is None or sleep_mode or shutting_down or mcu_flash_in_progress:
+    if button is None or sleep_mode or shutting_down or mcu_flash_in_progress or state.needs_setup:
         return False
     try:
         # A failed write may already have reached the controller. Never repeat a step.
@@ -5373,20 +5646,26 @@ def _send_remote_button(stop_only=False):
 
 
 def say_ready():
+    if shutting_down or power_warning_active or state.needs_setup:
+        if state.scanning:
+            state.stop_scan()
+        return False
     if _send_remote_button(stop_only=True) or state.stop_requested:
-        return True
-    if not state.scanning:
         return False
-    number = state.frame_sequence
-    packet = [Command.READY_FRAME.value, number & 0xff, number >> 8]
-    try:
-        arduino.write_i2c_block_data(arduino_i2c_address, packet[0], packet[1:] + [_crc8(packet)])
-        return True
-    except OSError as exc:
-        # If the write arrived, the motor is already advancing. Otherwise the
-        # controller repeats its last request on the next poll.
-        logging.warning("READY %d write failed (%s), polling again", number, exc)
+    if not state.scanning or not check_available_disk_space():
         return False
+    if not state.continue_dir and state.flat_dng is not None:
+        try:
+            _write_dng(state.raws_path.format(0), state.flat_dng)
+        except OSError:
+            logging.exception("Could not save the empty gate. Continuing with frame 1.")
+        state.flat_dng = None
+        if not check_available_disk_space():
+            return False
+    if shutting_down or power_warning_active or state.needs_setup:
+        state.stop_scan()
+        return False
+    return _transport_write(Command.READY_FRAME, state.token, struct.pack("<H", state.frame_sequence))
 
 
 # Now let's go
@@ -5512,9 +5791,18 @@ def setup():
     if storage_location == 1 and os.path.ismount("/mnt/usb"):
         _check_usb_filesystem()
 
-    # Switch lsyncd to the right config for the selected storage target.
-    # When storage_location==1 and USB not mounted, this blocks until user plugs USB.
-    switch_lsyncd_config(storage_location)
+    # A service restart can leave an earlier roll waiting in the same RAM disk.
+    if _ramdisk_has_files():
+        active = os.path.realpath(LSYNCD_ACTIVE_CONF)
+        if active in (LSYNCD_CONF_LOCAL, LSYNCD_CONF_NET):
+            storage_location = int(active == LSYNCD_CONF_LOCAL)
+            _switch_lsyncd_config(storage_location)
+        else:
+            logging.error("Cannot identify the target for pending frames")
+            show_screen("storage-error")
+            state.target_failed = True
+    else:
+        switch_lsyncd_config(storage_location)
 
     if storage_location != 1:
         sync_usb_resources(_is_paired())
@@ -5558,9 +5846,7 @@ def setup():
     _eeprom_backup_all()
     awb_stored_idx = _load_awb_setting()
     time.sleep(0.1)  # let I2C bus settle after EEPROM operations
-    _send_motor_calib_to_arduino(_load_motor_calib())
     filmend_stored_idx = _load_filmend_setting()
-    _send_filmend_mode_to_arduino(filmend_stored_idx)
 
     # Seed pairing file mtimes so the first loop() check doesn't trigger a spurious backup
     for path in EEPROM_PAIRING_FILES:
@@ -5599,9 +5885,8 @@ def setup():
         show_ready_to_scan()
     else:
         show_screen("no-host-computer-paired-yet")
-    tell_arduino(Command.TELL_INITVALUES)
-    logging.info("Asked Controller about the initial values. ")
-
+    # The first main-loop iteration verifies configuration after CLI recovery options.
+    state.needs_setup = True
     ssh_subprocess = None
 
 def _check_pairing_file_mtimes() -> None:
@@ -5632,6 +5917,13 @@ def loop():
         time.sleep(0.05)
         return
 
+    if shutting_down:
+        if state.scanning:
+            state.stop_scan()
+        return
+    if state.needs_setup:
+        _configure_controller()
+        return
     _check_pairing_file_mtimes()
     poll_ssh_subprocess()
 
@@ -5644,10 +5936,30 @@ def loop():
         logging.warning("No usable preview for exposure calibration")
         _end_calibration(failed=True)
     command = None
+    if received is not None and received[0] == Command.NEEDS_SETUP.value:
+        if state.scanning:
+            state.stop_scan()
+            show_screen("transport-error")
+        state.reset_gate()
+        _configure_controller()
+        return
+    if received is not None and received[0] == Command.STOP_SCAN.value:
+        state.stop_scan(received[1:])
+        return
+    if state.scanning and state.disk_wait:
+        if time.monotonic() - state.disk_wait.started >= 60:
+            state.stop_scan()
+            logging.error("Storage pause exceeded one minute")
+            show_screen("storage-error")
+            return
+    elif state.scanning and state.last_progress is not None:
+        if time.monotonic() - state.last_progress >= 15:
+            logging.error("No scan progress for 15 seconds")
+            state.stop_scan()
+            show_screen("transport-error")
+            return
     if received is None:
         _cancel_flat()
-        if state.scanning:
-            say_ready()
         return
     # Log all non-IDLE commands for diagnostics
     if received[0] != Command.IDLE.value:
@@ -5689,10 +6001,13 @@ def loop():
         ):
             _end_calibration()
         if command == Command.IDLE:
-            if received[3] in (1, 2) and (state.calibration or state.locked_pot is not None):
+            if received[3] in (1, 2):
                 _exposure_sample(received[1:], idle=True)
             if received[3] != 2:
                 _poll_flat()
+            return
+        if command == Command.START_SCAN:
+            state.start_scan(received[1:])
             return
         # Menu system commands
         if command == Command.MENU_ENTER:
@@ -5863,9 +6178,7 @@ def loop():
             return
         if command == Command.MOTOR_CALIB_RESULT:
             menu_mode = False
-            calib_value = received[1] if len(received) > 1 else 255
-            logging.info("motor calib: received result motorMinDuty=%d from Arduino", calib_value)
-            _save_motor_calib(calib_value)
+            _motor_calib_result(received)
             return
         if command == Command.BOARD_REV:
             signature = Command.REMOTE_BUTTON.value
@@ -5890,8 +6203,6 @@ def loop():
             Command.SHOOT_RAW: shoot_raw,
             Command.LAMP_ON: set_lamp_on,
             Command.LAMP_OFF: set_lamp_off,
-            Command.START_SCAN: state.start_scan,
-            Command.STOP_SCAN: state.stop_scan,
             Command.SET_EXP: _exposure_sample,
             Command.TOGGLE_EXPOSURE: toggle_exposure,
             Command.SHOW_INSERT_FILM: showInsertFilm,
@@ -5902,8 +6213,7 @@ def loop():
         if func is not None:
             # When any menu/submenu is active, ignore scan-time commands that
             # would overwrite the menu screen (e.g. a stale SET_INITVALUES).
-            if menu_mode or update_mode or pairing_mode or awb_mode \
-                    or target_mode or wifi_mode or unpair_mode or logs_mode:
+            if _menu_active():
                 logging.debug("Ignoring %s while in menu/submenu mode", command)
                 return
             func(received[1:])
@@ -5929,7 +6239,6 @@ if __name__ == '__main__':
         state.warmup_needed = True
 
     try:
-        last_disk_check = 0.0
         last_usb_check = 0.0
         last_resolution_check = 0.0
         while True:
@@ -5981,9 +6290,6 @@ if __name__ == '__main__':
             loop()
             _send_remote_button()
             if not no_camera:
-                if now - last_disk_check >= (1.0 if state.scanning else 3.0):
-                    check_available_disk_space()
-                    last_disk_check = now
                 _check_usb_power_warning()
                 if (
                     not state.scanning
@@ -6013,6 +6319,8 @@ if __name__ == '__main__':
     finally:
         shutting_down = True
         _start_shutdown_timer()
+        if state.scanning:
+            state.stop_scan()
         if shutdown_requested_at is not None:
             logging.info("Shutdown requested; elapsed %.2fs", time.monotonic() - shutdown_requested_at)
         try:

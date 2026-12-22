@@ -9,6 +9,10 @@
   "exposure.manual": "Hold 💡 for manual exposure",
   "exposure.failed": "Measurement failed. Manual exposure",
 
+  "screen.controller-error.title": "Check controller settings",
+  "screen.transport-error.title": "Transport stopped",
+  "screen.transport-error.description": "Check the controller and film position.",
+  "screen.storage-error.title": "File transfer stalled",
   "screen.dng-error.title": "Could not save DNG",
   "screen.insert-film.title": "Insert Film",
   "screen.no-drive-connected.title": "Connect\nUSB Drive",

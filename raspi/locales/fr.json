@@ -9,6 +9,10 @@
   "exposure.manual": "Maintenez 💡 pour revenir en mode manuel",
   "exposure.failed": "Échec de la mesure. Exposition manuelle",
 
+  "screen.controller-error.title": "Vérifiez les réglages du contrôleur",
+  "screen.transport-error.title": "Transport arrêté",
+  "screen.transport-error.description": "Vérifiez le contrôleur et la position du film.",
+  "screen.storage-error.title": "Transfert bloqué",
   "screen.dng-error.title": "DNG non enregistr\u00e9",
   "screen.insert-film.title": "Ins\u00e9rer le film",
   "screen.no-drive-connected.title": "Connecter\nun disque USB",

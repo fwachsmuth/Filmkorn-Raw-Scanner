@@ -42,7 +42,7 @@ enum ControlButton {
 };
 
 // Define the motor states
-enum MotorState {
+enum MotorState : int8_t {
   REV = -1,
   STOPPED,
   FWD
@@ -62,7 +62,7 @@ enum MotorState {
 #define EXPOSURE_POT    A6
 #define REV_PIN         A7   // Board revision: voltage divider 10k to GND, R51 (VCC to A7) per revision
 
-enum Command
+enum Command : uint8_t
 {
   CMD_NONE,
 
@@ -125,8 +125,7 @@ enum Command
 
   // Motor calibration (bidirectional)
   CMD_CALIB_MOTOR_START = 61,    // Arduino → Pi: calibration starting (Pi shows status screen, exits menu)
-  CMD_SET_MOTOR_CALIB = 59,      // Pi → Arduino: [motorMinDuty] — apply stored calibration on startup
-  CMD_MOTOR_CALIB_RESULT = 60,   // Arduino → Pi: [motorMinDuty] — calibration result to save as dotfile
+  CMD_MOTOR_CALIB_RESULT = 60,   // Arduino → Pi: [duty, ~duty, CRC-8] with 255 for failure
 
   // Raspi to Arduino
   // 128 was an unnumbered READY. It must never start the motor.
@@ -151,7 +150,6 @@ enum Command
   CMD_FILMEND_NEXT     = 69,   // Arduino → Pi
   CMD_FILMEND_CONFIRM  = 70,   // Arduino → Pi
   CMD_FILMEND_CANCEL   = 71,   // Arduino → Pi
-  CMD_SET_FILMEND_MODE = 72,   // Pi → Arduino: [mode] — apply stored film-end sensor mode
   CMD_FILMEND_EXIT     = 138,  // Pi → Arduino: exit film-end sensor submenu
 
   // Board revision (bidirectional)
@@ -164,10 +162,16 @@ enum Command
   CMD_REMOTE_CANCEL    = 79,
   CMD_TELL_BOARD_REV   = 139,  // Pi → Arduino: request board revision
   CMD_REMOTE_BUTTON    = 140,
-  CMD_READY_FRAME      = 141  // [sequence low, sequence high, CRC-8]
+  CMD_READY_FRAME      = 141,
+  CMD_TRANSPORT_STATUS = 142,
+  CMD_CONFIGURE        = 143,
+  CMD_ARM              = 144,
+  CMD_ABORT_SCAN       = 145,
+  CMD_STEP_TIMING      = 146,
+  CMD_NEEDS_SETUP      = 82
 };
 
-enum ZoomMode {
+enum ZoomMode : uint8_t {
   Z1_1, //  1:1
   Z3_1, //  3:1
   Z10_1 // 10:1
@@ -213,7 +217,7 @@ enum MenuItem {
 // Define some global variables
 volatile uint8_t motorMinDuty = 100;     // lower bound for pot mapping; updated by calibration
 volatile uint8_t calibrationResult = 255;  // Failure, never a motor setting.
-uint8_t fps18MotorPower = 0;
+volatile uint8_t fps18MotorPower = 0;
 uint8_t singleStepMotorPower = 0;
 volatile int16_t exposurePot = 0;
 volatile int16_t lastSentExposurePot = -100;  // Force the first update.
@@ -230,11 +234,11 @@ uint32_t fwdFilmInsertedSince = 0;  // when film first seen inserted in RUNFWD (
 
 int dummyread; // for throw-away ADC reads (avoids multiplex-carryover of S&H cap charges)
 
-bool lampMode = false;
-bool lampModeBeforeScan = false;  // saved on SCAN entry, restored on SCAN_REJECTED
+volatile bool lampMode = false;
+volatile bool lampModeBeforeScan = false;  // saved on SCAN entry, restored on SCAN_REJECTED
 volatile bool isScanning = false;
 uint8_t scanExtraFrames = 0;  // frames to continue after film end detected
-uint8_t filmEjectAdvances = 0;  // advances to eject film after scanning done
+volatile uint8_t filmEjectAdvances = 0;  // advances to eject film after scanning done
 volatile bool singleStepInProgress = false;  // true while single-step motor advance is running
 volatile uint32_t stepStarted = 0;
 uint8_t scanFilmEndCount = 0;  // consecutive film-end reads needed to trigger end-of-roll
@@ -246,7 +250,7 @@ bool targetMode = false;
 bool wifiMode = false;
 bool localeMode = false;
 bool filmEndMenuMode = false;
-uint8_t filmEndSensorMode = FILMEND_NORMAL;
+volatile uint8_t filmEndSensorMode = FILMEND_NORMAL;
 volatile bool targetReenterPending = false;
 uint32_t pairingModeEnteredAt = 0;
 bool pairingCancelPending = false;
@@ -266,6 +270,23 @@ uint32_t lightPressedAt = 0;
 volatile bool piIsReady = false;
 volatile uint16_t frameSequence = 0;
 volatile uint8_t scanCheck = 0;
+volatile uint32_t transportToken = 0;  // Pi seed, incremented for each new roll.
+volatile bool armed = false;
+volatile uint8_t statusRequested = 0;
+volatile bool abortPending = false;
+volatile bool scanFault = false;
+volatile uint32_t lastScanPoll = 0;
+volatile uint32_t lastAdvance = 0;
+volatile uint16_t startPot = 0;
+volatile uint32_t shortestStep, longestStep;
+volatile uint32_t lastStepTicks = 0;
+volatile uint32_t eyeTicks = UINT32_MAX;
+volatile uint16_t eyeSequence = 0;
+volatile uint8_t lastStepPower = 0;
+// The same mark presents a different falling edge in each direction.
+enum ShaftIndex : uint8_t { INDEX_UNKNOWN, INDEX_FORWARD, INDEX_REVERSE };
+volatile ShaftIndex shaftIndex = INDEX_UNKNOWN;
+volatile ShaftIndex stepDirection = INDEX_FORWARD;
 
 // A zero tag selects the old Pi's raw read protocol. New tags are 0xE0..0xEF.
 const uint8_t EEPROM_BUSY = 0xF0;
@@ -336,7 +357,7 @@ void readAndPrintBoardRevision() {
 ControlButton currentButton = NONE;
 ControlButton prevButton = NONE;
 uint8_t currentMotor = 0;
-MotorState motorState = STOPPED;
+volatile MotorState motorState = STOPPED;
 volatile Command nextPiCmd = CMD_NONE;
 
 // The Pi sends one edge, never a repeating key. Only an existing remote
@@ -347,7 +368,7 @@ volatile uint32_t remoteReceived = 0;
 volatile bool remoteRun = false;
 uint32_t remoteRenewed = 0;
 
-ZoomMode zoomMode = Z1_1;
+volatile ZoomMode zoomMode = Z1_1;
 
 // Timer 0 prescaler is set to 1 in setup() to raise the PWM frequency on motor
 // pins 5 & 6 from ~980 Hz (audible) to ~62.5 kHz (inaudible). As a side effect,
@@ -373,7 +394,7 @@ void setup() {
 
   Serial.begin(115200);
 
-  // motorMinDuty default (100) is used until Pi sends CMD_SET_MOTOR_CALIB at startup
+  // The Pi verifies the speed floor and sensor mode before arming the transport.
   // (EEPROM_CALIB_ADDR / EEPROM_MAGIC_ADDR bytes 0-1 are kept unused for layout compatibility)
 
   pinMode(BUTTONS_A_PIN, INPUT);
@@ -464,34 +485,69 @@ void prepareEEPROMReply() {
 }
 
 bool stepTimedOut() {
-  return (uint32_t)(millis() - stepStarted) >= 2000 * TIMER0_PRESCALER_SCALE;
+  return (uint32_t)(millis() - stepStarted) >= longestStep;
+}
+
+bool transportActive() {
+  return isScanning || motorState != STOPPED || singleStepInProgress || filmEjectAdvances;
+}
+
+bool transportStopRequested() {
+  dummyread = analogRead(BUTTONS_B_PIN);
+  return analogRead(BUTTONS_B_PIN) > 990 || remotePending == STOP ||
+         (remoteRun && remotePending == REMOTE_RELEASE);
+}
+
+void stopTransport() {
+  filmEjectAdvances = 0;
+  if (isScanning) stopScanning();
+  else stopMotor();
 }
 
 void loop() {
+  if (abortPending) {
+    stopMotor();
+    filmEjectAdvances = 0;
+    abortPending = false;
+    return;
+  }
+  bool lostContact;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    uint32_t now = millis();
+    lostContact = isScanning && ((uint32_t)(now - lastScanPoll) >= 15000 * TIMER0_PRESCALER_SCALE ||
+                                 (uint32_t)(now - lastAdvance) >= 90000 * TIMER0_PRESCALER_SCALE);
+  }
+  if (isScanning && (scanFault || lostContact)) {
+    scanFault = true;
+    stopTransport();
+    return;
+  }
   if (singleStepInProgress && stepTimedOut()) {
     bool stalled = false;
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
       // A completed step may have won the race with this check.
       if (singleStepInProgress) {
         detachInterrupt(digitalPinToInterrupt(EYE_PIN));
-        filmEjectAdvances = 0;
         remotePending = 0;
         stalled = true;
       }
     }
     if (stalled) {
-      if (isScanning) stopScanning();
-      else stopMotor();
+      if (isScanning) scanFault = true;
+      stopTransport();
       Serial.println(F("Step aborted: missing eye pulse"));
       return;
     }
   }
   if (remoteRun && (uint32_t)(millis() - remoteRenewed) >= 1000 * TIMER0_PRESCALER_SCALE)
     stopMotor();
-  if (!updateMode && scaledMillis() < bootIgnoreUntil) {
-    currentButton = pollButtons();
-    prevButton = currentButton;
-    return;
+  if (bootIgnoreUntil) {
+    if (!updateMode && scaledMillis() < bootIgnoreUntil) {
+      currentButton = pollButtons();
+      prevButton = currentButton;
+      return;
+    }
+    bootIgnoreUntil = 0;  // Timer 0 wraps during long sessions.
   }
 
   // Handle deferred EEPROM write request from i2cReceive ISR.
@@ -501,6 +557,7 @@ void loop() {
     uint16_t offset = eepromWriteOffset;
     uint8_t length = eepromWriteLen;
     for (uint8_t i = 0; i < length; i++) {
+      if (transportActive() && transportStopRequested()) stopTransport();
       EEPROM.update(EEPROM_BACKUP_BASE_ADDR + offset + i, eepromWriteBuf[i]);
     }
     if (length == 1 && offset == 0 && eepromWriteBuf[0] == 0x00) {
@@ -511,6 +568,12 @@ void loop() {
   // Finish a queued write before preparing its readback.
   if (eepromReadPending && !eepromWritePending)
     prepareEEPROMReply();
+
+  // No button or sensor notification may replace a terminal request.
+  if (!armed || nextPiCmd == CMD_STOP_SCAN) {
+    prevButton = pollButtons();
+    return;
+  }
 
   // Handle deferred target re-enter from i2cReceive ISR
   if (targetReenterPending) {
@@ -536,15 +599,13 @@ void loop() {
 
   // Handle menu system
   if (menuState != MENU_IDLE) {
+    if (transportActive() && transportStopRequested()) stopTransport();
     handleMenuSystem();
     return;
   }
 
-  // Check for long-press STOP button to enter menu (only when idle/ready)
-  // We need to check raw ADC value directly, not pollButtons(), because pollButtons()
-  // only detects edge transitions and won't continuously return STOP while held
-  // Only check for long-press if we're truly idle (not scanning, motor stopped, no single step)
-  if (!isScanning && motorState == STOPPED && !singleStepInProgress) {
+  // Only the physical button can open settings by holding STOP while idle.
+  if (!transportActive()) {
     dummyread = analogRead(BUTTONS_B_PIN);
     int buttonBankB = analogRead(BUTTONS_B_PIN);
     bool stopButtonCurrentlyPressed = (buttonBankB > 990);  // STOP button threshold
@@ -589,8 +650,14 @@ void loop() {
     openSettings();
     return;
   }
-  if (currentButton == STOP) filmEjectAdvances = 0;
-  if (isScanning && currentButton != STOP && piIsReady && nextPiCmd != CMD_STOP_SCAN && !singleStepInProgress)
+  // STOP takes priority even between eject steps or without a button release.
+  if (currentButton == STOP) {
+    prevButton = STOP;
+    if (transportActive()) stopTransport();
+    return;
+  }
+  if (abortPending || (isScanning && scanFault)) return;
+  if (isScanning && piIsReady && nextPiCmd != CMD_STOP_SCAN && !singleStepInProgress)
   {
     piIsReady = false;
     // Prepare the reply before motion so neither the eye nor the poll ISR needs a CRC loop.
@@ -619,9 +686,10 @@ void loop() {
       if (scanExtraFrames == 0)
       {
         Serial.println(F("Extra frames done - stopping scan, ejecting film"));
-        stopScanning();
-        filmEjectAdvances = 15;  // start eject phase
-        motorFWD1();  // start first eject advance
+        filmEjectAdvances = 15;
+        stopScanning();  // STOP during the acknowledgement wait cancels ejection.
+        if (filmEjectAdvances) motorFWD1();
+        return;
       }
       else
       {
@@ -657,27 +725,10 @@ void loop() {
   if (currentButton != prevButton) {
     prevButton = currentButton;
 
-    if ((!isScanning && !singleStepInProgress) || currentButton == STOP) {
+    if (armed && !abortPending && !isScanning && !singleStepInProgress && !filmEjectAdvances) {
       switch (currentButton) {
         case NONE:
         default:
-          break;
-        case STOP:
-          // Only trigger normal STOP action if we're not actively timing a long-press
-          // If stopButtonPressed is true, we're timing a long-press, so don't trigger normal action
-          // The long-press handler will either enter menu (if held long enough) or do nothing
-          // Note: stopButtonPressed is reset when button is released, so normal STOP will work after release
-          if (!stopButtonPressed) {
-            if (isScanning) {
-              stopScanning();
-            } else {
-              stopMotor();
-            }
-          } else {
-            // We're timing a long-press, but user released before threshold
-            // The long-press handler will reset stopButtonPressed, so next press will work
-            Serial.println(F("STOP: ignoring (long-press timing)"));
-          }
           break;
         case ZOOM:
           setZoomMode((zoomMode == Z10_1) ? Z1_1 : (ZoomMode)((uint8_t)zoomMode + 1));
@@ -695,8 +746,7 @@ void loop() {
           break;
         case RUNREV:
           transportMoved = true;
-          if (motorState == FWD)
-            stopBriefly();
+          if (motorState == FWD && !stopBriefly()) break;
           motorState = REV;
           Serial.print(F("Motor: << at Speed "));
           Serial.println(fps18MotorPower);
@@ -724,9 +774,7 @@ void loop() {
           break;
         case RUNFWD:
           transportMoved = true;
-          if (motorState == REV) {
-            stopBriefly();
-          }
+          if (motorState == REV && !stopBriefly()) break;
           motorState = FWD;
           // Start 30s countdown only if film is present now; else 0 until we see film in readFilmEndSensor (avoids stale value from previous run)
           fwdFilmInsertedSince = readFilmEndPin() ? scaledMillis() : 0;
@@ -735,20 +783,30 @@ void loop() {
           motorFwd();
           break;
         case SCAN:
-          if (singleStepInProgress) break;
+          // As with remote winding, brake first. A fresh press starts the scan.
+          if (motorState != STOPPED) {
+            stopMotor();
+            break;
+          }
           lampModeBeforeScan = lampMode;
           scanExtraFrames = 0;  // reset extra frames counter
           scanFilmEndCount = 0;  // reset film end debounce counter
           filmEjectAdvances = 0;  // cancel any pending eject
+          startPot = sampleExposurePot();
+          lastStepTicks = 0;
+          setLampMode(true);
           // Skip the number a late READY from the previous roll could carry.
           ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+            ++transportToken;
+            if (!transportToken) ++transportToken;
+            scanFault = false;
+            lastAdvance = lastScanPoll = millis();
             frameSequence += 2;
             scanCheck = frameCRC(CMD_START_SCAN, frameSequence);
             piIsReady = false;
             isScanning = true;
             nextPiCmd = CMD_START_SCAN;
           }
-          setLampMode(true);
           break;
       }
     } 
@@ -760,21 +818,24 @@ void loop() {
     }
   }
 
-  if (motorState == FWD || motorState == REV) {
+  if (!isScanning && !singleStepInProgress && motorState != STOPPED) {
     analogWrite(currentMotor, fps18MotorPower);
   }
 }
 
-void readExposurePot() {
+uint16_t sampleExposurePot() {
   // Let the ADC settle after sampling the motor pots.
   dummyread = analogRead(EXPOSURE_POT);
   dummyread = analogRead(EXPOSURE_POT);
-  const bool fine = lampMode && zoomMode == Z1_1;
-  const int16_t threshold = fine ? 3 : 8;
   int16_t value = 0;
   for (uint8_t i = 0; i < 4; ++i)
     value += analogRead(EXPOSURE_POT);
-  value = (value + 2) / 4;
+  return (value + 2) / 4;
+}
+
+void readExposurePot() {
+  int16_t value = sampleExposurePot();
+  const int16_t threshold = lampMode && zoomMode == Z1_1 ? 3 : 8;
 
   // Only replace exposure updates. Other commands take priority until the Pi polls.
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
@@ -1218,13 +1279,27 @@ void handleMenuSystem() {
 #define RAMP_STEP_CONT    3    // PWM units per step for continuous run
 #define RAMP_MS_CONT      5    // ms per step  →  ~200 ms total
 
+// Keep checking STOP while the normal button loop is suspended.
+bool waitForMotor(uint16_t ms) {
+  uint32_t start = millis();
+  do {
+    scaledDelay(5);
+    if (transportStopRequested()) return false;
+  } while ((uint32_t)(millis() - start) < ms * TIMER0_PRESCALER_SCALE);
+  return true;
+}
+
 // Ramp a motor pin from fromDuty up to toDuty in 'step' PWM increments,
 // pausing stepMs ms between each. The inactive pin must already be 0.
 void motorRamp(uint8_t pin, uint8_t fromDuty, uint8_t toDuty,
                uint8_t step, unsigned long stepMs) {
+  shaftIndex = INDEX_UNKNOWN;
   for (int d = fromDuty; d < (int)toDuty; d += step) {
     analogWrite(pin, (uint8_t)min(d, (int)toDuty));
-    scaledDelay(stepMs);
+    if (!waitForMotor(stepMs)) {
+      stopMotor();
+      return;
+    }
   }
   analogWrite(pin, toDuty);  // land exactly on target
 }
@@ -1234,61 +1309,53 @@ void motorRamp(uint8_t pin, uint8_t fromDuty, uint8_t toDuty,
 #define CALIB_TIMEOUT_MS 1000  // ms without eye pulse → motor considered stalled
 #define CALIB_BUFFER     15    // safety margin added on top of stall duty cycle
 
-void calibrateMotor() {
-  Serial.println(F("Calib: starting motor sweep"));
-  calibrationResult = 255;
+bool calibrationPulse(uint16_t timeoutMs, bool &cancelled) {
+  uint32_t start = millis();
+  uint32_t lastCheck = start;
+  uint8_t lastEye = digitalRead(EYE_PIN);
+  while ((uint32_t)(millis() - start) < timeoutMs * TIMER0_PRESCALER_SCALE) {
+    uint8_t eye = digitalRead(EYE_PIN);
+    if (lastEye == HIGH && eye == LOW) return true;
+    lastEye = eye;
+    if ((uint32_t)(millis() - lastCheck) >= 5 * TIMER0_PRESCALER_SCALE) {
+      if (transportStopRequested()) {
+        cancelled = true;
+        return false;
+      }
+      lastCheck = millis();
+    }
+  }
+  return false;
+}
 
-  // Spin up at full speed, wait up to 3 s for first EYE_PIN FALLING edge
+uint8_t measureMotorMinimum() {
+  if (transportStopRequested()) return 255;
   analogWrite(MOTOR_A_PIN, 255);
   analogWrite(MOTOR_B_PIN, 0);
-
-  uint32_t t0 = scaledMillis();
-  bool seenPulse = false;
-  uint8_t lastEye = digitalRead(EYE_PIN);
-  while (scaledMillis() - t0 < 3000) {
-    uint8_t eye = digitalRead(EYE_PIN);
-    if (lastEye == HIGH && eye == LOW) { seenPulse = true; break; }
-    lastEye = eye;
-  }
-
-  if (!seenPulse) {
-    Serial.println(F("Calib: no EYE pulse - aborted (film loaded?)"));
-    stopMotor();
-    nextPiCmd = CMD_MOTOR_CALIB_RESULT;
-    return;
-  }
+  bool cancelled = false;
+  if (!calibrationPulse(3000, cancelled)) return 255;
 
   // Sweep duty cycle down from 255 until the motor stalls
   uint8_t stalledAt = 30;  // fallback if motor never stalls within sweep range
   for (uint8_t duty = 255; duty >= 30; duty -= CALIB_STEP) {
     analogWrite(MOTOR_A_PIN, duty);
-    scaledDelay(CALIB_STEP_MS);
-
-    // Watch for a pulse within CALIB_TIMEOUT_MS
-    uint32_t tCheck = scaledMillis();
-    bool pulse = false;
-    lastEye = digitalRead(EYE_PIN);
-    while (scaledMillis() - tCheck < CALIB_TIMEOUT_MS) {
-      uint8_t eye = digitalRead(EYE_PIN);
-      if (lastEye == HIGH && eye == LOW) { pulse = true; break; }
-      lastEye = eye;
-    }
-
-    if (!pulse) {
+    if (!waitForMotor(CALIB_STEP_MS)) return 255;
+    if (!calibrationPulse(CALIB_TIMEOUT_MS, cancelled)) {
+      if (cancelled || transportStopRequested()) return 255;
       stalledAt = duty;
-      Serial.print(F("Calib: stalled at duty "));
-      Serial.println(duty);
       break;
     }
   }
+  return min((uint16_t)stalledAt + CALIB_BUFFER, (uint16_t)255);
+}
 
+void calibrateMotor() {
+  Serial.println(F("Calib: starting motor sweep"));
+  shaftIndex = INDEX_UNKNOWN;
+  uint8_t newMin = measureMotorMinimum();
   stopMotor();
-
-  uint8_t newMin = (uint8_t)min((uint16_t)stalledAt + CALIB_BUFFER, (uint16_t)255);
-  if (newMin < 255) {
-    motorMinDuty = newMin;
-    calibrationResult = newMin;
-  }
+  calibrationResult = newMin;
+  if (newMin < 255) motorMinDuty = newMin;
   Serial.print(F("Calib: motorMinDuty = "));
   Serial.println(motorMinDuty);
 
@@ -1298,21 +1365,21 @@ void calibrateMotor() {
 
 void stopMotor() {
   detachInterrupt(digitalPinToInterrupt(EYE_PIN));
+  if (singleStepInProgress) shaftIndex = INDEX_UNKNOWN;
   remoteRun = false;
   motorState = STOPPED;
   fwdFilmInsertedSince = 0;  // next RUNFWD run starts with fresh 30s countdown
   singleStepInProgress = false;
-  Serial.println(F("Motor: Stop"));
-
   digitalWrite(MOTOR_A_PIN, HIGH);
   digitalWrite(MOTOR_B_PIN, HIGH);
+  Serial.println(F("Motor: Stop"));
 }
 
-void stopBriefly() {
+bool stopBriefly() {
   // This makes direct direction changes less harsh
   stopMotor();
   Serial.println(F("(Briefly...)"));
-  scaledDelay(250);
+  return waitForMotor(250);
 }
 
 void setLampMode(bool mode) {
@@ -1349,23 +1416,36 @@ void setZoomMode(ZoomMode mode) {
   Serial.println(zoomMode == Z1_1 ? F("out") : F("in"));
 }
 
-void startStep(uint8_t powerA, uint8_t powerB) {
+void startStep(ShaftIndex direction, uint8_t power) {
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    if (!armed || abortPending || remotePending == STOP || nextPiCmd == CMD_STOP_SCAN) return;
+    // The mark may be directly under the sensor when positioning the shaft.
+    stepDirection = direction;
+    bool fullTurn = shaftIndex == direction;
+    shortestStep = fullTurn ? 10 * TIMER0_PRESCALER_SCALE : 0;
+    longestStep = 2000 * TIMER0_PRESCALER_SCALE;
+    if (fullTurn && isScanning && lastStepTicks && abs((int)power - lastStepPower) <= 3) {
+      if (lastStepTicks / 2 > shortestStep) shortestStep = lastStepTicks / 2;
+      longestStep = min(longestStep, lastStepTicks + lastStepTicks * 3 / 4);
+    }
+    lastStepPower = power;
+    eyeTicks = UINT32_MAX;
+    eyeSequence = frameSequence;
     stepStarted = millis();
     singleStepInProgress = true;
     EIFR = 1;
     attachInterrupt(digitalPinToInterrupt(EYE_PIN), stopMotorISR, FALLING);
-    analogWrite(MOTOR_A_PIN, powerA);
-    analogWrite(MOTOR_B_PIN, powerB);
+    analogWrite(MOTOR_A_PIN, direction == INDEX_FORWARD ? power : 0);
+    analogWrite(MOTOR_B_PIN, direction == INDEX_REVERSE ? power : 0);
   }
 }
 
 void motorFWD1() {
-  startStep(singleStepMotorPower, 0);
+  startStep(INDEX_FORWARD, singleStepMotorPower);
 }
 
 void motorREV1() {
-  startStep(0, singleStepMotorPower);
+  startStep(INDEX_REVERSE, singleStepMotorPower);
 }
 
 void motorFwd() {
@@ -1383,23 +1463,33 @@ void motorRev() {
 }
 
 void stopMotorISR() {
-  if (!singleStepInProgress || stepTimedOut()) return;
+  if (!singleStepInProgress) return;
+  uint32_t duration = millis() - stepStarted;
   motorState = STOPPED;
   fwdFilmInsertedSince = 0;
   singleStepInProgress = false;
   digitalWrite(MOTOR_A_PIN, HIGH);
   digitalWrite(MOTOR_B_PIN, HIGH);
-  detachInterrupt(digitalPinToInterrupt(EYE_PIN));  // prevent spurious re-fires; must run before sei()
-  sei();  // re-enable interrupts so the TWI ISR can respond to any in-flight I2C poll from the Pi.
-          // Safe: EYE_PIN is detached above, so stopMotorISR() cannot re-enter.
-  if (isScanning) {
-    nextPiCmd = CMD_SHOOT_RAW;  // signal Pi only after film is stationary
+  detachInterrupt(digitalPinToInterrupt(EYE_PIN));
+  eyeTicks = duration;  // Preserve even a rejected pulse for timing diagnostics.
+  if (duration < shortestStep || duration >= longestStep) {
+    shaftIndex = INDEX_UNKNOWN;
+    filmEjectAdvances = 0;
+    if (isScanning) scanFault = true;
+  } else {
+    // A positioning edge establishes the index but cannot time a full revolution.
+    if (isScanning) {
+      lastStepTicks = shaftIndex == stepDirection ? duration : 0;
+      nextPiCmd = CMD_SHOOT_RAW;
+    }
+    shaftIndex = stepDirection;
   }
 }
 
 void stopScanning() {
   // Cancel any shot the Pi has not yet picked up. A late READY must not advance the film.
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    if (!isScanning || abortPending) return;
     isScanning = false;
     piIsReady = false;
     detachInterrupt(digitalPinToInterrupt(EYE_PIN));
@@ -1410,11 +1500,19 @@ void stopScanning() {
 
   // Keep the lamp and fan on until the Pi acknowledges STOP after saving the
   // current frame, with a fallback if the Pi loses contact.
-  for (uint16_t ms = 0; nextPiCmd == CMD_STOP_SCAN && ms < 5000; ++ms) {
+  uint32_t started = millis();
+  uint32_t lastCheck = started;
+  while (nextPiCmd == CMD_STOP_SCAN && (uint32_t)(millis() - started) < 5000 * TIMER0_PRESCALER_SCALE) {
     scaledDelay(1);
+    if (filmEjectAdvances && (uint32_t)(millis() - lastCheck) >= 5 * TIMER0_PRESCALER_SCALE) {
+      if (transportStopRequested()) filmEjectAdvances = 0;
+      lastCheck = millis();
+    }
   }
   setLampMode(false);
   zoomMode = Z1_1;
+  if (nextPiCmd == CMD_STOP_SCAN || abortPending ||
+      (filmEjectAdvances && transportStopRequested())) filmEjectAdvances = 0;
 }
 
 ControlButton remoteButton(bool panelFree) {
@@ -1465,7 +1563,15 @@ ControlButton pollButtons() {
   int buttonBankB = analogRead(BUTTONS_B_PIN) ;
   ControlButton buttonChoice = NONE;
 
-  scaledDelay(10); // debounce (since button release bounce is not covered in the FSM)
+  // Brake immediately on STOP and check again before acting on a debounced key.
+  if (buttonBankB <= 990 || menuState != MENU_IDLE || !transportActive())
+    scaledDelay(10);
+  if (menuState == MENU_IDLE && (buttonBankB > 990 || analogRead(BUTTONS_B_PIN) > 990)) {
+    noButtonPressed = false;
+    lightHeld = false;
+    remoteButton(false);
+    return STOP;
+  }
 
   if (noButtonPressed)
   {
@@ -1517,8 +1623,6 @@ ControlButton pollButtons() {
   noButtonPressed = buttonBankA < 2 && buttonBankB < 2;
 
   const ControlButton remote = remoteButton(noButtonPressed && buttonChoice == NONE && !lightHeld);
-  if (buttonBankB > 990 && menuState == MENU_IDLE && (isScanning || remoteRun))
-    return STOP;
   if (remote == STOP) return STOP;
   if (remoteRun && (buttonChoice == RUNFWD || buttonChoice == RUNREV ||
                     buttonChoice == SCAN || buttonChoice == REV1 || buttonChoice == FWD1)) {
@@ -1541,6 +1645,74 @@ void i2cReceive(int howMany) {
   // Drain any excess bytes (safety)
   while (Wire.available()) Wire.read();
 
+  statusRequested = (i2cCommand == CMD_TRANSPORT_STATUS || i2cCommand == CMD_STEP_TIMING)
+                    ? i2cCommand : 0;
+  if (statusRequested) return;
+
+  // Setup and motion writes carry a 32-bit token and a CRC over command and data.
+  if (i2cCommand == CMD_CONFIGURE || i2cCommand == CMD_ARM ||
+      i2cCommand == CMD_READY_FRAME || i2cCommand == CMD_ABORT_SCAN ||
+      i2cCommand == CMD_ACK_STOP || i2cCommand == CMD_SCAN_REJECTED) {
+    bool extra = i2cCommand == CMD_CONFIGURE || i2cCommand == CMD_READY_FRAME;
+    if (payloadLen != (extra ? 7 : 5)) return;
+    uint8_t data[7] = {i2cCommand};
+    memcpy(data + 1, payload, payloadLen - 1);
+    if (crc8(data, payloadLen) != payload[payloadLen - 1]) return;
+    uint32_t token;
+    memcpy(&token, payload, sizeof(token));
+    if (i2cCommand == CMD_CONFIGURE) {
+      if (!token || transportActive() || abortPending || nextPiCmd == CMD_STOP_SCAN ||
+          payload[4] == 255 || payload[5] > FILMEND_NONE) return;
+      armed = false;
+      transportToken = token;
+      motorMinDuty = payload[4];
+      filmEndSensorMode = payload[5];
+      return;
+    }
+    if (!token || token != transportToken) return;
+    if (i2cCommand == CMD_ARM) {
+      armed = true;
+      return;
+    }
+    if (i2cCommand == CMD_ACK_STOP) {
+      if (nextPiCmd == CMD_STOP_SCAN) nextPiCmd = CMD_NONE;
+      return;
+    }
+    if (i2cCommand == CMD_ABORT_SCAN || i2cCommand == CMD_SCAN_REJECTED) {
+      bool reject = i2cCommand == CMD_SCAN_REJECTED;
+      if (reject && nextPiCmd != CMD_START_SCAN) return;
+      if (!isScanning && nextPiCmd != CMD_STOP_SCAN) return;
+      // Brake here, even if the foreground loop has already consumed READY.
+      abortPending = true;
+      detachInterrupt(digitalPinToInterrupt(EYE_PIN));
+      if (singleStepInProgress) shaftIndex = INDEX_UNKNOWN;
+      digitalWrite(MOTOR_A_PIN, HIGH);
+      digitalWrite(MOTOR_B_PIN, HIGH);
+      singleStepInProgress = false;
+      filmEjectAdvances = 0;
+      piIsReady = false;
+      isScanning = false;
+      nextPiCmd = CMD_NONE;
+      lampMode = reject && lampModeBeforeScan;
+      digitalWrite(LAMP_PIN, lampMode);
+      digitalWrite(FAN_PIN, lampMode);
+      if (!lampMode) zoomMode = Z1_1;
+      return;
+    }
+    if (!armed || !isScanning || scanFault || singleStepInProgress || remotePending == STOP) return;
+    uint16_t sequence = payload[4] | ((uint16_t)payload[5] << 8);
+    if (nextPiCmd == CMD_START_SCAN) {
+      if (sequence != frameSequence) return;
+    } else if (nextPiCmd == CMD_SHOOT_RAW) {
+      if (sequence != (uint16_t)(frameSequence + 1)) return;
+    } else return;
+    nextPiCmd = CMD_NONE;
+    frameSequence = sequence;
+    piIsReady = true;
+    lastAdvance = lastScanPoll = millis();
+    return;
+  }
+
   // --- EEPROM backup commands (multi-byte payloads) ---
   eepromReplyRegister = 0;
   if (i2cCommand == CMD_EEPROM_DATA || i2cCommand == CMD_EEPROM_REPLY) {
@@ -1550,8 +1722,7 @@ void i2cReceive(int howMany) {
   eepromReadLen = 0;
   // Keep unrelated writes from replacing a pending scan request.
   if ((isScanning || nextPiCmd == CMD_STOP_SCAN) &&
-      i2cCommand != CMD_READY_FRAME && i2cCommand != CMD_REMOTE_BUTTON &&
-      i2cCommand != CMD_SCAN_REJECTED && i2cCommand != CMD_ACK_STOP) return;
+      i2cCommand != CMD_REMOTE_BUTTON) return;
   if (i2cCommand == CMD_EEPROM_READ_REQUEST || i2cCommand == CMD_EEPROM_READ_CHECKED) {
     bool checked = i2cCommand == CMD_EEPROM_READ_CHECKED;
     if (payloadLen != (checked ? 4 : 3)) return;
@@ -1588,7 +1759,7 @@ void i2cReceive(int howMany) {
   }
 
   // Single-byte commands (existing behaviour unchanged)
-  if (i2cCommand == CMD_REMOTE_BUTTON && payloadLen == 2 &&
+  if (armed && i2cCommand == CMD_REMOTE_BUTTON && payloadLen == 2 &&
       (payload[0] ^ payload[1]) == 0xff) {
     if (!remotePending || payload[0] == STOP ||
         (payload[0] == REMOTE_RELEASE && remotePending != STOP)) {
@@ -1660,48 +1831,6 @@ void i2cReceive(int howMany) {
       Serial.println(F("Menu: exit (from Pi)"));
     }
   }
-  if ((Command)i2cCommand == CMD_SET_MOTOR_CALIB && payloadLen == 1 && payload[0] < 255) {
-    motorMinDuty = payload[0];
-    Serial.print(F("Motor calib set from Pi: motorMinDuty = "));
-    Serial.println(motorMinDuty);
-  }
-  if ((Command)i2cCommand == CMD_SET_FILMEND_MODE && payloadLen >= 1) {
-    filmEndSensorMode = payload[0];
-    if (filmEndSensorMode > FILMEND_NONE) filmEndSensorMode = FILMEND_NORMAL;
-    Serial.print(F("Film-end sensor mode set from Pi: "));
-    Serial.println(filmEndSensorMode);
-  }
-  if (i2cCommand == CMD_SCAN_REJECTED && payloadLen == 0) {
-    if (isScanning) {
-      // Reset scan state locally without sending CMD_STOP_SCAN back to Pi
-      // (Pi never started scanning, so stop_scan() must not run)
-      isScanning = false;
-      piIsReady = false;
-      nextPiCmd = CMD_NONE;
-      setLampMode(lampModeBeforeScan);
-      Serial.println(F("Scan rejected by Pi"));
-    }
-  }
-  if (i2cCommand == CMD_ACK_STOP && payloadLen == 0 && nextPiCmd == CMD_STOP_SCAN) {
-    nextPiCmd = CMD_NONE;
-  }
-  if (i2cCommand == CMD_READY_FRAME) {
-    if (!isScanning || payloadLen != 3 || singleStepInProgress || remotePending == STOP) return;
-    uint16_t sequence = payload[0] | ((uint16_t)payload[1] << 8);
-    if (nextPiCmd == CMD_START_SCAN) {
-      if (sequence != frameSequence) return;
-    } else if (nextPiCmd == CMD_SHOOT_RAW) {
-      if (sequence != (uint16_t)(frameSequence + 1)) return;
-    } else {
-      return;
-    }
-    if (payload[2] != frameCRC(i2cCommand, sequence)) return;
-    // Consume this request once, even if the Pi lost the write acknowledgement.
-    nextPiCmd = CMD_NONE;
-    frameSequence = sequence;
-    piIsReady = true;
-    return;
-  }
   if ((Command)i2cCommand == CMD_TELL_INITVALUES) {
     filmLoadState = readFilmEndPin();
     dummyread = analogRead(EXPOSURE_POT);
@@ -1720,6 +1849,36 @@ void i2cReceive(int howMany) {
 
 void i2cRequest() {
   // This gets called when the Pi uses ask_arduino() in its loop to ask what to do next.
+  if (statusRequested == CMD_STEP_TIMING) {
+    statusRequested = 0;
+    // Read without consuming the pending camera request or renewing the scan watchdog.
+    uint8_t flags = (singleStepInProgress ? 1 : 0) | (motorState != STOPPED ? 2 : 0) |
+                    (scanFault ? 4 : 0) | (shaftIndex != INDEX_FORWARD ? 8 : 0);
+    uint8_t report[11] = {CMD_STEP_TIMING, flags, lastStepPower, fps18MotorPower};
+    uint16_t sequence = eyeSequence;
+    uint32_t ticks = eyeTicks;
+    memcpy(report + 4, &sequence, sizeof(sequence));
+    memcpy(report + 6, &ticks, sizeof(ticks));
+    report[10] = crc8(report, 10);
+    Wire.write(report, sizeof(report));
+    return;
+  }
+  if (statusRequested == CMD_TRANSPORT_STATUS) {
+    statusRequested = 0;
+    uint8_t flags = (armed ? 1 : 0) | (isScanning ? 2 : 0) | (lampMode ? 4 : 0) |
+                    (nextPiCmd == CMD_STOP_SCAN ? 8 : 0) | (scanFault ? 16 : 0) |
+                    (nextPiCmd == CMD_START_SCAN ? 32 : 0) | (nextPiCmd == CMD_SHOOT_RAW ? 64 : 0);
+    uint8_t status[13] = {CMD_TRANSPORT_STATUS, flags, motorMinDuty, filmEndSensorMode};
+    uint32_t token = transportToken;
+    memcpy(status + 4, &token, sizeof(token));
+    status[8] = frameSequence;
+    status[9] = frameSequence >> 8;
+    status[10] = startPot;
+    status[11] = startPot >> 8;
+    status[12] = crc8(status, 12);
+    Wire.write(status, sizeof(status));
+    return;
+  }
   // Even an early EEPROM poll must leave the next scanner command queued.
   if (eepromReplyRegister) {
     bool checked = eepromReplyRegister == CMD_EEPROM_REPLY;
@@ -1733,6 +1892,12 @@ void i2cRequest() {
     }
     return;
   }
+  if (!armed) {
+    uint8_t request[] = {CMD_NEEDS_SETUP, 0, 0, 0, (uint8_t)~CMD_NEEDS_SETUP};
+    Wire.write(request, sizeof(request));
+    return;
+  }
+  if (isScanning) lastScanPoll = millis();
   Command cmdToSend = nextPiCmd;
   // Response layout is always 5 bytes: [cmd, b1, b2, b3, check]
   // where check = ~cmd.  Unused payload slots are zero-padded so that the
@@ -1768,6 +1933,8 @@ void i2cRequest() {
   }
   if (cmdToSend == CMD_MOTOR_CALIB_RESULT) {
     response[1] = calibrationResult;
+    response[2] = (uint8_t)~response[1];
+    response[3] = crc8(response, 3);
   }
   if (cmdToSend == CMD_MENU_ENTER) {
     response[1] = MENU_ITEM_COUNT;

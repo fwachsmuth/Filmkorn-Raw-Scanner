@@ -61,7 +61,9 @@ Tap **Rewind** or **Forward** once to run. Tap the same button again, press **St
 The PCB is built around an **ATmega328P** (Pretty much an Arduino Pro Mini at 3.3V and 8 MHz). It owns everything physical:
 
 - **Film transport motor** — Calibration sets the lower end of both speed controls. A missing shaft pulse at startup or a result of 255 leaves the previous setting intact. The Pi rejects 255 when loading or backing up settings. Factory reset clears calibration.
-- **Eye sensor** (IR on GPIO2) — watches the main shaft and detects a finished revolution via hardware interrupt (`stopMotorISR`). The ISR stops the motor and sets `CMD_SHOOT_RAW` for the next I2C poll from the Pi. After two seconds without a pulse, the controller stops the step and cancels any scan or ejection without requesting a picture.
+- **Eye sensor** (IR on GPIO2) — The first falling edge brakes the motor. After startup, winding, calibration, an interrupted step or a change of direction, the mark may already be near the sensor. That positioning edge can arrive immediately. It establishes the shaft position and does not set the timing reference. Every step still times out after two seconds.
+
+  The controller measures the time from motor start to the falling edge. A full turn must take at least 10 ms. For consecutive full scan turns within three PWM counts, the controller also rejects intervals below half or at least 1.75 times the previous interval. A suspect step stops the scan without requesting a picture. Check the film position before restarting. Shaft timing alone cannot confirm film travel.
 - **Film-end sensor** (GPIO3) — detects when the film strip runs out and stops scanning.
 - **Lamp and fan** control (GPIO9, GPIO8).
 - **Buttons and potentiometers** (analog pins A0–A3, A6) — navigation buttons, step/continuous speed knobs, exposure pot.
@@ -112,10 +114,13 @@ sequenceDiagram
     participant Cam as Pi HQ Camera<br/>(picamera2)
     participant Disk as Storage<br/>(RAM disk → host/USB)
 
+    Pi->>Controller: Configure motor minimum and film sensor mode
+    Controller->>Pi: Return settings and session identifier
+    Pi->>Controller: Arm after verifying settings
     User->>Controller: Press SCAN button
     Controller->>Controller: Enable lamp + fan
     Controller->>Pi: I2C poll → CMD_START_SCAN(n)
-    Pi->>Pi: Check storage available
+    Pi->>Pi: Check roll identifier, exposure and storage
     opt Empty gate ready
         Pi->>Disk: Write 00000000.dng
     end
@@ -128,6 +133,7 @@ sequenceDiagram
         Controller->>Pi: I2C poll → CMD_SHOOT_RAW(n)
         Pi->>Cam: Wait for an exposure that started after settling
         Cam->>Pi: Return 12-bit RAW and exposure metadata
+        Pi->>Controller: Verify roll, frame and lamp status
         Pi->>Disk: Write DNG to /mnt/ramdisk/
         Pi->>Controller: I2C → CMD_READY_FRAME(n + 1)
     end
@@ -151,12 +157,15 @@ Only a matching pending request can start a step. Stop cancels that request.
 The Pi polls every 10 ms during a scan and repeats the current READY after three
 seconds of continuous IDLE as a fallback.
 
-The sequence wraps at 65536 and is independent of the DNG filename. Both sides
-check CRC-8 over the command and the two little-endian sequence bytes. Use the
-matching Pi software and firmware together. The controller ignores the old
-single-byte READY.
+The frame sequence wraps at 65536 independently of the DNG filename. Scan polls carry CRC-8 over the command and two little-endian sequence bytes. After boot, wake or controller reset, the Pi supplies a random 32-bit identifier with the settings. The controller increments it for each new roll. The Pi checks the identifier and the current exposure knob reading in the status reply. A deliberate exposure lock takes precedence.
+
+READY, STOP acknowledgement, START rejection and active abort carry the roll identifier and CRC-8. Rejection restores the preview lamp. Abort brakes the motor and turns off the lamp. The controller retains STOP until acknowledged, even after the five-second lamp timeout. It stops a scan after 15 seconds without polls or 90 seconds without an advance. Use matching Pi software and firmware.
+
+Low space pauses READY while the Pi continues polling for STOP. The Pi ends the scan if the pause reaches one minute or free space falls below 30 MB. The storage target stays fixed until the scan stops and the last pending file transfers.
 
 ### Key timing detail
+
+Camera requests for a shot share a 4.5-second deadline, including warmup. Before saving, the Pi checks that the controller still reports the same roll and frame with the lamp on. STOP can finish an already exposed frame while the lamp stays on.
 
 The camera runs continuously with four buffers. A frame delivered after the motor stops may still show moving film. The Pi records the monotonic time when it receives `SHOOT_RAW`. It subtracts the measured exposure duration from `SensorTimestamp` to estimate when the first row started exposing. That row must start at least 20 ms after the command. If the camera keeps returning unusable timestamps or the wrong exposure, the Pi stops the scan without advancing.
 
