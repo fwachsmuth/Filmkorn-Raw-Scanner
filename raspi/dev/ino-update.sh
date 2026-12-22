@@ -1,19 +1,78 @@
 #!/bin/bash
+# Run on an idle development Pi. Only --publish contacts GitHub to write changes.
 set -euo pipefail
 
-echo "Building ne hex, flashing ino, committing, and pushing it."
+cd "$(dirname "$0")/../.."
+branch=${1:-}
+action=${2:---build}
+if [[ -z "$branch" || $# -gt 2 ]] || ! git check-ref-format --branch "$branch" >/dev/null ||
+   [[ "$branch" != "$(git symbolic-ref --quiet --short HEAD)" ]]; then
+    echo "Specify the checked-out branch. Usage: $0 BRANCH [--build|--flash|--publish]" >&2
+    exit 1
+fi
+case "$action" in --build|--flash|--publish) ;; *) exit 2 ;; esac
+out=scan-controller/build/arduino.avr.pro
+files=("$out/scan-controller.ino.hex" "$out/scan-controller.ino.with_bootloader.hex")
+source_rev=$(git rev-parse HEAD)
+check_source() {
+    git diff --cached --quiet &&
+    git diff --quiet -- . ":(exclude)${files[0]}" ":(exclude)${files[1]}" &&
+    [[ -z "$(git ls-files --others --exclude-standard -- scan-controller)" &&
+       "$(git rev-parse HEAD)" == "$source_rev" &&
+       "$(git symbolic-ref --quiet --short HEAD)" == "$branch" ]] || {
+        echo "Commit the source changes and clear the index before building." >&2
+        exit 1
+    }
+}
+check_source
+ref="refs/heads/$branch"
+remote_head() {
+    git ls-remote --exit-code origin "$ref" | cut -f1
+}
+if [[ "$action" == --publish && "$(remote_head)" != "$source_rev" ]]; then
+    echo "The source commit must match origin/$branch before publishing firmware." >&2
+    exit 1
+fi
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-
-arduino-cli compile --fqbn arduino:avr:pro:cpu=8MHzatmega328 --export-binaries "${REPO_DIR}/scan-controller"
-# Set EESAVE fuse (hfuse 0xD2) so EEPROM survives chip erase, then flash.
-# hfuse 0xD2 = same as factory 0xDA but with EESAVE bit (bit 3) programmed (0).
-# The fuse write is idempotent — avrdude skips it if already 0xD2.
-sudo avrdude   -C "${REPO_DIR}/scan-controller/avrdude_gpio.conf"   -p atmega328p   -c raspberry_pi_gpio   -P gpiochip0   -U hfuse:w:0xD2:m   -U flash:w:"${REPO_DIR}/scan-controller/build/arduino.avr.pro/scan-controller.ino.with_bootloader.hex":i
-
-git -C "$REPO_DIR" add scan-controller/build/arduino.avr.pro/scan-controller.ino.hex
-git -C "$REPO_DIR" add scan-controller/build/arduino.avr.pro/scan-controller.ino.with_bootloader.hex
-git -C "$REPO_DIR" commit -m "new hex files"
-git -C "$REPO_DIR" push origin master
-
-echo "Don't forget to pull on the host."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+arduino-cli compile --fqbn arduino:avr:pro:cpu=8MHzatmega328 --output-dir "$work" scan-controller
+check_source
+for file in "${files[@]}"; do
+    test -s "$work/${file##*/}"
+    if ! git diff --quiet -- "$file" && ! cmp -s "$file" "$work/${file##*/}"; then
+        echo "Keeping the existing local edit to $file." >&2
+        exit 1
+    fi
+done
+for file in "${files[@]}"; do
+    cp "$work/${file##*/}" "$file"
+done
+case "$action" in
+    --build) echo "Built firmware from $source_rev." ;;
+    --flash)
+        source raspi/systemd/storage-guard.sh
+        storage_guard update
+        service=filmkorn-scanner.service
+        active=$(systemctl is-active "$service" || true)
+        [[ "$active" == active || "$active" == inactive ]] || exit 1
+        sudo systemctl stop "$service"
+        [[ "$(systemctl is-active "$service" || true)" == inactive ]]
+        check_source
+        sudo python3 -B "$PWD/raspi/controller_firmware.py" --power-on
+        flock -u 9
+        if [[ "$active" == active ]]; then sudo systemctl start "$service"; fi
+        ;;
+    --publish)
+        if git diff --quiet -- "${files[@]}"; then
+            echo "Firmware unchanged."
+            exit 0
+        fi
+        git commit --only -m "Build controller firmware for ${source_rev:0:12}" -- "${files[@]}"
+        git push origin "HEAD:$ref"
+        [[ "$(remote_head)" == "$(git rev-parse HEAD)" ]] || {
+            echo "Could not verify origin/$branch after pushing." >&2
+            exit 1
+        }
+        ;;
+esac

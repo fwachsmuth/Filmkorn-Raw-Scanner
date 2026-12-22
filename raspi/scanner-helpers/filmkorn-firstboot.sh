@@ -23,27 +23,36 @@ fi
 bash /home/pi/Filmkorn-Raw-Scanner/raspi/pairing/wired-discovery.sh
 
 echo "firstboot: ensuring ssh host keys"
-ssh-keygen -A || true
-systemctl enable --now ssh || true
+ssh-keygen -A
+key=/etc/ssh/ssh_host_ed25519_key
+public=$(ssh-keygen -y -P '' -f "$key")
+if [[ ! -s "$key.pub" ]] || [[ "$(cut -d' ' -f1,2 "$key.pub")" != "$(cut -d' ' -f1,2 <<< "$public")" ]]; then
+  printf '%s\n' "$public" > "$key.pub"
+fi
+ssh-keygen -lf "$key.pub"
+systemctl enable --now ssh
+systemctl is-active --quiet ssh
 
 # Create swap file if it doesn't exist (imaging excludes /var/swap to reduce image size)
 SWAP_FILE="/var/swap"
 SWAP_SIZE_MB=2048
 if [ ! -f "$SWAP_FILE" ]; then
   echo "firstboot: creating ${SWAP_SIZE_MB}MB swap file"
-  dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$SWAP_SIZE_MB" status=progress || true
-  chmod 600 "$SWAP_FILE"
-  mkswap "$SWAP_FILE" || true
-  swapon "$SWAP_FILE" || true
-  # Ensure swap is enabled on boot (if not already in fstab)
-  if ! grep -q "^$SWAP_FILE" /etc/fstab; then
-    echo "$SWAP_FILE none swap sw 0 0" >> /etc/fstab
+  if dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$SWAP_SIZE_MB" status=progress; then
+    chmod 600 "$SWAP_FILE"
+  else
+    echo "firstboot: swap allocation failed"
+  fi
+  if [[ $(stat -c%s "$SWAP_FILE" || echo 0) -eq $((SWAP_SIZE_MB * 1024 * 1024)) ]] && mkswap "$SWAP_FILE" && swapon "$SWAP_FILE"; then
+    if ! grep -q "^$SWAP_FILE" /etc/fstab; then
+      echo "$SWAP_FILE none swap sw 0 0" >> /etc/fstab
+    fi
   fi
 else
   echo "firstboot: swap file already exists"
 fi
 
 touch "$MARKER_FILE"
-systemctl disable --now filmkorn-firstboot.service || true
+systemctl disable filmkorn-firstboot.service || true
 
 echo "firstboot: done"

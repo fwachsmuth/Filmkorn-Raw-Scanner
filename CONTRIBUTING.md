@@ -57,15 +57,12 @@ sudo systemctl restart filmkorn-scanner.service
 
 ## Editing Arduino Firmware
 
-1. Edit `scan-controller/scan-controller.ino` locally
-2. `git push origin master` (source only — no need to compile locally)
-3. On the Raspi, pull and then run:
+Commit and push the source on the Mac. On the idle Pi, check out the same branch and pull it. Replace `master` below with the branch you are using.
 
 ```bash
-git -C ~/Filmkorn-Raw-Scanner pull
-~/Filmkorn-Raw-Scanner/raspi/dev/ino-update.sh
+cd ~/Filmkorn-Raw-Scanner
+git pull --ff-only
+raspi/dev/ino-update.sh master --flash
 ```
 
-`ino-update.sh` compiles the sketch with `arduino-cli`, sets the EESAVE fuse so calibration data in EEPROM survives flashing, writes the firmware via `avrdude` over GPIO, then commits the resulting hex files and pushes them. After it finishes, pull on the host to pick up the updated hex files.
-
-You can also flash the ino via the FTDI port on top left of the board, but using the raspi to do the programming is much more comfortable (unless you need a serial port for debugging, then FTDI is preferred)
+The helper builds and verifies the firmware. A failed flash leaves the scanner service stopped for recovery. Use `--build` for compilation alone. To commit and push just the two HEX files, run `raspi/dev/ino-update.sh master --publish` separately. Pull the resulting commit on the Mac.

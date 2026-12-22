@@ -28,11 +28,17 @@ boot=boot/firmware
 test -s "$boot/cmdline.txt"
 test -s "$boot/config.txt"
 test -s "$app/scanner.py"
+if [[ -n "${1:-}" ]]; then
+  hex=home/pi/Filmkorn-Raw-Scanner/scan-controller/build/arduino.avr.pro/scan-controller.ino.with_bootloader.hex
+  [[ "$(sha256sum "$hex")" == "$1  $hex" ]] || { echo "Controller HEX changed during capture." >&2; exit 1; }
+fi
 
 # Fail closed if a profile or recovery copy slipped through the source filter.
 find . \( -name 'system-connections*' -o -name '*.nmconnection*' -o \
           -name '.wifi_networks*' -o -path './etc/wpa_supplicant/*.conf*' -o \
           -path '*/.config/filmkorn' -o -name '.exposure_lock*' -o \
+          -name 'filmkorn-password.conf*' -o -name 'otp_expires_at*' -o \
+          -path './etc/shadow-*' -o -path './etc/gshadow-*' -o -name 'machine-id' -o \
           -name 'imaging-*.tgz' -o -path './etc/.git' \) -print -quit > /unexpected
 # Also catch profiles copied under another name and legacy interfaces files.
 # Only grep's "no match" status is safe. Never print a matching line.
@@ -43,6 +49,17 @@ if [[ -s /unexpected || "$status" != 1 ]]; then
   echo "Found private network or backup data. Image creation stopped." >&2
   exit 1
 fi
+# Keep account names and permissions, but ship no source passwords, even locked hashes.
+for db in etc/shadow etc/gshadow; do
+  [[ -s "$db" && ! -L "$db" ]]
+  awk -F: 'BEGIN {OFS=":"} NF < 3 {exit 1} {$2="!"; print}' "$db" > /locked
+  cat /locked > "$db"
+done
+awk -F: '$1=="pi" && $2=="!" {pi=1} END {exit !pi}' etc/shadow
+awk -F: '$2!="x" && $2!="!" && $2!="*" {exit 1}' etc/passwd
+install -m 0444 /dev/null etc/machine-id
+mkdir -p var/lib/dbus
+ln -s /etc/machine-id var/lib/dbus/machine-id
 install -d -m 700 etc/NetworkManager/system-connections
 # The destination Pi supplies its own Bonjour identity on first boot.
 rm -f etc/avahi/services/filmkorn.service etc/avahi/services/filmkorn.service.new

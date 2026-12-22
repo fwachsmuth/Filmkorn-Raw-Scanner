@@ -99,20 +99,14 @@ done
 DEV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$DEV_DIR/../../.." && pwd)"
 OUTPUT_DIR="${REPO_DIR}/images"
-source "$DEV_DIR/pishrink/capture.sh"
-
-if [[ -z "$OUTPUT" ]]; then
-  short_sha="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || true)"
-  if [[ -z "$short_sha" ]]; then
-    short_sha="unknown"
-  fi
-  OUTPUT="filmkorn-raspi-fullsize-$(date +%Y%m%d)-${short_sha}.img.gz"
+if [[ -n "$OUTPUT" ]]; then
+  OUTPUT="${OUTPUT_DIR}/$(basename "$OUTPUT")"
+  [[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || { warn "Output already exists: $OUTPUT"; exit 1; }
 fi
-OUTPUT="${OUTPUT_DIR}/$(basename "$OUTPUT")"
 
 if [[ "$DRY_RUN" == true ]]; then
   info "Would pause the scanner and lsyncd and copy files over SSH without saved Wi-Fi profiles."
-  info "Would build fresh FAT32 and ext4 filesystems in Docker and verify them before saving $OUTPUT."
+  info "Would build fresh FAT32 and ext4 filesystems in Docker and verify them before saving ${OUTPUT:-an image named for the scanner commit}."
   exit 0
 fi
 if [[ ! "$HOST" =~ ^filmkorn-scanner-[0-9a-f]{16}\.local$ ]]; then
@@ -132,16 +126,30 @@ mkdir -p "$OUTPUT_DIR"
 docker build -q -t filmkorn-imager "$DEV_DIR/pishrink"
 umask 077
 partial="$(mktemp "$OUTPUT_DIR/.imaging.XXXXXXXX")"
-trap 'rm -f -- "$partial"' EXIT
+metadata="$partial.source"
+trap 'rm -f -- "$partial" "$metadata"' EXIT
 
-info "Copying files from $HOST and building $OUTPUT..."
+info "Copying files from $HOST..."
 {
-  declare -f archive_files capture
+  cat "$DEV_DIR/pishrink/capture.sh"
   printf 'capture %s %s %s\n' "$KEEP_SSH" "$KEEP_HOSTKEYS" "$KEEP_HISTORY"
-} | ssh "${SSH_OPTS[@]}" "${USER}@${HOST}" "sudo bash -s" |
-  docker run --rm -i --entrypoint bash filmkorn-imager /usr/local/bin/assemble.sh > "$partial"
+} | ssh "${SSH_OPTS[@]}" "${USER}@${HOST}" "sudo bash -s" | {
+  read -r revision digest
+  [[ "$revision" =~ ^[0-9a-f]{40}$ && "$digest" =~ ^[0-9a-f]{64}$ ]] || {
+    warn "Missing scanner revision or firmware digest." >&2
+    exit 1
+  }
+  printf '%s %s\n' "$revision" "$digest" > "$metadata"
+  docker run --rm -i --entrypoint bash filmkorn-imager /usr/local/bin/assemble.sh "$digest" > "$partial"
+}
+read -r revision digest < "$metadata"
+info "Scanner checkout $revision, host builder $(git -C "$REPO_DIR" rev-parse HEAD || echo unknown)"
+info "Bundled controller HEX SHA-256 $digest. The installed controller was not read."
+OUTPUT="${OUTPUT:-$OUTPUT_DIR/filmkorn-raspi-fullsize-$(date +%Y%m%d)-${revision:0:12}.img.gz}"
 gzip -t "$partial"
-mv -f "$partial" "$OUTPUT"
+[[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || { warn "Output already exists: $OUTPUT"; exit 1; }
+ln "$partial" "$OUTPUT"
+rm -f -- "$partial" "$metadata"
 trap - EXIT
 info "Image created: $OUTPUT"
 
@@ -154,8 +162,14 @@ if command -v pishrink >/dev/null 2>&1; then
     warn "Skipping pishrink: output name does not match filmkorn-raspi-fullsize-*"
     exit 0
   fi
+  for file in "$fullsize_img" "$shrink_img" "$shrink_img.gz"; do
+    if [[ -e "$img_dir/$file" || -L "$img_dir/$file" ]]; then
+      warn "Skipping shrink to preserve $file."
+      exit 0
+    fi
+  done
   info "Expanding image to ${fullsize_img}..."
-  gzip -dfk "${img_dir}/${fullsize_gz}"
+  gzip -dk "${img_dir}/${fullsize_gz}"
   info "Shrinking image to ${shrink_img}..."
   (
     cd "$img_dir"
