@@ -281,6 +281,7 @@ class RawPreview:
         self.last_exposure = None
         self.refresh_at = 0
         self.image = None
+        self.previous_histogram = None
 
     def _refresh_histogram(self, request, buffer, meta, *, check_flat=False):
         exposure = meta.get("ExposureTime")
@@ -308,6 +309,7 @@ class RawPreview:
             return
         counts, shadows, highlights = measure(buffer, config)
         self.image = draw_histogram(counts, shadows, highlights)
+        self.previous_histogram = None
         self.last_exposure = exposure
         self.refresh_at = now + 0.33
         if check_flat:
@@ -329,7 +331,8 @@ class RawPreview:
                 _draw_rgb(raw.array, request.config["raw"], rgb, gains)
                 if show_histogram:
                     _draw_meter_outline(rgb, *request.config["raw"]["size"])
-                    if self.image is not None:
-                        h, w = self.image.shape[:2]
-                        rgb[-h-3:-3, -w-8:-8] = self.image
+                    image = self.image if self.image is not None else self.previous_histogram
+                    if image is not None:
+                        h, w = image.shape[:2]
+                        rgb[-h-3:-3, -w-8:-8] = image
         return flat

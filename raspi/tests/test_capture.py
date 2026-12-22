@@ -119,6 +119,7 @@ class Capture(unittest.TestCase):
         if edge is not None:
             raw[0, 366] = edge
         main = np.zeros((480, 640, 4), dtype="u1")
+        self.gate_display = main
 
         def mapped(_, name, **kwargs):
             mapping = MagicMock()
@@ -1343,6 +1344,31 @@ class Capture(unittest.TestCase):
         self.assertIsNone(scanner.state.flat_dng)
         self.send(cmd.IDLE)
         self.assertIsNotNone(scanner.state.flat_dng)
+
+    def test_flat_holds_the_plot_but_never_reuses_a_measurement(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 400)
+        self.send(cmd.LAMP_ON)
+        self.arm_gate()
+        self.gate_frame(level=4095)
+        first = scanner.state.flat_capture.preview.image.copy()
+        self.send(cmd.IDLE)
+        trial = scanner.state.flat_capture
+        self.assertEqual(trial.preview.shutter, 5000)
+        self.gate_frame(exposure=10000).save_dng.assert_not_called()
+        h, w = first.shape[:2]
+        np.testing.assert_array_equal(self.gate_display[-h-3:-3, -w-8:-8, :3], first)
+        self.assertIsNone(trial.next_shutter)
+        self.assertIsNone(trial.preview.image)
+        self.assertIsNone(trial.dng)
+        self.gate_frame()
+        self.assertIsNone(trial.preview.previous_histogram)
+        self.assertFalse(np.array_equal(first, trial.preview.image))
+        with patch.object(scanner, "_read_transport_status", return_value=None):
+            self.send(cmd.IDLE)
+        self.assertIsNone(scanner.state.flat_capture)
+        self.assertIsNone(scanner.state.flat_dng)
+        self.assertEqual(self.controls["ExposureTime"], scanner.shutter_speed)
 
     def test_flat_survives_film_shutter_changes(self):
         cmd = scanner.Command

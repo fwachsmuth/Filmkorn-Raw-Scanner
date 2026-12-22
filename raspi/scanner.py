@@ -3684,6 +3684,10 @@ def _poll_flat():
         trial = FlatCapture(capture.next_shutter, capture.meter)
     else:
         return
+    # Keep the last plot on screen while the next exposure settles. Each
+    # trial still needs a fresh sensor reading before it can advance.
+    if capture is not None:
+        trial.preview.previous_histogram = capture.preview.image
     camera.set_controls({**_exposure_controls(), "ExposureTime": trial.preview.shutter})
     trial.preview.after_ns = time.monotonic_ns() + (1_000_000_000 if capture is None else 0)
     state.flat_capture = trial
