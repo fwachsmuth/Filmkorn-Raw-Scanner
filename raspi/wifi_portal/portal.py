@@ -97,6 +97,9 @@ class Handler(BaseHTTPRequestHandler):
 class Portal(HTTPServer):
     def server_bind(self):
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, network.DEVICE.encode() + b"\0")
+        # A browser can open a spare connection before sending its captive
+        # portal probe. Let Linux wait for data so the probe can go first.
+        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 10)
         super().server_bind()
 
     def verify_request(self, request, client):
@@ -141,10 +144,12 @@ def configure(state, name, password):
             time.sleep(.15)
         else:
             sys.exit("Wi-Fi radio did not enter access point mode")
+        # Answer other record types (including AAAA and HTTPS) locally with
+        # no data. There is no upstream DNS server on the setup network.
         children.append(subprocess.Popen(
             ["dnsmasq", "--keep-in-foreground", "--conf-file=", "--pid-file=",
              "--interface=" + network.DEVICE, "--except-interface=lo", "--bind-interfaces",
-             "--no-resolv", "--address=/#/" + ADDRESS, "--leasefile-ro",
+             "--no-resolv", "--no-hosts", "--local=/#/", "--address=/#/" + ADDRESS, "--leasefile-ro",
              "--dhcp-range=192.168.4.10,192.168.4.100,255.255.255.0,5m"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         # One request at a time. Stop accepting requests before changing the interface.

@@ -234,8 +234,30 @@ class WiFi(unittest.TestCase):
         self.assertFalse(network.ap_ready("Filmkorn E321"))
         self.assertTrue(network.ap_ready("Filmkorn A123"))
 
+    def test_setup_dns_handles_all_record_types_locally(self):
+        state = network.snapshot(A)
+        with patch.object(portal.subprocess, "Popen") as launch, \
+                patch.object(portal, "Portal", side_effect=OSError()):
+            launch.return_value.poll.return_value = None
+            with self.assertRaises(OSError):
+                portal.configure(state, "Filmkorn A123", "A"*12)
+        command = launch.call_args.args[0]
+        self.assertEqual(command[0], "dnsmasq")
+        for option in ("--no-resolv", "--no-hosts", "--local=/#/", "--address=/#/" + portal.ADDRESS):
+            self.assertIn(option, command)
+        portal.restore(A)
+
 
 class Onboarding(unittest.TestCase):
+    def test_portal_defers_idle_connections_on_the_setup_interface(self):
+        server = portal.Portal.__new__(portal.Portal)
+        server.socket = Mock()
+        # The offline suite also runs on macOS, which lacks these Linux options.
+        with patch.object(portal, "socket") as sock, patch.object(portal.HTTPServer, "server_bind"):
+            server.server_bind()
+            server.socket.setsockopt.assert_any_call(sock.SOL_SOCKET, sock.SO_BINDTODEVICE, b"wlan0\0")
+            server.socket.setsockopt.assert_any_call(sock.IPPROTO_TCP, sock.TCP_DEFER_ACCEPT, 10)
+
     def test_session_proof_expiry_open_network_and_duplicate_requests(self):
         setup = portal.Setup([dict(ssid=SSID, open=False), dict(ssid="Open", open=True)])
         chosen = dict(ssid=SSID, password=SECRET)
