@@ -45,6 +45,63 @@ class Lifecycle(unittest.TestCase):
             with self.assertLogs(level="WARNING"):
                 self.assertEqual(pi._validate_host_target(), ["ssh"])
 
+    def test_paired_host_check_blocks_start_without_a_false_stall(self):
+        state = pi.State()
+        state.target_failed = True
+        probe = MagicMock(target=0, available=False)
+        probe.is_alive.return_value = True
+        screens = []
+
+        def display(screen):
+            screens.append(screen)
+            pi.current_screen = screen
+
+        with patch.multiple(pi, create=True, state=state, _selected_route=lambda: 0,
+                            _is_paired=lambda: True, _menu_active=lambda: False, menu_mode=False,
+                            _transfer_busy=lambda: False, _roll_conflict=lambda: False,
+                            sleep_mode=False, shutting_down=False, ethernet_sync_ready=False,
+                            ready_to_scan=False, storage_location=None, current_screen=None,
+                            _TargetProbe=MagicMock(return_value=probe), show_screen=display,
+                            _end_transport=MagicMock(), _atomic_symlink=MagicMock(),
+                            last_shutter_value=None), patch.object(pi.subprocess, "run"), \
+                patch.object(pi.threading, "Thread"):
+            self.assertIs(pi._poll_target(1), pi.TargetOutcome.WAITING)
+            pi.show_ready_to_scan()  # Startup asks for the first screen before the probe finishes.
+            self.assertIs(pi._poll_target(2), pi.TargetOutcome.WAITING)
+            with self.assertLogs(level="WARNING"):
+                self.assertFalse(state._claim_storage(pi.Command.SCAN_REJECTED))
+            self.assertEqual(screens, ["checking-host"])
+            self.assertFalse(pi.ready_to_scan)
+            self.assertIsNone(pi.storage_location)
+            probe.is_alive.return_value = False
+            pi._poll_target(3)
+            self.assertEqual(screens[-1], "storage-error")
+            pi._poll_target(5)
+            self.assertEqual(screens, ["checking-host", "storage-error"])
+            probe.available = True
+            self.assertIs(pi._poll_target(6), pi.TargetOutcome.ACTIVE)
+            self.assertEqual(screens[-1], "ready-to-scan-net")
+            self.assertTrue(pi.ethernet_sync_ready)
+            self.assertFalse(state.host_check_failed)
+
+    def test_empty_gate_report_during_startup_survives_host_check(self):
+        state = pi.State()
+        state.target_failed = True
+        state.target_probe = MagicMock(target=0, available=True)
+        state.target_probe.is_alive.return_value = False
+        with patch.multiple(pi, create=True, state=state, _selected_route=lambda: 0,
+                            _is_paired=lambda: True, _menu_active=lambda: False, menu_mode=False,
+                            _transfer_busy=lambda: False, sleep_mode=False, shutting_down=False,
+                            ethernet_sync_ready=False, ready_to_scan=False, storage_location=None,
+                            current_screen="checking-host", last_status_screen=None, filmend_stored_idx=0,
+                            show_screen=MagicMock(), _atomic_symlink=MagicMock()), \
+                patch.object(pi.subprocess, "run"), patch.object(pi.threading, "Thread"):
+            pi.showInsertFilm()
+            pi.show_screen.assert_not_called()
+            self.assertIs(pi._poll_target(1), pi.TargetOutcome.ACTIVE)
+            pi.show_screen.assert_called_once_with("insert-film")
+            self.assertFalse(pi.ready_to_scan)
+
     def test_stale_result_cannot_restart_transfers(self):
         state = pi.State()
         state.target_failed = True

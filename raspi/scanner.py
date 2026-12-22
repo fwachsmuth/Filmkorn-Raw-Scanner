@@ -307,6 +307,7 @@ STATUS_SCREENS = {
 # Screens that must not be replaced by film-sensor state changes (insert-film / ready-to-scan).
 # These represent conditions that must be resolved before scanning can proceed.
 SCAN_BLOCKING_SCREENS = {
+    "checking-host",
     "no-drive-connected",
     "no-host-computer-paired-yet",
     "no-camera-connected",
@@ -319,6 +320,10 @@ SCAN_BLOCKING_SCREENS = {
 }
 
 SCREEN_DEFINITIONS = {
+    "checking-host": {
+        "icon_name": "hourglass.png",
+        "title_key": "target.checking",
+    },
     "transport-error": {
         "icon_name": "warning.png",
         "title_key": "screen.transport-error.title",
@@ -595,6 +600,7 @@ class State:
         self.last_progress = None
         self.requested_target = None
         self.target_failed = False
+        self.host_check_failed = False
         self.target_probe = None
         self.retry_target_at = 0
         self.preferences_loaded = False
@@ -3124,6 +3130,7 @@ def _enter_sleep_mode():
     state.displayed_panel = None
     state.target_probe = None
     state.target_failed = True
+    state.host_check_failed = False
     state.retry_target_at = 0
     shutter_speed = None
     state.manual_pot = None
@@ -3448,6 +3455,9 @@ def _poll_target(now):
         state.target_probe = None
         if probe.target == route and probe.available:
             return switch_lsyncd_config(route)
+        if probe.target == route == 0:
+            state.host_check_failed = True
+            _await_target(route)
     if route == storage_location and not state.target_failed:
         if (route and _usb_checked()) or (not route and _is_paired()):
             return TargetOutcome.ACTIVE
@@ -3468,8 +3478,16 @@ def _await_target(route):
     ready_to_scan = False
     ethernet_sync_ready = False
     state.target_failed = True
-    screen = "no-drive-connected" if route else (
-        "storage-error" if _is_paired() else "no-host-computer-paired-yet")
+    if route:
+        state.host_check_failed = False
+        screen = "no-drive-connected"
+    elif not _is_paired():
+        state.host_check_failed = False
+        screen = "no-host-computer-paired-yet"
+    else:
+        # Keep Start blocked throughout the probe. Show an error only after
+        # a failure, and keep it visible during subsequent retries.
+        screen = "storage-error" if state.host_check_failed else "checking-host"
     if current_screen != screen and not _menu_active():
         show_screen(screen)
     return TargetOutcome.WAITING
@@ -4603,10 +4621,15 @@ def switch_lsyncd_config(route: int) -> TargetOutcome:
         outcome = _switch_lsyncd_config(route)
     if outcome is TargetOutcome.FAILED:
         ready_to_scan = False
+        state.host_check_failed = not route
         show_screen("storage-error")
     elif outcome is TargetOutcome.ACTIVE:
         if not shutting_down and not _menu_active():
-            show_ready_to_scan()
+            if state.gate_empty:
+                ready_to_scan = False
+                show_screen("insert-film")
+            else:
+                show_ready_to_scan()
         if route:
             # The USB helper pins the mount by descriptor during the copy.
             sync_usb_resources(_is_paired(), force=True)
@@ -4641,6 +4664,7 @@ def _switch_lsyncd_config(route):
         return _await_target(selected)
     storage_location = route
     state.target_failed = False
+    state.host_check_failed = False
     ethernet_sync_ready = not route
     return TargetOutcome.ACTIVE
 
