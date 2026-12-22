@@ -85,7 +85,7 @@ class Capture(unittest.TestCase):
             RAW_DIRS_PATH=str(queue) + "/", _selected_route=lambda: scanner.storage_location,
             last_shutter_value=None, last_fps_label=None,
             preview_zoom=0, raw_preview=None, current_screen=None,
-            awb_stored_idx=scanner.AWB_ON, awb_selected=0, awb_mode=False,
+            awb_stored_idx=scanner.AWB_ON, active_setting=None,
             AWB_FILE=str(self.path.parent / ".awb_mode"),
             EXPOSURE_LOCK_FILE=str(self.path.parent / ".exposure_lock"),
             preview_started=True, overlay_ready=True, default_scaler_crop=None,
@@ -1972,7 +1972,7 @@ class Capture(unittest.TestCase):
         self.assertEqual(scanner._load_awb_setting(), scanner.AWB_ON)
         path.write_bytes(b"1")  # Older firmware's fluorescent preset.
         with patch.object(scanner, "_eeprom_backup_all") as backup, \
-                patch.object(scanner, "_show_awb_selection"), patch.object(scanner, "show_ready_to_scan"):
+                patch.object(scanner, "_show_settings_page"), patch.object(scanner, "show_ready_to_scan"):
             self.send(cmd.AWB_ENTER)
             self.send(cmd.AWB_NEXT)
             self.send(cmd.AWB_CANCEL)
@@ -2140,10 +2140,13 @@ class Capture(unittest.TestCase):
                     scanner.show_screen.assert_called_once_with("motor-calibration-failed")
 
     def test_start_after_lost_menu_exit(self):
-        for flag in ("menu_mode", "update_mode", "pairing_mode", "awb_mode", "locale_mode",
-                     "filmend_mode", "target_mode", "wifi_mode", "unpair_mode", "logs_mode"):
-            with self.subTest(flag=flag), patch.multiple(
-                    scanner, **{flag: True}, show_ready_to_scan=MagicMock(), pairing_session=None):
+        menus = [(flag, True) for flag in ("menu_mode", "update_mode", "pairing_mode", "target_mode",
+                                           "wifi_mode", "unpair_mode", "logs_mode")]
+        menus.extend(("active_setting", scanner.SettingSelection(page, 0, [], ""))
+                     for page in ("awb", "locale", "filmend"))
+        for flag, value in menus:
+            with self.subTest(flag=flag, value=value), patch.multiple(
+                    scanner, **{flag: value}, show_ready_to_scan=MagicMock(), pairing_session=None):
                 scanner._end_transport.reset_mock()
                 self.send(scanner.Command.START_SCAN, 2)
                 scanner._end_transport.assert_called_once_with(scanner.Command.SCAN_REJECTED, self.token)

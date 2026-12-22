@@ -334,11 +334,13 @@ class EEPROM(unittest.TestCase):
 
     def test_setting_replace_failure_leaves_controller_and_card_unchanged(self):
         self.path.write_bytes(b"0")
-        with patch.multiple(scanner, FILMEND_FILE=str(self.path), filmend_mode=True,
-                            filmend_stored_idx=0, filmend_selected=2, show_update_screen=MagicMock(),
+        setting = scanner.SettingSelection("filmend", 2, [], "")
+        with patch.multiple(scanner, FILMEND_FILE=str(self.path), active_setting=setting,
+                            filmend_stored_idx=0, show_update_screen=MagicMock(),
                             _configure_controller=MagicMock()), patch.object(os, "replace",
                             side_effect=PermissionError), self.assertLogs(level="ERROR"):
-            scanner._filmend_confirm()
+            scanner._setting_command(scanner.Command.FILMEND_CONFIRM)
+            self.assertIs(scanner.active_setting, setting)
             scanner._configure_controller.assert_not_called()
             self.assertEqual(scanner.filmend_stored_idx, 0)
             scanner.show_update_screen.assert_called_once()

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Raspi-side Scan Control Glue communicating between Raspi, Arduino and the Raspi HQ Cam"""
 
+from dataclasses import dataclass
 from time import sleep
 from typing import NamedTuple, Optional
 import argparse
@@ -155,9 +156,6 @@ unpair_in_progress = False
 unpair_mode = False
 unpair_confirmation_mode = False
 unpair_confirmation_selected = 0  # 0 = No, 1 = Yes
-awb_mode = False
-awb_selected = 0
-awb_scroll_offset = 0
 AWB_ON, AWB_OFF = 0, 1
 awb_stored_idx = AWB_ON
 AWB_OPTIONS = ("awb.on", "awb.off")
@@ -169,9 +167,6 @@ remote_panel = None
 # Scan target selection
 target_mode = False
 target_selected = 0
-# Language selection
-locale_mode = False
-locale_selected = 0
 target_scroll_offset = 0
 target_stored_idx = 2  # Default to GPIO5 (auto mode)
 target_validation_error = False  # True when showing validation error screen
@@ -218,8 +213,6 @@ LOCALE_FILE = os.path.join(os.path.dirname(__file__), ".locale")
 MOTOR_CALIB_FILE = os.path.join(os.path.dirname(__file__), ".motor_calibration")
 MOTOR_CALIB_DEFAULT = 100  # default motorMinDuty when no calibration is stored
 # Film-end sensor mode
-filmend_mode = False
-filmend_selected = 0
 filmend_stored_idx = 0  # Default to Normal
 FILMEND_OPTIONS = [
     ("filmend.option.normal",   0),  # HIGH=film present, LOW=no film (default)
@@ -1802,7 +1795,7 @@ def _update_cancel(_args=None):
         show_ready_to_scan()
 
 
-# --- AWB Menu ---
+# --- Settings ---
 
 def _load_awb_setting() -> int:
     # EEPROM slot 5 holds the file verbatim. All three old presets (0–2)
@@ -1817,98 +1810,136 @@ def _save_awb_setting(idx: int) -> bool:
     return _save_preference(AWB_FILE, 3 if idx == AWB_OFF else 2)
 
 
-def _show_awb_selection():
-    global awb_selected, awb_scroll_offset, current_screen, pending_overlay, overlay_ready, preview_started, awb_stored_idx
-    # Show options in vertical list (like settings menu)
-    lines = [_("awb.title"), "", ""]
-    for opt in AWB_OPTIONS:
-        lines.append(_(opt))
+def _show_settings_page(page, labels, selected, offset, *, notice="", current="", start_preview=True):
+    """Draw the highlighted option and return the first visible line."""
+    global current_screen, pending_overlay, overlay_ready
+    lines = [_(f"{page}.title"), notice, ""]
+    highlight = len(lines) + selected
+    lines.extend(labels)
     lines.append("")
-    stored_label = _(AWB_OPTIONS[awb_stored_idx])
-    lines.append(_("awb.current", label=stored_label))
+    if current:
+        lines.append(current)
 
-    selected_line_idx = 3 + awb_selected  # 3 = title + 2 empty lines
-    logo_height = _get_logo_height()
-    button_area_height = 60
-    available_height = preview_size[1] - logo_height - 10 - button_area_height if preview_size else 400
-    estimated_line_height = 40
-    max_visible_lines = max(1, int(available_height / estimated_line_height))
+    # Reserve the logo margin and button strip before counting 40-pixel rows.
+    height = preview_size[1] - _get_logo_height() - 10 - 60 if preview_size else 400
+    visible = max(1, height // 40)
+    if highlight < offset:
+        offset = highlight
+    elif highlight >= offset + visible:
+        offset = highlight - visible + 1
 
-    if selected_line_idx < awb_scroll_offset:
-        awb_scroll_offset = max(0, selected_line_idx)
-    elif selected_line_idx >= awb_scroll_offset + max_visible_lines:
-        awb_scroll_offset = max(0, selected_line_idx - max_visible_lines + 1)
-
-    button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels, scroll_offset=awb_scroll_offset,
-                                  highlighted_line=selected_line_idx)
-    current_screen = "awb"
-    pending_overlay = overlay
-    if not preview_started:
+    buttons = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
+    pending_overlay = _build_menu_overlay(lines, button_labels=buttons, scroll_offset=offset,
+                                          highlighted_line=highlight)
+    current_screen = page
+    if start_preview and not preview_started:
         try:
             camera_start()
         except Exception as exc:
-            logging.error("AWB screen: failed to start preview: %s", exc)
+            logging.error("Failed to start preview for %s: %s", page, exc)
     overlay_ready = True
     _apply_overlay_if_ready()
+    return offset
+
+
+@dataclass
+class SettingSelection:
+    page: str
+    selected: int
+    labels: list[str]
+    current: str
+    offset: int = 0
+
+    def draw(self):
+        self.offset = _show_settings_page(self.page, self.labels, self.selected, self.offset,
+                                          current=self.current, start_preview=self.page == "awb")
+
+
+active_setting: Optional[SettingSelection] = None
+
 
 def _enter_awb_mode():
-    global awb_mode, awb_selected, awb_stored_idx
-    logging.info("awb: entering AWB menu")
-    awb_mode = True
-    # Load and cache the stored setting once when entering menu
+    global active_setting, awb_stored_idx
     awb_stored_idx = _load_awb_setting()
-    awb_selected = awb_stored_idx
-    _show_awb_selection()
+    labels = [_(key) for key in AWB_OPTIONS]
+    active_setting = SettingSelection("awb", awb_stored_idx, labels, _("awb.current", label=labels[awb_stored_idx]))
+    active_setting.draw()
 
-def _awb_prev(_args=None):
-    global awb_selected
-    if not awb_mode:
-        return
-    awb_selected = (awb_selected - 1) % len(AWB_OPTIONS)
-    logging.info("awb: selected %s", AWB_OPTIONS[awb_selected])
-    _show_awb_selection()
 
-def _awb_next(_args=None):
-    global awb_selected
-    if not awb_mode:
-        return
-    awb_selected = (awb_selected + 1) % len(AWB_OPTIONS)
-    logging.info("awb: selected %s", AWB_OPTIONS[awb_selected])
-    _show_awb_selection()
+def _enter_locale_mode():
+    global active_setting
+    codes = [code for code, name in LOCALE_OPTIONS]
+    selected = codes.index(current_locale) if current_locale in codes else 0
+    labels = [name for code, name in LOCALE_OPTIONS]
+    name = dict(LOCALE_OPTIONS).get(current_locale, current_locale)
+    active_setting = SettingSelection("locale", selected, labels, _("locale.current", name=name))
+    active_setting.draw()
 
-def _awb_confirm(_args=None):
-    global awb_mode, awb_stored_idx, menu_mode
-    if not awb_mode:
-        return
-    if awb_selected != awb_stored_idx:
-        if not _save_awb_setting(awb_selected):
-            return
-        awb_stored_idx = awb_selected
+
+def _enter_filmend_mode():
+    global active_setting, filmend_stored_idx
+    filmend_stored_idx = _load_filmend_setting()
+    labels = [_(key) for key, value in FILMEND_OPTIONS]
+    current = _("filmend.current", label=labels[filmend_stored_idx])
+    active_setting = SettingSelection("filmend", filmend_stored_idx, labels, current)
+    active_setting.draw()
+
+
+def _save_setting(page, selected):
+    global awb_stored_idx, filmend_stored_idx
+    if page == "awb" and selected != awb_stored_idx:
+        if not _save_awb_setting(selected):
+            return False
+        awb_stored_idx = selected
         if preview_zoom > 1 and not no_camera:
             camera.set_controls(_focus_controls())
-    awb_mode = False
-    _legacy_exit(Command.AWB_EXIT)
-    # If we came from menu, go back to menu; otherwise show ready screen
-    if menu_mode:
-        _show_menu_screen()
-    else:
-        show_ready_to_scan()
+    elif page == "locale":
+        code = LOCALE_OPTIONS[selected][0]
+        if not _save_locale_setting(code):
+            return False
+        _load_locale(code)
+        overlay_cache.clear()
+    elif page == "filmend":
+        if not _save_filmend_setting(selected):
+            return False
+        if selected != filmend_stored_idx:
+            state.reset_gate()
+        filmend_stored_idx = selected
+    return True
 
-def _awb_cancel(_args=None):
-    global awb_mode, menu_mode
-    if not awb_mode:
+
+_SETTING_COMMANDS = {
+    "awb": (Command.AWB_PREV, Command.AWB_NEXT, Command.AWB_CONFIRM, Command.AWB_CANCEL, Command.AWB_EXIT),
+    "locale": (Command.LOCALE_PREV, Command.LOCALE_NEXT, Command.LOCALE_CONFIRM, Command.LOCALE_CANCEL,
+               Command.LOCALE_EXIT),
+    "filmend": (Command.FILMEND_PREV, Command.FILMEND_NEXT, Command.FILMEND_CONFIRM, Command.FILMEND_CANCEL,
+                Command.FILMEND_EXIT),
+}
+
+
+def _setting_command(command):
+    global active_setting
+    setting = active_setting
+    prev, following, confirm, cancel, leave = _SETTING_COMMANDS[setting.page]
+    if command in (prev, following):
+        step = 1 if command == following else -1
+        setting.selected = (setting.selected + step) % len(setting.labels)
+        setting.draw()
         return
-    logging.info("awb: canceled by user")
-    awb_mode = False
-    _legacy_exit(Command.AWB_EXIT)
-    # If we came from menu, go back to menu; otherwise show ready screen
-    if menu_mode:
+    if command == confirm:
+        if not _save_setting(setting.page, setting.selected):
+            return
+    elif command != cancel:
+        return
+    active_setting = None
+    if command == confirm and setting.page == "filmend":
+        _configure_controller()
+    _legacy_exit(leave)
+    if menu_mode or setting.page != "awb":
         _show_menu_screen()
     else:
         show_ready_to_scan()
 
-# --- End AWB Menu ---
 
 # --- Scan Target Menu ---
 
@@ -1929,39 +1960,12 @@ def _save_target_setting(idx: int):
 
 
 def _show_target_selection():
-    global target_selected, target_scroll_offset, current_screen, pending_overlay, overlay_ready, preview_started, target_stored_idx
-    lines = [_("target.title"), "", ""]
-    for i, opt in enumerate(TARGET_OPTIONS):
-        lines.append(_get_target_switch_label() if i == 2 else opt[0])
-    lines.append("")
-    stored_label = _get_target_switch_label() if target_stored_idx == 2 else TARGET_OPTIONS[target_stored_idx][0]
-    lines.append(_("target.current", label=stored_label))
+    global target_scroll_offset
+    labels = [_get_target_switch_label() if i == 2 else opt[0] for i, opt in enumerate(TARGET_OPTIONS)]
+    current = _("target.current", label=labels[target_stored_idx])
+    target_scroll_offset = _show_settings_page("target", labels, target_selected, target_scroll_offset,
+                                               current=current)
 
-    selected_line_idx = 3 + target_selected  # 3 = title + 2 empty lines
-    logo_height = _get_logo_height()
-    button_area_height = 60
-    available_height = preview_size[1] - logo_height - 10 - button_area_height if preview_size else 400
-    estimated_line_height = 40
-    max_visible_lines = max(1, int(available_height / estimated_line_height))
-
-    if selected_line_idx < target_scroll_offset:
-        target_scroll_offset = max(0, selected_line_idx)
-    elif selected_line_idx >= target_scroll_offset + max_visible_lines:
-        target_scroll_offset = max(0, selected_line_idx - max_visible_lines + 1)
-
-    button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels, scroll_offset=target_scroll_offset,
-                                  highlighted_line=selected_line_idx)
-    current_screen = "target"
-    pending_overlay = overlay
-    if not preview_started:
-        logging.info("Target selection: starting preview for overlay")
-        try:
-            camera_start()
-        except Exception as exc:
-            logging.error("Target selection: failed to start preview: %s", exc)
-    overlay_ready = True
-    _apply_overlay_if_ready()
 
 def _enter_target_mode():
     global target_mode, target_selected, target_stored_idx
@@ -2563,12 +2567,12 @@ def _unpair_cancel(_args=None):
         show_ready_to_scan()
 
 def _show_menu_screen():
-    global current_screen, pending_overlay, idle_since, overlay_ready, menu_selected, menu_scroll_offset, awb_stored_idx, target_stored_idx, filmend_stored_idx
+    global idle_since, menu_scroll_offset, awb_stored_idx, target_stored_idx, filmend_stored_idx
     # Ensure settings are loaded (in case they changed)
     awb_stored_idx = _load_awb_setting()
     target_stored_idx = _load_target_setting()
     filmend_stored_idx = _load_filmend_setting()
-    lines = [_("menu.title"), _("settings.backup-error") if _backup_incomplete else "", ""]
+    labels = []
     for item_key in MENU_ITEMS:
         if item_key is None:
             display_item = "—"
@@ -2585,38 +2589,11 @@ def _show_menu_screen():
             display_item = _("menu.item.filmend-sensor", mode=filmend_label)
         else:
             display_item = _(item_key)
-        lines.append(display_item)
-    lines.append("")  # Empty line after menu items
-
-    # Calculate scroll offset to keep selected item visible
-    selected_line_idx = 3 + menu_selected  # 3 = title + 2 empty lines
-    logo_height = _get_logo_height()
-    button_area_height = 60  # Approximate
-    available_height = preview_size[1] - logo_height - 10 - button_area_height if preview_size else 400
-    estimated_line_height = 40  # Approximate line height
-    max_visible_lines = max(1, int(available_height / estimated_line_height))
-
-    # Adjust scroll to keep selected item visible
-    if selected_line_idx < menu_scroll_offset:
-        menu_scroll_offset = max(0, selected_line_idx)
-    elif selected_line_idx >= menu_scroll_offset + max_visible_lines:
-        menu_scroll_offset = max(0, selected_line_idx - max_visible_lines + 1)
-
-    # Button labels: Slot 2=Back, 3=Up, 5=Down, 6=OK
-    button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels, scroll_offset=menu_scroll_offset,
-                                  highlighted_line=selected_line_idx)
-    current_screen = "menu"
+        labels.append(display_item)
     idle_since = None
-    pending_overlay = overlay
-    if not preview_started:
-        logging.info("Menu screen: starting preview for overlay")
-        try:
-            camera_start()
-        except Exception as exc:
-            logging.error("Menu screen: failed to start preview: %s", exc)
-    overlay_ready = True
-    _apply_overlay_if_ready()
+    notice = _("settings.backup-error") if _backup_incomplete else ""
+    menu_scroll_offset = _show_settings_page("menu", labels, menu_selected, menu_scroll_offset, notice=notice)
+
 
 def _enter_menu_mode(item_count):
     global menu_mode, menu_selected, MENU_ITEMS, remote_panel
@@ -2634,19 +2611,20 @@ def _enter_menu_mode(item_count):
     _show_menu_screen()
 
 def _menu_active():
-    return (menu_mode or update_mode or pairing_mode or awb_mode or locale_mode or filmend_mode
+    return (menu_mode or update_mode or pairing_mode or active_setting is not None
             or target_mode or wifi_mode or unpair_mode or logs_mode)
 
 
 def _discard_menu():
-    global menu_mode, remote_panel, update_mode, awb_mode, pending_overlay
-    global target_mode, locale_mode, filmend_mode, unpair_mode, unpair_confirmation_mode, logs_mode
+    global menu_mode, remote_panel, update_mode, active_setting, pending_overlay
+    global target_mode, unpair_mode, unpair_confirmation_mode, logs_mode
     _reset_update_selection()
     menu_mode = False
     remote_panel = None
     update_mode = False
     unpair_mode = unpair_confirmation_mode = False
-    awb_mode = locale_mode = filmend_mode = target_mode = logs_mode = False
+    active_setting = None
+    target_mode = logs_mode = False
     _cancel_pairing_mode(redraw=False)
     if wifi_mode:
         _wifi_cancel(redraw=False)
@@ -2691,138 +2669,6 @@ def _menu_next():
     menu_selected = (menu_selected + 1) % len(MENU_ITEMS)
     logging.info("menu: selected item %d: %s", menu_selected, MENU_ITEMS[menu_selected])
     _show_menu_screen()
-
-# --- Language Selection Submenu ---
-
-def _show_locale_selection():
-    global current_screen, pending_overlay, overlay_ready
-    lines = [_("locale.title"), "", ""]
-    for opt in LOCALE_OPTIONS:
-        lines.append(opt[1])
-    lines.append("")
-    active_name = dict(LOCALE_OPTIONS).get(current_locale, current_locale)
-    lines.append(_("locale.current", name=active_name))
-
-    button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels, highlighted_line=3 + locale_selected)
-    current_screen = "locale"
-    pending_overlay = overlay
-    overlay_ready = True
-    _apply_overlay_if_ready()
-
-def _enter_locale_mode():
-    global locale_mode, locale_selected
-    logging.info("locale: entering language selection submenu")
-    locale_mode = True
-    codes = [c for c, _ in LOCALE_OPTIONS]
-    locale_selected = codes.index(current_locale) if current_locale in codes else 0
-    _show_locale_selection()
-
-def _locale_prev(_args=None):
-    global locale_selected
-    if not locale_mode:
-        return
-    locale_selected = (locale_selected - 1) % len(LOCALE_OPTIONS)
-    _show_locale_selection()
-
-def _locale_next(_args=None):
-    global locale_selected
-    if not locale_mode:
-        return
-    locale_selected = (locale_selected + 1) % len(LOCALE_OPTIONS)
-    _show_locale_selection()
-
-def _locale_confirm(_args=None):
-    global locale_mode
-    if not locale_mode:
-        return
-    new_code = LOCALE_OPTIONS[locale_selected][0]
-    logging.info("locale: confirmed %s", new_code)
-    if not _save_locale_setting(new_code):
-        return
-    _load_locale(new_code)
-    overlay_cache.clear()
-    locale_mode = False
-    _legacy_exit(Command.LOCALE_EXIT)
-    _show_menu_screen()
-
-def _locale_cancel(_args=None):
-    global locale_mode
-    if not locale_mode:
-        return
-    logging.info("locale: canceled")
-    locale_mode = False
-    _legacy_exit(Command.LOCALE_EXIT)
-    _show_menu_screen()
-
-# --- End Language Selection Submenu ---
-
-# --- Film-end Sensor Submenu ---
-
-def _show_filmend_selection():
-    global current_screen, pending_overlay, overlay_ready
-    lines = [_("filmend.title"), "", ""]
-    for opt in FILMEND_OPTIONS:
-        lines.append(_(opt[0]))
-    lines.append("")
-    stored_label = _(FILMEND_OPTIONS[filmend_stored_idx][0])
-    lines.append(_("filmend.current", label=stored_label))
-
-    button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels, highlighted_line=3 + filmend_selected)
-    current_screen = "filmend"
-    pending_overlay = overlay
-    overlay_ready = True
-    _apply_overlay_if_ready()
-
-def _enter_filmend_mode():
-    global filmend_mode, filmend_selected, filmend_stored_idx
-    logging.info("filmend: entering film-end sensor submenu")
-    filmend_mode = True
-    filmend_stored_idx = _load_filmend_setting()
-    filmend_selected = filmend_stored_idx
-    _show_filmend_selection()
-
-def _filmend_prev(_args=None):
-    global filmend_selected
-    if not filmend_mode:
-        return
-    filmend_selected = (filmend_selected - 1) % len(FILMEND_OPTIONS)
-    _show_filmend_selection()
-
-def _filmend_next(_args=None):
-    global filmend_selected
-    if not filmend_mode:
-        return
-    filmend_selected = (filmend_selected + 1) % len(FILMEND_OPTIONS)
-    _show_filmend_selection()
-
-def _filmend_confirm(_args=None):
-    global filmend_mode, filmend_stored_idx
-    if not filmend_mode:
-        return
-    logging.info("filmend: confirmed %s", FILMEND_OPTIONS[filmend_selected][0])
-    if not _save_filmend_setting(filmend_selected):
-        return
-    if filmend_selected != filmend_stored_idx:
-        state.reset_gate()
-    filmend_stored_idx = filmend_selected
-    filmend_mode = False
-    _configure_controller()
-    _legacy_exit(Command.FILMEND_EXIT)
-    _show_menu_screen()
-
-def _filmend_cancel(_args=None):
-    global filmend_mode
-    if not filmend_mode:
-        return
-    logging.info("filmend: canceled")
-    filmend_mode = False
-    _legacy_exit(Command.FILMEND_EXIT)
-    _show_menu_screen()
-
-# --- End Film-end Sensor Submenu ---
-
 
 def _menu_select():
     global menu_selected
@@ -3998,11 +3844,12 @@ class Page(enum.IntEnum):
 def _panel_page():
     if not menu_mode:
         return Page.IDLE
+    setting = active_setting.page if active_setting else None
     for active, page in ((update_mode, Page.UPDATE), (pairing_mode, Page.PAIRING),
-                         (awb_mode, Page.AWB), (target_mode, Page.TARGET),
+                         (setting == "awb", Page.AWB), (target_mode, Page.TARGET),
                          (wifi_mode, Page.WIFI), (logs_mode, Page.LOGS),
-                         (unpair_mode, Page.UNPAIR), (locale_mode, Page.LOCALE),
-                         (filmend_mode, Page.FILMEND), (remote_panel is not None, Page.REMOTE)):
+                         (unpair_mode, Page.UNPAIR), (setting == "locale", Page.LOCALE),
+                         (setting == "filmend", Page.FILMEND), (remote_panel is not None, Page.REMOTE)):
         if active:
             return page
     return Page.MAIN
@@ -5890,44 +5737,17 @@ def _poll_controller():
             if func is not None:
                 func(received[1:])
             return
+        if active_setting is not None:
+            _setting_command(command)
+            return
         if command == Command.AWB_ENTER:
             _enter_awb_mode()
-            return
-        if awb_mode:
-            func = {
-                Command.AWB_PREV: _awb_prev,
-                Command.AWB_NEXT: _awb_next,
-                Command.AWB_CONFIRM: _awb_confirm,
-                Command.AWB_CANCEL: _awb_cancel,
-            }.get(command, None)
-            if func is not None:
-                func(received[1:])
             return
         if command == Command.LOCALE_ENTER:
             _enter_locale_mode()
             return
-        if locale_mode:
-            func = {
-                Command.LOCALE_PREV:    _locale_prev,
-                Command.LOCALE_NEXT:    _locale_next,
-                Command.LOCALE_CONFIRM: _locale_confirm,
-                Command.LOCALE_CANCEL:  _locale_cancel,
-            }.get(command, None)
-            if func is not None:
-                func(received[1:])
-            return
         if command == Command.FILMEND_ENTER:
             _enter_filmend_mode()
-            return
-        if filmend_mode:
-            func = {
-                Command.FILMEND_PREV:    _filmend_prev,
-                Command.FILMEND_NEXT:    _filmend_next,
-                Command.FILMEND_CONFIRM: _filmend_confirm,
-                Command.FILMEND_CANCEL:  _filmend_cancel,
-            }.get(command, None)
-            if func is not None:
-                func(received[1:])
             return
         if command == Command.TARGET_ENTER:
             _enter_target_mode()

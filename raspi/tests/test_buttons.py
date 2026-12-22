@@ -67,9 +67,9 @@ class Buttons(ControllerFixture):
                    preview_zoom=0, raw_preview=None, _get_current_tag=lambda: "v1", _list_tags=lambda: [pi.Release("v2", "2" * 40)], _fetch_tags=lambda: True,
                    filmend_stored_idx=0, awb_stored_idx=0, target_stored_idx=0, sleep=MagicMock(),
                    menu_selected=0, menu_scroll_offset=0, remote_panel=None, MENU_ITEMS=pi.BASE_MENU_ITEMS,
-                   menu_mode=False, unpair_mode=False, unpair_confirmation_mode=False, awb_mode=False,
+                   menu_mode=False, unpair_mode=False, unpair_confirmation_mode=False, active_setting=None,
                    wifi_mode=False, update_mode=False, update_confirmation_mode=False, update_tags=[],
-                   update_selected=0, locale_mode=False, pairing_mode=False, filmend_mode=False,
+                   update_selected=0, pairing_mode=False,
                    target_mode=False, target_validation_error=False, usb3_warning_active=False,
                    power_warning_active=False, last_usb_speed_check=0, usb_speed_warning_logged=False,
                    last_usb_power_check=0, usb_power_warning_logged=False, pairing_exit_pending=False,
@@ -126,6 +126,80 @@ class Buttons(ControllerFixture):
         self.assertFalse(pi._menu_active())
         self.assertEqual(pi.display.mode, "Status")
         self.assertEqual((self.board.mode, self.board.motor), (0, 0))
+
+    def test_settings_keep_saved_value_while_moving(self):
+        self.patch(pi, _translations={}, current_locale="en", _get_logo_height=lambda: 87)
+        pi._load_locale("en")
+        buttons = {2: pi._("btn.back"), 3: pi._("btn.up"), 5: pi._("btn.down"), 6: pi._("btn.ok")}
+        pages = (
+            (0, "locale", pi.Page.LOCALE, "Français", pi._("locale.current", name="English")),
+            (2, "filmend", pi.Page.FILMEND, pi._(pi.FILMEND_OPTIONS[-1][0]),
+             pi._("filmend.current", label=pi._(pi.FILMEND_OPTIONS[0][0]))),
+            (3, "awb", pi.Page.AWB, pi._("awb.off"), pi._("awb.current", label=pi._("awb.on"))),
+            (6, "target", pi.Page.TARGET, "Target Switch", pi._("target.current", label="USB-Drive")),
+        )
+        with patch.object(pi, "_build_menu_overlay", wraps=pi._build_menu_overlay) as draw:
+            for row, name, page, last, saved in pages:
+                with self.subTest(page=name):
+                    self.settings(row)
+                    self.press("ok")
+                    self.assertEqual(draw.call_args.kwargs["highlighted_line"], 3)
+                    draw.reset_mock()
+                    pi.camera.set_overlay.reset_mock()
+                    self.press("up")
+                    draw.assert_called_once()
+                    pi.camera.set_overlay.assert_called_once()
+                    self.assertEqual((pi.current_screen, self.board.mode, self.board.row), (name, page, row))
+                    lines = draw.call_args.args[0]
+                    self.assertEqual(lines[:3], [pi._(f"{name}.title"), "", ""])
+                    self.assertEqual(lines[-3:], [last, "", saved])
+                    self.assertEqual(draw.call_args.kwargs["highlighted_line"], len(lines) - 3)
+                    self.assertEqual(draw.call_args.kwargs["button_labels"], buttons)
+                    self.press("down")
+                    self.assertEqual(draw.call_args.kwargs["highlighted_line"], 3)
+                    self.press("back")
+                    self.main(row)
+                    self.press("back")
+                    self.idle()
+
+    def test_settings_scroll_and_restore_main_row(self):
+        self.patch(pi, _get_logo_height=lambda: 87, _backup_incomplete=True)
+        with patch.object(pi, "_build_menu_overlay", wraps=pi._build_menu_overlay) as draw:
+            self.settings()
+            self.press("up")
+            self.main(10)
+            self.assertEqual(draw.call_args.kwargs["scroll_offset"], 6)
+            self.assertEqual(draw.call_args.args[0][1], pi._("settings.backup-error"))
+            self.press("down")
+            self.main(0)
+            self.assertEqual(draw.call_args.kwargs["scroll_offset"], 3)
+            self.press("ok")
+            self.press("back")
+            self.main(0)
+            self.assertEqual(draw.call_args.kwargs["scroll_offset"], 3)
+
+    def test_setting_save_failure_can_be_retried(self):
+        for row, method, value in ((0, "_save_locale_setting", "de"), (2, "_save_filmend_setting", 1),
+                                   (3, "_save_awb_setting", 1)):
+            with self.subTest(row=row), patch.object(pi, method, side_effect=[False, True]) as save, \
+                    patch.object(pi, "current_locale", "en"), patch.object(pi, "_load_locale"):
+                self.settings(row)
+                self.press("ok")
+                self.press("down")
+                page = self.board.mode
+                self.press("ok")
+                save.assert_called_once_with(value)
+                self.assertEqual(self.board.mode, page)
+                self.press("ok")
+                save.assert_called_with(value)
+                self.assertEqual(save.call_count, 2)
+                if row == 2:
+                    # Reconfiguring the sensor requests fresh pot and board values.
+                    for _ in range(2):
+                        self.press("release")
+                self.main(row)
+                self.press("back")
+                self.idle()
 
     def test_reset_back_or_no(self):
         self.settings(9)
