@@ -64,7 +64,9 @@ The PCB is built around an **ATmega328P** (Pretty much an Arduino Pro Mini at 3.
 - **Eye sensor** (IR on GPIO2) — The first falling edge brakes the motor. After startup, winding, calibration, an interrupted step or a change of direction, the mark may already be near the sensor. That positioning edge can arrive immediately. It establishes the shaft position and does not set the timing reference. Every step still times out after two seconds.
 
   The controller measures the time from motor start to the falling edge. A full turn must take at least 10 ms. For consecutive full scan turns within three PWM counts, the controller also rejects intervals below half or at least 1.75 times the previous interval. A suspect step stops the scan without requesting a picture. Check the film position before restarting. Shaft timing alone cannot confirm film travel.
-- **Film-end sensor** (GPIO3) — detects when the film strip runs out and stops scanning.
+- **Film-end sensor** (GPIO3) — Each time you start forward winding or scanning, the sensor must detect film continuously for 10 seconds before it can trigger a stop. Any gap restarts the timer so the projector keeps running during threading. If the signal never settles, press STOP. Once armed, forward winding stops after 500 ms without film. Reverse winding keeps its 500 ms stop without the initial wait.
+
+  During a scan, three consecutive advances without film start a count of 25 final frames, including the confirming advance. Three consecutive readings with film cancel the count. Film detected at the decision to stop, while waiting for the Pi to acknowledge STOP or between the 15 ejection steps prevents further automatic ejection.
 - **Lamp and fan** control (GPIO9, GPIO8).
 - **Buttons and potentiometers** (analog pins A0–A3, A6) — navigation buttons, step/continuous speed knobs, exposure pot.
 - **Board revision detection** (A7) — voltage divider that identifies PCB revision at runtime.

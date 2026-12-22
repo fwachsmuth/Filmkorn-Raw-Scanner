@@ -12,7 +12,7 @@ using byte = uint8_t;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
 enum { LOW, HIGH, OUTPUT, INPUT, FALLING, A0 = 14, A1, A2, A3, A4, A5, A6, A7 };
 int MCUSR, TCCR0B, EIFR, pins[24], adc[24], steps;
-uint32_t ticks, stopAt, ackAt;
+uint32_t ticks, stopAt, ackAt, filmAt;
 bool remoteStop, pulses;
 void (*eye)();
 
@@ -69,6 +69,10 @@ void packet(Command command, uint32_t token, uint16_t extra = 0) {
 
 void delay(unsigned long duration) {
   ticks += duration;
+  if (filmAt && ticks >= filmAt) {
+    pins[FILM_END_PIN] = HIGH;
+    filmAt = 0;
+  }
   if (remoteStop && stopAt && ticks >= stopAt) {
     stopAt = 0;
     send({CMD_REMOTE_BUTTON, STOP, uint8_t(~STOP)});
@@ -108,6 +112,26 @@ void startScan() {
   panel();
   packet(CMD_READY_FRAME, transportToken, frameSequence);
   CHECK(piIsReady);
+}
+
+void filmFor(bool present, int ms) {
+  pins[FILM_END_PIN] = present != (filmEndSensorMode == FILMEND_INVERTED);
+  for (int i = 0; i < ms; i += 10) panel();
+}
+
+// At 90 ms per frame, the 113th sample is 10.08 s after the first.
+constexpr int stableFrames = 113;
+
+void scanFrames(bool present, int count) {
+  pins[FILM_END_PIN] = present;
+  for (int i = 0; i < count; ++i) {
+    panel();
+    CHECK(isScanning && eye && !filmEjectAdvances);
+    delay(80 * 64);
+    eye();
+    CHECK(nextPiCmd == CMD_SHOOT_RAW && !scanFault);
+    packet(CMD_READY_FRAME, transportToken, frameSequence + 1);
+  }
 }
 
 void positionForward() {
@@ -366,9 +390,121 @@ int main(int argc, char **argv) {
     startScan();
     panel();
     CHECK(steps == 1 && eye);
+  } else if (!std::strcmp(test, "threading") || !std::strcmp(test, "inverted")) {
+    if (!std::strcmp(test, "inverted")) filmEndSensorMode = FILMEND_INVERTED;
+    filmFor(false, 600);
+    panel(0, 140);
+    // Keep bouncing past the old 30-second timer.
+    for (int i = 0; i < 10; ++i) {
+      filmFor(true, 10000);  // 9.99 seconds between the first and last samples.
+      CHECK(!filmEndArmed);
+      filmFor(false, 800);
+      CHECK(motorState == FWD && pins[MOTOR_A_PIN] > 0);
+    }
+    filmFor(true, 10000);
+    CHECK(!filmEndArmed);
+    filmFor(true, 10);
+    CHECK(filmEndArmed);
+    filmFor(false, 500);
+    CHECK(motorState == FWD);
+    filmFor(true, 20);
+    filmFor(false, 510);
+    braked();
+    panel(0, 140);
+    filmFor(true, 200);
+    filmFor(false, 1000);
+    CHECK(motorState == FWD);
+    panel(0, 1023);
+    braked();
+  } else if (!std::strcmp(test, "short-roll")) {
+    panel(0, 140);
+    filmFor(true, 10010);
+    filmFor(false, 510);
+    braked();
+    filmFor(true, 100);
+    panel(140);
+    panel();
+    CHECK(motorState == REV);
+    filmFor(false, 510);
+    braked();
+  } else if (!std::strcmp(test, "film-wrap")) {
+    panel(0, 140);
+    ticks = UINT32_MAX - 1000 * 64;
+    filmFor(true, 1500);
+    filmFor(false, 900);
+    CHECK(motorState == FWD);
+    ticks = UINT32_MAX - 10200 * 64;
+    filmFor(true, 10010);
+    filmFor(false, 500);
+    CHECK(motorState == FWD);
+    filmFor(false, 10);
+    braked();
+  } else if (!std::strcmp(test, "disabled")) {
+    filmEndSensorMode = FILMEND_NONE;
+    panel(0, 140);
+    filmFor(true, 10500);
+    filmFor(false, 1000);
+    CHECK(motorState == FWD);
+    panel(0, 1023);
+    panel();
+    startScan();
+    scanFrames(true, stableFrames);
+    scanFrames(false, 40);
+    CHECK(!scanExtraFrames && !scanFilmEndCount);
+  } else if (!std::strcmp(test, "scan-bounce")) {
+    startScan();
+    for (int i = 0; i < 3; ++i) {
+      scanFrames(true, 110);
+      scanFrames(false, 32);
+    }
+    CHECK(!scanExtraFrames && !scanFilmEndCount);
+    scanFrames(true, stableFrames);
+    scanFrames(false, 2);
+    CHECK(!scanExtraFrames);
+    scanFrames(false, 1);
+    CHECK(scanExtraFrames == 25);
+  } else if (!std::strcmp(test, "scan-return")) {
+    startScan();
+    scanFrames(true, stableFrames);
+    scanFrames(false, 3);
+    scanFrames(true, 3);
+    CHECK(!scanExtraFrames);
+    scanFrames(true, 30);
+    scanFrames(false, 3);
+    CHECK(scanExtraFrames == 25);
+  } else if (!std::strcmp(test, "tail") || !std::strcmp(test, "tail-return") ||
+             !std::strcmp(test, "return-at-stop") || !std::strcmp(test, "return-at-eject")) {
+    startScan();
+    scanFrames(true, stableFrames);
+    scanFrames(false, 3);
+    scanFrames(true, 1);  // One bounce must not restart the tail.
+    scanFrames(false, 23);
+    CHECK(steps == stableFrames + 2 + 25 && scanExtraFrames == 1);
+    if (!std::strcmp(test, "tail-return")) {
+      scanFrames(true, 3);
+      CHECK(!scanExtraFrames);
+    } else {
+      if (!std::strcmp(test, "return-at-stop")) filmAt = ticks + 50 * 64;
+      ackAt = ticks + 120 * 64;
+      panel();
+      CHECK(!isScanning && !lampMode && !ackAt);
+      int advances = 15;
+      if (!std::strcmp(test, "return-at-stop")) advances = 0;
+      if (!std::strcmp(test, "return-at-eject")) advances = 1;
+      for (int i = 0; i < advances; ++i) {
+        CHECK(eye);
+        if (advances == 1) pins[FILM_END_PIN] = HIGH;
+        delay(80 * 64);
+        eye();
+        panel();
+      }
+      braked();
+      CHECK(!filmEjectAdvances && steps == stableFrames + 27 + advances);
+    }
   } else if (!std::strcmp(test, "eject")) {
     for (bool remote : {false, true}) {
       startScan();
+      pins[FILM_END_PIN] = LOW;
       scanExtraFrames = 1;
       remoteStop = remote;
       stopAt = ticks + 200 * 64;
@@ -407,6 +543,7 @@ int main(int argc, char **argv) {
     panel(0, 1023);
     panel();
     startScan();
+    pins[FILM_END_PIN] = LOW;
     scanExtraFrames = 1;
     ackAt = ticks + 20 * 64;
     panel();

@@ -229,7 +229,11 @@ bool lastFilmEndState;
 bool filmEndState;
 bool filmEndLowPending = false;
 uint32_t filmEndLowSince = 0;
-uint32_t fwdFilmInsertedSince = 0;  // when film first seen inserted in RUNFWD (0 = not yet; film-end stop only after 30s)
+const uint32_t FILM_PRESENT_MS = 10000;
+const uint32_t FILM_ABSENT_MS = 500;
+uint32_t filmPresentSince = 0;
+bool timingFilmPresence = false;
+bool filmEndArmed = false;
 
 
 int dummyread; // for throw-away ADC reads (avoids multiplex-carryover of S&H cap charges)
@@ -242,6 +246,7 @@ volatile uint8_t filmEjectAdvances = 0;  // advances to eject film after scannin
 volatile bool singleStepInProgress = false;  // true while single-step motor advance is running
 volatile uint32_t stepStarted = 0;
 uint8_t scanFilmEndCount = 0;  // consecutive film-end reads needed to trigger end-of-roll
+uint8_t scanFilmReturnCount = 0;
 bool updateMode = false;
 bool pairingMode = false;
 bool logsMode = false;
@@ -657,55 +662,27 @@ void loop() {
     return;
   }
   if (abortPending || (isScanning && scanFault)) return;
+  bool filmPresent = readFilmEndPin();
+  if (isScanning || motorState == FWD) trackFilmPresence(filmPresent);
   if (isScanning && piIsReady && nextPiCmd != CMD_STOP_SCAN && !singleStepInProgress)
   {
     piIsReady = false;
     // Prepare the reply before motion so neither the eye nor the poll ISR needs a CRC loop.
     scanCheck = frameCRC(CMD_SHOOT_RAW, frameSequence);
-    if (!readFilmEndPin())
-    {
-      if (scanExtraFrames == 0)
-      {
-        scanFilmEndCount++;
-        if (scanFilmEndCount >= 3)  // require 3 consecutive film-end reads
-        {
-          // Film end confirmed - start countdown to scan film remainder
-          scanExtraFrames = 25;
-          Serial.println(F("Film ended - scanning 25 extra frames"));
-        }
-      }
+    if (scanTailComplete(filmPresent)) {
+      filmEjectAdvances = 15;
+      stopScanning();
+      if (filmEjectAdvances) motorFWD1();
+      return;
     }
-    else
-    {
-      scanFilmEndCount = 0;  // reset counter if film is detected
-    }
-    
-    if (scanExtraFrames > 0)
-    {
-      scanExtraFrames--;
-      if (scanExtraFrames == 0)
-      {
-        Serial.println(F("Extra frames done - stopping scan, ejecting film"));
-        filmEjectAdvances = 15;
-        stopScanning();  // STOP during the acknowledgement wait cancels ejection.
-        if (filmEjectAdvances) motorFWD1();
-        return;
-      }
-      else
-      {
-        motorFWD1();  // advance; CMD_SHOOT_RAW sent by stopMotorISR when film stops
-      }
-    }
-    else
-    {
-      motorFWD1();  // advance; CMD_SHOOT_RAW sent by stopMotorISR when film stops
-    }
+    motorFWD1();
   }
 
   // Handle film eject advances (after scan ends)
   if (filmEjectAdvances > 0 && !singleStepInProgress)
   {
-    filmEjectAdvances--;
+    if (filmPresent) filmEjectAdvances = 0;
+    else filmEjectAdvances--;
     if (filmEjectAdvances > 0)
     {
       motorFWD1();  // next eject advance
@@ -775,9 +752,8 @@ void loop() {
         case RUNFWD:
           transportMoved = true;
           if (motorState == REV && !stopBriefly()) break;
+          if (motorState != FWD) resetFilmDetection();
           motorState = FWD;
-          // Start 30s countdown only if film is present now; else 0 until we see film in readFilmEndSensor (avoids stale value from previous run)
-          fwdFilmInsertedSince = readFilmEndPin() ? scaledMillis() : 0;
           Serial.print(F("Motor: >> at Speed "));
           Serial.println(fps18MotorPower);
           motorFwd();
@@ -789,8 +765,7 @@ void loop() {
             break;
           }
           lampModeBeforeScan = lampMode;
-          scanExtraFrames = 0;  // reset extra frames counter
-          scanFilmEndCount = 0;  // reset film end debounce counter
+          resetFilmDetection();
           filmEjectAdvances = 0;  // cancel any pending eject
           startPot = sampleExposurePot();
           lastStepTicks = 0;
@@ -814,7 +789,7 @@ void loop() {
     // don't readExposurePot if a button has been pressed
     if (!isScanning) {
       readExposurePot();
-      readFilmEndSensor();  // only check film end when not scanning
+      readFilmEndSensor(filmPresent);
     }
   }
 
@@ -855,20 +830,58 @@ bool readFilmEndPin() {
   return (filmEndSensorMode == FILMEND_INVERTED) ? !raw : raw;
 }
 
-void readFilmEndSensor() {
+void resetFilmDetection() {
+  timingFilmPresence = false;
+  filmEndArmed = false;
+  scanExtraFrames = 0;
+  scanFilmEndCount = scanFilmReturnCount = 0;
+}
+
+// Sample between shots too. Threading can move the strip on and off the sensor.
+void trackFilmPresence(bool present) {
+  if (filmEndArmed) return;
+  if (!present) {
+    timingFilmPresence = false;
+  } else if (!timingFilmPresence) {
+    filmPresentSince = millis();
+    timingFilmPresence = true;
+  } else if ((uint32_t)(millis() - filmPresentSince) >= FILM_PRESENT_MS * TIMER0_PRESCALER_SCALE) {
+    filmEndArmed = true;
+  }
+}
+
+// Called once per READY. The advance that confirms the end is the first of 25.
+bool scanTailComplete(bool present) {
+  if (scanExtraFrames) {
+    scanFilmReturnCount = present ? scanFilmReturnCount + 1 : 0;
+    // At the last frame, even a single positive reading rules out ejection.
+    if (scanFilmReturnCount >= 3 || (present && scanExtraFrames == 1)) {
+      scanExtraFrames = 0;
+      scanFilmReturnCount = 0;
+      return false;
+    }
+    return --scanExtraFrames == 0;
+  }
+  if (!filmEndArmed || present) {
+    scanFilmEndCount = 0;
+  } else if (++scanFilmEndCount == 3) {
+    scanFilmEndCount = 0;
+    scanExtraFrames = 25;
+    Serial.println(F("Film ended - scanning 25 extra frames"));
+  }
+  return false;
+}
+
+void readFilmEndSensor(bool present) {
   lastFilmEndState = filmEndState;
-  filmEndState = readFilmEndPin();
+  filmEndState = present;
   if (!filmEndState) {
     if (lastFilmEndState) {
-      filmEndLowSince = scaledMillis();
+      filmEndLowSince = millis();
       filmEndLowPending = true;
     }
-    if (filmEndLowPending && (scaledMillis() - filmEndLowSince) >= 500) {
-      // Stop motor if running continuously: RUNREV always; RUNFWD only after 30s since film was first inserted
-      if (motorState == REV) {
-        Serial.println(F("Film ended during continuous run - stopping"));
-        stopMotor();
-      } else if (motorState == FWD && fwdFilmInsertedSince != 0 && (scaledMillis() - fwdFilmInsertedSince) >= 30000) {
+    if (filmEndLowPending && (uint32_t)(millis() - filmEndLowSince) >= FILM_ABSENT_MS * TIMER0_PRESCALER_SCALE) {
+      if (motorState == REV || (motorState == FWD && filmEndArmed)) {
         Serial.println(F("Film ended during continuous run - stopping"));
         stopMotor();
       }
@@ -877,10 +890,6 @@ void readFilmEndSensor() {
     }
   } else {
     filmEndLowPending = false;
-    // First time film seen inserted while in RUNFWD: start 30s countdown (film-end stop only after that)
-    if (motorState == FWD && fwdFilmInsertedSince == 0) {
-      fwdFilmInsertedSince = scaledMillis();
-    }
     if (!lastFilmEndState) {
       nextPiCmd = CMD_SHOW_READY_TO_SCAN;
     }
@@ -1368,7 +1377,6 @@ void stopMotor() {
   if (singleStepInProgress) shaftIndex = INDEX_UNKNOWN;
   remoteRun = false;
   motorState = STOPPED;
-  fwdFilmInsertedSince = 0;  // next RUNFWD run starts with fresh 30s countdown
   singleStepInProgress = false;
   digitalWrite(MOTOR_A_PIN, HIGH);
   digitalWrite(MOTOR_B_PIN, HIGH);
@@ -1466,7 +1474,6 @@ void stopMotorISR() {
   if (!singleStepInProgress) return;
   uint32_t duration = millis() - stepStarted;
   motorState = STOPPED;
-  fwdFilmInsertedSince = 0;
   singleStepInProgress = false;
   digitalWrite(MOTOR_A_PIN, HIGH);
   digitalWrite(MOTOR_B_PIN, HIGH);
@@ -1505,14 +1512,14 @@ void stopScanning() {
   while (nextPiCmd == CMD_STOP_SCAN && (uint32_t)(millis() - started) < 5000 * TIMER0_PRESCALER_SCALE) {
     scaledDelay(1);
     if (filmEjectAdvances && (uint32_t)(millis() - lastCheck) >= 5 * TIMER0_PRESCALER_SCALE) {
-      if (transportStopRequested()) filmEjectAdvances = 0;
+      if (transportStopRequested() || readFilmEndPin()) filmEjectAdvances = 0;
       lastCheck = millis();
     }
   }
   setLampMode(false);
   zoomMode = Z1_1;
   if (nextPiCmd == CMD_STOP_SCAN || abortPending ||
-      (filmEjectAdvances && transportStopRequested())) filmEjectAdvances = 0;
+      (filmEjectAdvances && (transportStopRequested() || readFilmEndPin()))) filmEjectAdvances = 0;
 }
 
 ControlButton remoteButton(bool panelFree) {

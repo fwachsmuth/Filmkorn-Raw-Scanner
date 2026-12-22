@@ -37,6 +37,8 @@ class Transport(unittest.TestCase):
     def test_transport(self):
         for case in ("wind-scan", "threshold", "first-edge", "partial-abort", "partial-timeout",
                      "direction-change", "held-stop", "ramp", "reverse", "calibration", "menu-reject",
+                     "threading", "inverted", "disabled", "film-wrap", "short-roll", "scan-bounce", "scan-return",
+                     "tail", "tail-return", "return-at-stop", "return-at-eject",
                      "eject", "wrap", "debounce", "eeprom", "normal", "early", "missed",
                      "sticky-stop", "disconnect", "abort", "setup", "speed-pots", "speed-change"):
             with self.subTest(case=case):
