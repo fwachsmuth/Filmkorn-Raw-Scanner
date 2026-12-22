@@ -1,4 +1,6 @@
 {
+  "settings.write-error": "Could not save this setting.",
+  "settings.backup-error": "Controller backup incomplete",
   "_comment": "English (default) locale. All other locale files only need to override keys that differ.",
 
   "locale.name": "English",

@@ -35,7 +35,7 @@ class Transport(unittest.TestCase):
                         "-o", cls.binary], check=True)
 
     def test_transport(self):
-        for case in ("empty-gate", "wind-scan", "threshold", "first-edge", "partial-abort", "partial-timeout",
+        for case in ("eeprom-bounds", "empty-gate", "wind-scan", "threshold", "first-edge", "partial-abort", "partial-timeout",
                      "direction-change", "held-stop", "ramp", "reverse", "calibration", "menu-reject",
                      "threading", "inverted", "disabled", "film-wrap", "short-roll", "scan-bounce", "scan-return",
                      "tail", "tail-return", "return-at-stop", "return-at-eject",

@@ -1,4 +1,6 @@
 {
+  "settings.write-error": "Enregistrement du réglage impossible.",
+  "settings.backup-error": "Sauvegarde du contrôleur incomplète",
   "_comment": "Français",
 
   "locale.name": "Fran\u00e7ais",

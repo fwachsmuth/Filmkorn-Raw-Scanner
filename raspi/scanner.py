@@ -292,7 +292,8 @@ EEPROM_PAIRING_FILES = [
     _eeprom_dotfile_path(".user_and_host"),
     _eeprom_dotfile_path(".scan_destination"),
 ]
-EEPROM_PAIRING_MTIME_INTERVAL = 60.0  # seconds between mtime checks
+EEPROM_WATCH_FILES = [*EEPROM_PAIRING_FILES, WIFI_NETWORKS_FILE]
+EEPROM_PAIRING_MTIME_INTERVAL = 3.0  # seconds between mtime checks
 _eeprom_pairing_mtimes: "dict[str, float]" = {}
 _eeprom_last_mtime_check: float = 0.0
 
@@ -475,7 +476,7 @@ class Command(enum.Enum):
     LEGACY_LATENCY_ENTER = 50
 
     # EEPROM dotfile backup (bidirectional)
-    EEPROM_WRITE_CHUNK = 55   # Pi → Arduino: [offset_hi, offset_lo, data...]
+    EEPROM_WRITE_CHUNK = 150  # Offset, data and CRC-8
     EEPROM_WIPE = 57          # Pi → Arduino: wipe backup magic byte
     EEPROM_READ_CHECKED = 80  # [offset_hi, offset_lo, length, tag]
     EEPROM_REPLY = 81         # [tag, offset_hi, offset_lo, data..., CRC-8] or BUSY
@@ -868,14 +869,19 @@ def _load_locale_setting() -> str:
     return "en"
 
 
-def _save_locale_setting(code: str):
+def _save_preference(path, value):
     try:
-        with open(LOCALE_FILE, "w") as f:
-            f.write(code)
-        logging.info("locale: saved %s", code)
-        _eeprom_backup_all()
-    except IOError as e:
-        logging.error("locale: failed to save: %s", e)
+        manage._write(Path(path), str(value).encode("utf-8"))
+    except OSError:
+        logging.exception("Could not save %s", path)
+        show_update_screen([_("settings.write-error")])
+        return False
+    _eeprom_backup_all()
+    return True
+
+
+def _save_locale_setting(code):
+    return _save_preference(LOCALE_FILE, code)
 
 
 def _valid_motor_calib(data: bytes) -> bool:
@@ -921,14 +927,10 @@ def _save_motor_calib(value: int):
         logging.warning("Motor calibration failed, keeping previous setting")
         show_screen("motor-calibration-failed")
         return
-    try:
-        with open(MOTOR_CALIB_FILE, "w") as f:
-            f.write(str(value))
-        logging.info("motor calib: saved motorMinDuty=%d", value)
-        _eeprom_backup_all()
+    if _save_preference(MOTOR_CALIB_FILE, value):
         show_ready_to_scan()
-    except IOError as e:
-        logging.error("motor calib: failed to save: %s", e)
+    else:
+        state.needs_setup = True
         show_screen("motor-calibration-failed")
 
 
@@ -946,13 +948,7 @@ def _load_filmend_setting() -> int:
 
 
 def _save_filmend_setting(idx: int):
-    try:
-        with open(FILMEND_FILE, "w") as f:
-            f.write(str(idx))
-        logging.info("filmend: saved setting %d (%s)", idx, FILMEND_OPTIONS[idx][0])
-        _eeprom_backup_all()
-    except IOError as e:
-        logging.error("filmend: failed to save: %s", e)
+    return _save_preference(FILMEND_FILE, idx)
 
 
 def _load_board_rev() -> Optional[str]:
@@ -969,13 +965,7 @@ def _load_board_rev() -> Optional[str]:
 
 
 def _save_board_rev(letter: str):
-    try:
-        with open(BOARD_REV_FILE, "w") as f:
-            f.write(letter.upper())
-        logging.info("board_rev: saved revision '%s'", letter.upper())
-        _eeprom_backup_all()
-    except IOError as e:
-        logging.error("board_rev: failed to save: %s", e)
+    return _save_preference(BOARD_REV_FILE, letter.upper())
 
 
 def _get_target_switch_label() -> str:
@@ -1876,14 +1866,8 @@ def _load_awb_setting() -> int:
         return AWB_ON
 
 def _save_awb_setting(idx: int) -> bool:
-    try:
-        with open(AWB_FILE, "wb") as f:
-            f.write(b"3" if idx == AWB_OFF else b"2")
-    except OSError as e:
-        logging.error("awb: failed to save setting: %s", e)
-        return False
-    _eeprom_backup_all()
-    return True
+    return _save_preference(AWB_FILE, 3 if idx == AWB_OFF else 2)
+
 
 def _show_awb_selection():
     global awb_selected, awb_scroll_offset, current_screen, pending_overlay, overlay_ready, preview_started, awb_stored_idx
@@ -1951,7 +1935,9 @@ def _awb_confirm(_args=None):
     global awb_mode, awb_stored_idx, menu_mode
     if not awb_mode:
         return
-    if awb_selected != awb_stored_idx and _save_awb_setting(awb_selected):
+    if awb_selected != awb_stored_idx:
+        if not _save_awb_setting(awb_selected):
+            return
         awb_stored_idx = awb_selected
         if preview_zoom > 1 and not no_camera:
             camera.set_controls(_focus_controls())
@@ -1999,13 +1985,8 @@ def _load_target_setting() -> int:
     return 2  # Default to GPIO5 (auto mode)
 
 def _save_target_setting(idx: int):
-    try:
-        with open(TARGET_FILE, "w") as f:
-            f.write(str(idx))
-        logging.info("target: saved setting %d (%s)", idx, TARGET_OPTIONS[idx][0])
-        _eeprom_backup_all()
-    except IOError as e:
-        logging.error("target: failed to save setting: %s", e)
+    return _save_preference(TARGET_FILE, idx)
+
 
 def _show_target_selection():
     global target_selected, target_scroll_offset, current_screen, pending_overlay, overlay_ready, preview_started, target_stored_idx
@@ -2170,7 +2151,8 @@ def _target_confirm(_args=None):
             return  # Don't change target, stay in target_mode
     
     # Validation passed (or not needed), proceed with target change
-    _save_target_setting(target_selected)
+    if not _save_target_setting(target_selected):
+        return
     target_stored_idx = target_selected  # Update cached stored index
     target_mode = False
     target_validation_error = False
@@ -2916,7 +2898,7 @@ def _show_menu_screen():
     awb_stored_idx = _load_awb_setting()
     target_stored_idx = _load_target_setting()
     filmend_stored_idx = _load_filmend_setting()
-    lines = [_("menu.title"), "", ""]  # Extra empty line after title
+    lines = [_("menu.title"), _("settings.backup-error") if _backup_incomplete else "", ""]
     for item_key in MENU_ITEMS:
         if item_key is None:
             display_item = "—"
@@ -3095,7 +3077,8 @@ def _locale_confirm(_args=None):
         return
     new_code = LOCALE_OPTIONS[locale_selected][0]
     logging.info("locale: confirmed %s", new_code)
-    _save_locale_setting(new_code)
+    if not _save_locale_setting(new_code):
+        return
     _load_locale(new_code)
     overlay_cache.clear()
     locale_mode = False
@@ -3166,7 +3149,8 @@ def _filmend_confirm(_args=None):
     if not filmend_mode:
         return
     logging.info("filmend: confirmed %s", FILMEND_OPTIONS[filmend_selected][0])
-    _save_filmend_setting(filmend_selected)
+    if not _save_filmend_setting(filmend_selected):
+        return
     if filmend_selected != filmend_stored_idx:
         state.reset_gate()
     filmend_stored_idx = filmend_selected
@@ -4441,7 +4425,7 @@ def _eeprom_chunk(offset: int, length: int, write: Optional[bytes] = None) -> Op
                     arduino.write_byte(arduino_i2c_address, Command.EEPROM_WIPE.value)
                 else:
                     arduino.write_i2c_block_data(arduino_i2c_address, Command.EEPROM_WRITE_CHUNK.value,
-                                                 address + list(write))
+                                                 address + list(write) + [_crc8(address + list(write))])
                 # The controller processes writes in loop() after acknowledging I2C.
                 time.sleep(0.005 * length + 0.020)
 
@@ -4484,7 +4468,18 @@ def _eeprom_read_bytes(offset: int, length: int) -> Optional[bytes]:
     return bytes(result)
 
 
-def _eeprom_backup_all() -> None:
+_backup_incomplete = False
+_backup_retry_at = 0.0
+
+
+def _eeprom_backup_all():
+    global _backup_incomplete, _backup_retry_at
+    _backup_incomplete = not _backup_settings()
+    _backup_retry_at = time.monotonic() + 60 if _backup_incomplete else 0
+    return not _backup_incomplete
+
+
+def _backup_settings():
     """Restore missing files before the first backup, then save local changes."""
     global _eeprom_restore_pending
     if arduino is None:
@@ -4499,36 +4494,56 @@ def _eeprom_backup_all() -> None:
         _eeprom_restore_pending = False
 
     try:
-        payload = bytearray()
-        file_count = 0
+        records = {}
         for file_id, file_path in EEPROM_BACKUP_FILES:
-            if not os.path.isfile(file_path):
+            try:
+                data = Path(file_path).read_bytes()
+            except FileNotFoundError:
                 continue
-            with open(file_path, "rb") as f:
-                data = f.read()
-            if file_id == EEPROM_FILE_MOTOR_CALIB and not _valid_motor_calib(data):
-                continue
-            length = len(data)
-            if len(payload) + 3 + length > EEPROM_BACKUP_SIZE - 3:
-                logging.error("EEPROM backup exceeds %d bytes", EEPROM_BACKUP_SIZE)
-                return
-            payload += bytes([file_id, length >> 8, length & 0xFF]) + data
-            file_count += 1
-
+            if file_id != EEPROM_FILE_MOTOR_CALIB or _valid_motor_calib(data):
+                records[file_id] = data
+        # Keep legacy images byte-for-byte when everything fits. Hardware
+        # settings take precedence over names and remembered destinations.
+        def size():
+            return 3 + sum(3 + len(value) for value in records.values())
+        if size() > EEPROM_BACKUP_SIZE and records.get(1) == records.get(3):
+            records.pop(1, None)
+        complete = True
+        for group in ((EEPROM_FILE_WIFI_NETWORKS,), (EEPROM_FILE_HOST_PATH,
+                      EEPROM_FILE_USER_AND_HOST, EEPROM_FILE_SCAN_DESTINATION)):
+            if size() <= EEPROM_BACKUP_SIZE:
+                break
+            for key in group:
+                if records.pop(key, None) is not None:
+                    logging.warning("No EEPROM space for network setting %d", key)
+                    complete = False
+        if size() > EEPROM_BACKUP_SIZE:
+            logging.error("EEPROM backup exceeds %d bytes", EEPROM_BACKUP_SIZE)
+            return False
+        payload = b"".join(struct.pack(">BH", key, len(data)) + data for key, data in records.items())
+        file_count = len(records)
         total = len(payload)
         image = bytes([EEPROM_BACKUP_MAGIC, total & 0xFF, total >> 8]) + payload
         if image == previous:
             logging.info("EEPROM backup matches all %d files", file_count)
-            return
+            return complete
 
         # Until the length and all entries verify, restore must ignore this image.
         if not _eeprom_write_bytes(0, b"\x00"):
             return
         if not _eeprom_write_bytes(1, image[1:]):
             return
-        if not _eeprom_write_bytes(0, image[:1]):
-            return
+        # A misdirected write could have damaged an earlier verified chunk.
+        if _eeprom_read_bytes(0, len(image)) != b"\0" + image[1:]:
+            logging.error("EEPROM contents changed before publication")
+            _eeprom_wipe()
+            return False
+        if not _eeprom_write_bytes(0, image[:1]) or _eeprom_read_bytes(0, len(image)) != image:
+            logging.error("Cannot verify published EEPROM contents")
+            _eeprom_wipe()
+            return False
         logging.info("EEPROM backup verified (%d bytes, %d files)", len(image), file_count)
+        return complete
     except Exception as exc:
         logging.error("EEPROM backup failed: %s", exc)
 
@@ -4583,6 +4598,8 @@ def _eeprom_restore_all() -> Optional[bytes]:
             if result is None:
                 return None
         image, entries = result
+        if EEPROM_FILE_SCAN_DESTINATION in entries:
+            entries.setdefault(EEPROM_FILE_HOST_PATH, entries[EEPROM_FILE_SCAN_DESTINATION])
         restored = 0
         unpaired = os.path.exists(os.path.expanduser("~/.ssh/filmkorn_unpaired"))
         for file_id, file_path in EEPROM_BACKUP_FILES:
@@ -4599,8 +4616,7 @@ def _eeprom_restore_all() -> Optional[bytes]:
                     continue
             if file_id in entries and not os.path.isfile(file_path):
                 os.makedirs(os.path.dirname(file_path), exist_ok=True)
-                with open(file_path, "xb") as f:
-                    f.write(entries[file_id])
+                manage._write(Path(file_path), entries[file_id])
                 logging.info("EEPROM restore: wrote %s (%d bytes)", os.path.basename(file_path), len(entries[file_id]))
                 restored += 1
 
@@ -5748,9 +5764,16 @@ def say_ready():
     return _transport_write(Command.READY_FRAME, state.token, struct.pack("<H", state.frame_sequence))
 
 
-# Now let's go
+def _apply_preferences():
+    global awb_stored_idx, filmend_stored_idx, target_stored_idx
+    _load_locale(_load_locale_setting())
+    overlay_cache.clear()
+    awb_stored_idx = _load_awb_setting()
+    filmend_stored_idx = _load_filmend_setting()
+    target_stored_idx = _load_target_setting()
+
+
 def setup():
-    global awb_stored_idx, filmend_stored_idx
     global arduino, arduino_i2c_address, ssh_subprocess, state, camera, storage_location, preview_size, overlay_ready, overlay_supported, overlay_retry_count, overlay_retry_timer, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
     _claim_instance()
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
@@ -5772,7 +5795,6 @@ def setup():
     logging.getLogger("libcamera").setLevel(logging.WARNING)
 
     logging.info("----------------------------------------------------------------------------------")
-    _load_locale(_load_locale_setting())
     start_time = datetime.now()
     dmesg_since = start_time.strftime('%Y-%m-%d %H:%M:%S')
     logging.info("Scanner started at %s", start_time.strftime('%Y-%m-%d %H:%M:%S'))
@@ -5805,8 +5827,23 @@ def setup():
     #   0 => Net / remote
     GPIO.setup(5, GPIO.IN, pull_up_down=GPIO.PUD_UP)
     
-    # Load the target setting and initialize storage_location accordingly
-    target_stored_idx = _load_target_setting()
+    state = State()
+    # Restore settings before choosing a storage route or building overlays.
+    arduino = SMBus(1) # Indicates /dev/ic2-1 where the Arduino is connected
+    sleep(1) # wait a bit here to avoid i2c IO Errors
+    arduino_i2c_address = 42 # This is the Arduino's i2c arduinoI2cAddress
+
+    # The first EEPROM read needs checked replies, including on an upgrade.
+    if _verify_mcu_firmware():
+        _run_mcu_flash_if_needed()
+        sleep(2)  # Wait for the bootloader and the controller's startup delay.
+
+    # Restore any dotfiles missing from the filesystem from EEPROM backup,
+    # then sync all currently present dotfiles back to EEPROM.
+    _eeprom_backup_all()
+    _apply_preferences()
+    time.sleep(0.1)
+
     target_value = TARGET_OPTIONS[target_stored_idx][1]
     if target_value == 2:
         # GPIO5 mode - read from GPIO
@@ -5825,8 +5862,6 @@ def setup():
     sleep_button_armed = (last_sleep_button_state == 1)
 
 
-    # Instanziate things
-    state = State()
     dng_packing.enable()
     monitor.start(display)
     global no_camera
@@ -5870,25 +5905,8 @@ def setup():
 
     if storage_location != 1:
         sync_usb_resources(_is_paired())
-    # init i2c comms 
-    arduino = SMBus(1) # Indicates /dev/ic2-1 where the Arduino is connected
-    sleep(1) # wait a bit here to avoid i2c IO Errors
-    arduino_i2c_address = 42 # This is the Arduino's i2c arduinoI2cAddress
-
-    # The first EEPROM read needs checked replies, including on an upgrade.
-    if _verify_mcu_firmware():
-        _run_mcu_flash_if_needed()
-        sleep(2)  # Wait for the bootloader and the controller's startup delay.
-
-    # Restore any dotfiles missing from the filesystem from EEPROM backup,
-    # then sync all currently present dotfiles back to EEPROM.
-    _eeprom_backup_all()
-    awb_stored_idx = _load_awb_setting()
-    time.sleep(0.1)  # let I2C bus settle after EEPROM operations
-    filmend_stored_idx = _load_filmend_setting()
-
     # Seed pairing file mtimes so the first loop() check doesn't trigger a spurious backup
-    for path in EEPROM_PAIRING_FILES:
+    for path in EEPROM_WATCH_FILES:
         try:
             _eeprom_pairing_mtimes[path] = os.path.getmtime(path) if os.path.isfile(path) else 0.0
         except OSError:
@@ -5917,23 +5935,30 @@ def setup():
 def _check_pairing_file_mtimes() -> None:
     """Detect externally-written pairing files and trigger EEPROM backup when they change."""
     global _eeprom_pairing_mtimes, _eeprom_last_mtime_check
-    now = time.time()
+    if state.scanning or state.draining or state.continue_dir or _menu_active():
+        return
+    now = time.monotonic()
     if now - _eeprom_last_mtime_check < EEPROM_PAIRING_MTIME_INTERVAL:
         return
     _eeprom_last_mtime_check = now
     changed = False
-    for path in EEPROM_PAIRING_FILES:
+    for path in EEPROM_WATCH_FILES:
         try:
             mtime = os.path.getmtime(path) if os.path.isfile(path) else 0.0
         except OSError:
             mtime = 0.0
         if _eeprom_pairing_mtimes.get(path) != mtime:
             _eeprom_pairing_mtimes[path] = mtime
-            if mtime > 0.0:
-                changed = True
-    if changed:
-        logging.info("EEPROM backup: pairing file(s) changed, updating backup")
+            changed = True
+    if changed or (_backup_retry_at and now >= _backup_retry_at):
+        restoring = _eeprom_restore_pending
         _eeprom_backup_all()
+        if restoring and not _eeprom_restore_pending:
+            _apply_preferences()
+            state.needs_setup = True
+            state.reset_gate()
+            state.target_failed = True
+            state.target_probe = None
 
 
 def loop():

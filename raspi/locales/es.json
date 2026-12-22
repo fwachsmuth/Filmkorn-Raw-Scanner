@@ -1,4 +1,6 @@
 {
+  "settings.write-error": "No se pudo guardar el ajuste.",
+  "settings.backup-error": "Copia incompleta en el controlador",
   "_comment": "Español",
 
   "locale.name": "Español",

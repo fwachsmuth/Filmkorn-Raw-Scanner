@@ -1,4 +1,6 @@
 {
+  "settings.write-error": "Einstellung nicht gespeichert.",
+  "settings.backup-error": "Sicherung auf dem Controller unvollständig",
   "_comment": "Deutsch",
 
   "locale.name": "Deutsch",

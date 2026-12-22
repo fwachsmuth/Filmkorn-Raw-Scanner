@@ -39,6 +39,8 @@ class EEPROM(unittest.TestCase):
         self.assertEqual(address, 42)
         offset = (payload[0] << 8) | payload[1]
         if command == Command.EEPROM_WRITE_CHUNK.value:
+            self.assertEqual(payload[-1], scanner._crc8(payload[:-1]))
+            payload = payload[:-1]
             self.writes.append(offset)
             self.memory[offset:offset + len(payload) - 2] = bytes(payload[2:])
         else:
@@ -195,7 +197,7 @@ class EEPROM(unittest.TestCase):
         self.assertIn("readback mismatch", " ".join(logs.output))
         self.assertIn("backup verified", logs.output[-1])
         self.assertEqual(self.writes, [1, 1, 29, 0])
-        self.assertEqual(self.reads, [0, 0, 0, 0, 1, 1, 29, 0])
+        self.assertEqual(self.reads, [0, 0, 0, 0, 1, 1, 29, 0, 0, 28, 0, 0, 28])
         self.assertEqual(self.memory[:36], b"\xc7\x21\x00\x05\x00\x1e" + b"a" * 30)
 
     def test_persistent_mismatch_leaves_image_invalid(self):
@@ -292,3 +294,47 @@ class EEPROM(unittest.TestCase):
         self.path.write_bytes(b"a" * 1013)
         scanner._eeprom_backup_all()
         self.assertEqual(self.memory, b"\xc7\xf8\x03\x05\x03\xf5" + b"a" * 1013)
+
+    def test_interrupted_or_redirected_write_never_publishes_damaged_backup(self):
+        self.path.write_bytes(bytes(range(70)))
+        def redirect(address, command, payload):
+            self.request(address, command, payload)
+            if command == Command.EEPROM_WRITE_CHUNK.value and self.writes == [1, 29]:
+                self.memory[13:29] = self.memory[29:45]
+                self.memory[29] ^= 1
+        self.bus.write_i2c_block_data.side_effect = redirect
+        with self.assertLogs(level="ERROR"):
+            self.assertFalse(scanner._eeprom_backup_all())
+        self.assertEqual(self.memory[0], 0)
+        self.assertNotIn(0, self.writes)
+        self.assertTrue(scanner._eeprom_backup_all())
+
+    def test_mixed_backup_prefers_hardware_and_restores_both_path_names(self):
+        files = [(i, str(self.path.parent / str(i))) for i in [1, 2, 3, 4, 8, 9]]
+        folder = "/" + "ü" * 170
+        for (_, path), data in zip(files, (folder, "a@b", folder, "名" * 120, "184", "2")):
+            Path(path).write_text(data)
+        with patch.object(scanner, "EEPROM_BACKUP_FILES", files):
+            self.assertTrue(scanner._eeprom_backup_all())
+            for _, path in files:
+                Path(path).unlink()
+            scanner._eeprom_restore_all()
+            self.assertEqual(Path(files[0][1]).read_text(), folder)
+            self.assertEqual(Path(files[2][1]).read_text(), folder)
+            Path(files[2][1]).write_text("/" + "ü" * 510)
+            with self.assertLogs(level="WARNING"):
+                self.assertFalse(scanner._eeprom_backup_all())
+            self.assertEqual(scanner._eeprom_read_image()[1], {8: b"184", 9: b"2"})
+
+    def test_setting_replace_failure_leaves_controller_and_card_unchanged(self):
+        self.path.write_bytes(b"0")
+        with patch.multiple(scanner, FILMEND_FILE=str(self.path), filmend_mode=True,
+                            filmend_stored_idx=0, filmend_selected=2, show_update_screen=MagicMock(),
+                            _configure_controller=MagicMock()), patch.object(os, "replace",
+                            side_effect=PermissionError), self.assertLogs(level="ERROR"):
+            scanner._filmend_confirm()
+            scanner._configure_controller.assert_not_called()
+            self.assertEqual(scanner.filmend_stored_idx, 0)
+            scanner.show_update_screen.assert_called_once()
+            self.assertEqual(self.path.read_bytes(), b"0")
+            self.assertFalse(self.writes)

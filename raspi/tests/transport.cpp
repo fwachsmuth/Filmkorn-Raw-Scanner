@@ -167,7 +167,20 @@ int main(int argc, char **argv) {
   panel();
   i2cRequest();
   const char *test = argv[1];
-  if (!std::strcmp(test, "empty-gate")) {
+  if (!std::strcmp(test, "eeprom-bounds")) {
+    send({CMD_EEPROM_WRITE_CHUNK, 3, 250, 1, 2});
+    CHECK(!eepromWritePending);
+    uint8_t bytes[] = {3, 250, 1};
+    uint8_t checksum = crc8(bytes, 3);
+    send({CMD_EEPROM_WRITE_CHECKED, 3, 249, 1, checksum});
+    CHECK(!eepromWritePending);
+    send({CMD_EEPROM_WRITE_CHECKED, 3, 250, 1, checksum});
+    CHECK(eepromWritePending && eepromWriteOffset == 1018 && eepromWriteLen == 1);
+    send({CMD_EEPROM_WIPE});
+    CHECK(eepromWriteOffset == 1018);
+    loop();
+    CHECK(!eepromWritePending);
+  } else if (!std::strcmp(test, "empty-gate")) {
     filmFor(false, 50);
     CHECK(!emptyGate());
     filmFor(true, 10);

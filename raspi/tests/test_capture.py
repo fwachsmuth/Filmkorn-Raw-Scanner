@@ -1877,7 +1877,8 @@ class Capture(unittest.TestCase):
                     scanner._eeprom_write_bytes.assert_not_called()
                     expected = scanner.AWB_OFF if value == b"3" else scanner.AWB_ON
                     self.assertEqual(scanner._load_awb_setting(), expected)
-                    scanner._eeprom_backup_all()
+                    with patch.object(scanner, "_eeprom_read_bytes", side_effect=[b"\0" + image[1:], image]):
+                        scanner._eeprom_backup_all()
                     self.assertEqual(scanner._eeprom_write_bytes.call_args_list, [
                         call(0, b"\x00"), call(1, image[1:]), call(0, image[:1]),
                     ])

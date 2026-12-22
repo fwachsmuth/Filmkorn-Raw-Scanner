@@ -1,4 +1,6 @@
 {
+  "settings.write-error": "Impossibile salvare questa impostazione.",
+  "settings.backup-error": "Backup sul controller incompleto",
   "_comment": "Italiano",
 
   "locale.name": "Italiano",

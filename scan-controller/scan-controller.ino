@@ -116,6 +116,7 @@ enum Command : uint8_t
   CMD_WIFI_CONFIRM = 48,
   CMD_WIFI_CANCEL = 49,
   // EEPROM dotfile backup (bidirectional)
+  CMD_EEPROM_WRITE_CHECKED = 150,
   CMD_EEPROM_WRITE_CHUNK = 55,   // Pi → Arduino: [offset_hi, offset_lo, data...]
   CMD_EEPROM_READ_REQUEST = 56,  // Pi → Arduino: [offset_hi, offset_lo, length]
   CMD_EEPROM_WIPE = 57,          // Pi → Arduino: wipe backup magic byte
@@ -561,7 +562,6 @@ void loop() {
   // Handle deferred EEPROM write request from i2cReceive ISR.
   // EEPROM.update() takes ~3.4 ms/byte so must not run inside the ISR.
   if (eepromWritePending) {
-    eepromWritePending = false;
     uint16_t offset = eepromWriteOffset;
     uint8_t length = eepromWriteLen;
     for (uint8_t i = 0; i < length; i++) {
@@ -571,6 +571,7 @@ void loop() {
     if (length == 1 && offset == 0 && eepromWriteBuf[0] == 0x00) {
       Serial.println(F("EEPROM backup: wiped"));
     }
+    eepromWritePending = false;
   }
 
   // Finish a queued write before preparing its readback.
@@ -1755,12 +1756,17 @@ void i2cReceive(int howMany) {
     eepromReadPending = true;
     return;
   }
-  if ((Command)i2cCommand == CMD_EEPROM_WRITE_CHUNK && payloadLen >= 2) {
+  if (i2cCommand == CMD_EEPROM_WRITE_CHUNK || i2cCommand == CMD_EEPROM_WRITE_CHECKED) {
+    if (eepromWritePending || payloadLen < 3) return;
+    if (i2cCommand == CMD_EEPROM_WRITE_CHECKED) {
+      --payloadLen;
+      if (payloadLen < 3 || crc8(payload, payloadLen) != payload[payloadLen]) return;
+    }
     // Don't write EEPROM here — EEPROM.update() takes ~3.4 ms/byte and would block the ISR.
     // Record the request and let loop() do the actual writes.
     uint16_t offset = ((uint16_t)payload[0] << 8) | payload[1];
     uint8_t dataLen = payloadLen - 2;
-    if (dataLen > sizeof(eepromWriteBuf)) dataLen = sizeof(eepromWriteBuf);
+    if (dataLen > 28 || offset > 1024 - EEPROM_BACKUP_BASE_ADDR - dataLen) return;
     for (uint8_t i = 0; i < dataLen; i++) {
       eepromWriteBuf[i] = payload[2 + i];
     }
@@ -1768,7 +1774,7 @@ void i2cReceive(int howMany) {
     eepromWriteLen = dataLen;
     eepromWritePending = true;
   }
-  if ((Command)i2cCommand == CMD_EEPROM_WIPE) {
+  if (i2cCommand == CMD_EEPROM_WIPE && !payloadLen && !eepromWritePending) {
     // Defer to loop() — even a single EEPROM.update() takes ~3.4 ms
     eepromWriteBuf[0] = 0x00;
     eepromWriteOffset = 0;

@@ -180,7 +180,8 @@ def _write(path, data):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
         temp = Path(file.name)
         try:
-            file.write(data)
+            if file.write(data) != len(data):
+                raise OSError("Incomplete settings write.")
             file.flush()
             os.fsync(file.fileno())
             os.replace(temp, path)
