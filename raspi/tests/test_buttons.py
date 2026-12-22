@@ -76,7 +76,7 @@ class Buttons(ControllerFixture):
                    default_scaler_crop=None, _transfer_busy=lambda: False, target_validation_failures=[],
                    RemotePanel=MagicMock(), _enter_pairing_mode=self.pairing)
         self.patch(pi.subprocess, run=MagicMock(return_value=MagicMock(returncode=0)))
-        pi.camera.capture_metadata.return_value = {"ScalerCrop": (0, 0, *pi.FULL_RESOLUTION)}
+        pi.camera.capture_metadata.return_value.get_result.return_value = {"ScalerCrop": (0, 0, *pi.FULL_RESOLUTION)}
         self.private = np.full((480, 640, 4), 35, dtype=np.uint8)
         pi.RemotePanel.return_value.render.return_value = self.private
         self.patch(errno, create=True, EREMOTEIO=121)

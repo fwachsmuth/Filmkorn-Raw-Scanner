@@ -3176,11 +3176,15 @@ def _exit_sleep_mode():
                 camera.stop_preview()
             except Exception:
                 pass
-        camera_start()
-        _apply_camera_controls()
-        _apply_zoom()
-        overlay_supported = True
-        overlay_ready = True
+        try:
+            camera_start()
+            _apply_camera_controls()
+            _apply_zoom()
+            overlay_supported = True
+            overlay_ready = True
+        except Exception:
+            logging.exception("Cannot restore camera after wake")
+            _camera_offline()
     elif no_camera:
         display.screen(mode="No camera connected")
         _show_tty_warning("No Camera Connected")
@@ -3603,10 +3607,8 @@ def camera_start():
         camera.start_preview(Preview.DRM, x=80, y=0, width=640, height=480)
         camera.start()
         if default_scaler_crop is None:
-            try:
-                default_scaler_crop = camera.capture_metadata().get("ScalerCrop")
-            except Exception:
-                default_scaler_crop = None
+            info = camera.capture_metadata(wait=False).get_result(timeout=2.5)
+            default_scaler_crop = info.get("ScalerCrop")
         preview_started = True
         camera_running = True
         return
@@ -4882,6 +4884,8 @@ def _camera_offline():
     preview_zoom, raw_preview = 0, None
     state.calibration = None
     state.reset_gate()
+    state.needs_setup = True
+    state.displayed_panel = state.overlay_retry = None
     if camera is not None:
         for action in (camera.stop_preview, camera.stop, camera.close):
             try:
@@ -4913,7 +4917,7 @@ def _auto_jpeg(download=None):
     previous = None
     stable = 0
     try:
-        camera.switch_mode(still)
+        camera.switch_mode(still, wait=False).get_result(timeout=2.5)
         deadline = time.monotonic() + 8
         for i in range(20):
             _check_download(download)
@@ -4936,7 +4940,7 @@ def _auto_jpeg(download=None):
                 request.release()
     finally:
         try:
-            camera.switch_mode(preview)
+            camera.switch_mode(preview, wait=False).get_result(timeout=2.5)
             _apply_camera_controls()
             _apply_zoom()
         except Exception:
@@ -5889,12 +5893,12 @@ class ServiceCycle:
                 and current_screen in {"ready-to-scan-local", "insert-film", "no-usb3-drive"}
             ):
                 _check_usb3_speed_warning()
-            if not state.scanning and not no_camera and now - self.last_resolution_check >= 0.5:
+            if not state.scanning and not _menu_active() and now - self.last_resolution_check >= 0.5:
                 try:
                     _select_resolution(GPIO.input(17))
                 except Exception:
                     logging.exception("Cannot switch camera mode")
-                    show_screen("dng-error")
+                    _camera_offline()
                 self.last_resolution_check = now
         if shutting_down:
             _start_shutdown_timer()

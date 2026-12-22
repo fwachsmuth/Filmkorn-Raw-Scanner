@@ -269,7 +269,7 @@ class Capture(unittest.TestCase):
             bus.write_i2c_block_data.assert_called_with(42, 140, [5, 250])
 
     def test_remote_wake_restores_camera_and_waits_for_controller(self):
-        self.camera.capture_metadata.return_value = {"ScalerCrop": (0, 0, *scanner.FULL_RESOLUTION)}
+        self.camera.capture_metadata.return_value.get_result.return_value = {"ScalerCrop": (0, 0, *scanner.FULL_RESOLUTION)}
         display = scanner.display
         controls = display.controls
         controls.enabled = controls.ready = True
@@ -348,7 +348,7 @@ class Capture(unittest.TestCase):
         scanner.state.locked_pot = 501
         scanner.shutter_speed = 23000
         scanner.preview_zoom = 3
-        self.camera.capture_metadata.return_value = {"ScalerCrop": (0, 0, *scanner.FULL_RESOLUTION)}
+        self.camera.capture_metadata.return_value.get_result.return_value = {"ScalerCrop": (0, 0, *scanner.FULL_RESOLUTION)}
         self.camera.camera_configuration.return_value = self.config(scanner.FULL_RESOLUTION)
         req = self.camera.capture_request.return_value
         req.config = self.config()
@@ -426,12 +426,38 @@ class Capture(unittest.TestCase):
         self.assertEqual(options["transform"], "scanner")
         self.assertEqual(options["main"]["size"], (2028, 1520))
         self.assertEqual(request.release.call_count, 11)
-        self.camera.switch_mode.assert_called_with(preview)
+        self.camera.switch_mode.assert_called_with(preview, wait=False)
         self.assertFalse(self.controls["AeEnable"])
         self.assertEqual(self.controls["ExposureTime"], 23000)
         self.assertEqual(scanner.state.locked_pot, 501)
         self.assertEqual(scanner.state.flat_dng, b"saved flat")
         self.assertEqual(scanner.awb_stored_idx, scanner.AWB_OFF)
+
+    def test_mode_timeout_still_restores_preview(self):
+        preview = self.camera.camera_configuration.return_value
+        preview["transform"] = "scanner"
+        jobs = self.camera.switch_mode.return_value
+        jobs.get_result.side_effect = [TimeoutError(), preview]
+        with self.assertRaises(TimeoutError):
+            scanner._download_frame("jpg")
+        self.camera.switch_mode.assert_called_with(preview, wait=False)
+        self.assertEqual(jobs.get_result.call_args_list, [call(timeout=2.5)] * 2)
+        self.camera.capture_request.assert_not_called()
+        self.assertTrue(scanner.camera_running)
+
+    def test_wake_timeout_closes_preview_and_disables_controls(self):
+        self.camera.capture_metadata.return_value.get_result.side_effect = TimeoutError()
+        with patch.multiple(scanner, sleep_mode=True, preview_started=False, camera_running=False,
+                            no_camera=False, idle_since=None, _show_tty_warning=MagicMock()), \
+                patch.object(scanner.subprocess, "run", return_value=MagicMock(returncode=0)), self.assertLogs(level="ERROR"):
+            scanner._exit_sleep_mode()
+            self.camera.capture_metadata.assert_called_once_with(wait=False)
+            self.camera.capture_metadata.return_value.get_result.assert_called_once_with(timeout=2.5)
+            self.camera.close.assert_called_once()
+            self.assertTrue(scanner.no_camera)
+            self.assertTrue(scanner.state.needs_setup)
+            self.assertFalse(scanner.display.controls.ready)
+            self.assertEqual(scanner.current_screen, "no-camera-connected")
 
     def test_failed_jpeg_restores_focus_zoom(self):
         self.camera.camera_configuration.return_value["transform"] = "scanner"
@@ -440,7 +466,7 @@ class Capture(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             scanner._download_frame("jpg")
         self.camera.capture_request.return_value.release.assert_called_once()
-        self.camera.switch_mode.assert_called_with(self.camera.camera_configuration.return_value)
+        self.camera.switch_mode.assert_called_with(self.camera.camera_configuration.return_value, wait=False)
         self.assertEqual(self.controls["ScalerCrop"], scanner._centred_crop(3))
 
     def test_stop_cancels_download_during_first_unusable_request(self):
@@ -479,7 +505,7 @@ class Capture(unittest.TestCase):
     def test_failed_restore_closes_camera_and_blocks_private_menu(self):
         scanner.preview_zoom = 1
         self.camera.camera_configuration.return_value["transform"] = "scanner"
-        self.camera.switch_mode.side_effect = [None, RuntimeError("restore")]
+        self.camera.switch_mode.side_effect = [MagicMock(), RuntimeError("restore")]
         self.camera.capture_request.return_value.get_metadata.side_effect = RuntimeError("sensor")
         with patch.multiple(scanner, no_camera=False, idle_since=None, _show_tty_warning=MagicMock(),
                             menu_mode=True, RemotePanel=MagicMock()):
@@ -1401,7 +1427,7 @@ class Capture(unittest.TestCase):
         self.arm_gate()
         self.confirm_gate()
         self.send(cmd.IDLE)
-        self.camera.capture_metadata.return_value = {}
+        self.camera.capture_metadata.return_value.get_result.return_value = {}
         scanner._reconfigure_camera((2028, 1520))
         self.assertIsNone(scanner.state.flat_dng)
         self.arm_gate()
@@ -1854,7 +1880,7 @@ class Capture(unittest.TestCase):
     def test_start_rechecks_resolution_before_claiming_roll_and_discards_old_flat(self):
         cmd = scanner.Command
         self.send(cmd.SET_INITVALUES, 450)
-        self.camera.capture_metadata.return_value = {}
+        self.camera.capture_metadata.return_value.get_result.return_value = {}
         for selected, size, suffix in ((0, scanner.FULL_RESOLUTION, " @4K"),
                                         (1, scanner.HALF_RESOLUTION, " @2K")):
             scanner.state.flat_dng = b"previous resolution"
@@ -1924,7 +1950,7 @@ class Capture(unittest.TestCase):
     def test_resolution_switch(self):
         self.send(scanner.Command.SET_EXP, 450)
         self.send(scanner.Command.LAMP_ON)
-        self.camera.capture_metadata.return_value = {}
+        self.camera.capture_metadata.return_value.get_result.return_value = {}
         for zoom in (1, 3, 6):
             scanner._show_preview(zoom)
             badge = self.camera.set_overlay.call_args.args[0]
