@@ -114,7 +114,8 @@
   "ethernet.line6": "sincronizar archivos al host.",
 
   "unpair.title": "\u00bfRestablecer?",
-  "unpair.detail": "Desvincula del cliente",
+  "unpair.detail": "Borrar ajustes, idioma y vinculación.\nOlvidar las redes añadidas por el escáner.",
+  "reset.failed": "Restablecimiento incompleto. Revisa el escáner.",
 
   "update.confirm-title": "\u00bfEst\u00e1s seguro?",
   "update.no": "No",

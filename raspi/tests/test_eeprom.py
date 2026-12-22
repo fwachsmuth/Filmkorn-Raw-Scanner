@@ -276,14 +276,21 @@ class EEPROM(unittest.TestCase):
 
     def test_reset_stops_before_deleting_files_if_wipe_fails(self):
         self.bus.read_i2c_block_data.side_effect = [[0xc7]] * 3
-        with patch.multiple(scanner, unpair_mode=True, unpair_confirmation_selected=1,
-                            unpair_confirmation_mode=True, _unpair_cancel=MagicMock()), \
-                patch.object(scanner.manage, "idle", nullcontext), patch.object(scanner.subprocess, "run") as run, patch.object(scanner.os, "remove") as remove, \
-                self.assertLogs(level="ERROR"):
-            scanner._unpair_confirm()
-            self.assertFalse(scanner.unpair_in_progress)
-            run.assert_not_called()
-            remove.assert_not_called()
+        with patch.multiple(scanner, create=True, unpair_mode=True, unpair_confirmation_selected=1,
+                            unpair_confirmation_mode=True, show_update_screen=MagicMock(), state=scanner.State(),
+                            _transfer_busy=lambda: False, sleep=MagicMock()), \
+                patch.object(scanner.scanner_identity, "scanner_id", return_value="1"*16), \
+                patch.multiple(scanner.manage, SSH=self.path.parent / ".ssh", idle=lambda **kw: nullcontext()), \
+                patch.object(scanner.subprocess, "run") as run, patch.object(scanner.os, "remove") as remove, \
+                self.assertLogs(level="ERROR"), self.assertRaises(SystemExit) as stopped:
+            try:
+                scanner._unpair_confirm()
+            finally:
+                self.assertFalse(scanner.unpair_in_progress)
+                self.assertTrue((scanner.manage.SSH / "filmkorn_reset").exists())
+                run.assert_not_called()
+                remove.assert_not_called()
+        self.assertEqual(stopped.exception.code, 75)
         self.assertEqual(self.bus.write_byte.call_count, 3)
 
     def test_capacity_includes_header_and_tlv(self):
@@ -338,3 +345,37 @@ class EEPROM(unittest.TestCase):
             scanner.show_update_screen.assert_called_once()
             self.assertEqual(self.path.read_bytes(), b"0")
             self.assertFalse(self.writes)
+
+    def test_reset_resumes_after_partial_cleanup_and_checks_disarmed_defaults(self):
+        names = ("EXPOSURE_LOCK_FILE", "AWB_FILE", "TARGET_FILE", "MCU_HEX_HASH_FILE",
+                 "WIFI_NETWORKS_FILE", "MOTOR_CALIB_FILE", "FILMEND_FILE", "BOARD_REV_FILE", "LOCALE_FILE")
+        prefs = {name: self.path.parent / name for name in names}
+        for path in prefs.values():
+            path.write_text("1")
+        ssh = self.path.parent / ".ssh"
+        marker = ssh / "filmkorn_reset"
+        self.memory[:] = b"x" * len(self.memory)
+        status = scanner.TransportStatus(0, scanner.MOTOR_CALIB_DEFAULT, 0, 1, 0, 0)
+        with patch.multiple(scanner, **prefs, EEPROM_PAIRING_FILES=[], _transport_write=MagicMock(),
+                            _read_transport_status=MagicMock(side_effect=[None, status])), \
+                patch.object(scanner.scanner_identity, "scanner_id", return_value="1"*16), \
+                patch.multiple(scanner.manage, SSH=ssh, LOCK=self.path.parent / "lock",
+                               RAMDISK=self.path.parent / "ram", factory_reset=MagicMock()), \
+                patch.object(Path, "is_mount", return_value=True), patch.object(scanner.secrets, "randbelow", return_value=0), \
+                patch.object(scanner.monitor, "change_control"), patch.object(scanner.subprocess, "run"):
+            scanner.manage.RAMDISK.mkdir()
+            prefs["FILMEND_FILE"].unlink()
+            prefs["FILMEND_FILE"].mkdir()
+            with self.assertRaises(OSError):
+                scanner._reset_settings()
+            self.assertTrue(marker.exists())
+            with self.assertRaises(ValueError), scanner.manage.idle():
+                self.fail("A pairing change entered an unfinished reset")
+            prefs["FILMEND_FILE"].rmdir()
+            with self.assertRaisesRegex(ValueError, "defaults"):
+                scanner._reset_settings()
+            self.assertTrue(marker.exists())
+            scanner._reset_settings()
+            self.assertFalse(marker.exists())
+            self.assertEqual(self.memory, bytes(len(self.memory)))
+            self.assertFalse(any(path.exists() for path in prefs.values()))

@@ -114,7 +114,8 @@
   "ethernet.line6": "Datei-Sync genutzt werden.",
 
   "unpair.title": "Zurücksetzen?",
-  "unpair.detail": "Trennt die Verbindung zum Client",
+  "unpair.detail": "Einstellungen, Sprache und Kopplung löschen.\nVom Scanner eingerichtete WLANs entfernen.",
+  "reset.failed": "Zurücksetzen unvollständig. Scanner prüfen.",
 
   "update.confirm-title": "Sicher?",
   "update.no": "Nein",

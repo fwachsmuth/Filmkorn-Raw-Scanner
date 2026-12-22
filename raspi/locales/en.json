@@ -114,7 +114,8 @@
   "ethernet.line6": "file sync to host.",
 
   "unpair.title": "Factory Reset?",
-  "unpair.detail": "This will unpair from client",
+  "unpair.detail": "Clear settings, language and pairing.\nForget Wi-Fi added by this scanner.",
+  "reset.failed": "Reset incomplete. Check the scanner.",
 
   "update.confirm-title": "Are you sure?",
   "update.no": "No",

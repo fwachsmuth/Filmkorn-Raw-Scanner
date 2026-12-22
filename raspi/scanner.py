@@ -2636,7 +2636,7 @@ def _show_unpair_confirmation():
     lines.append(_("update.no"))
     lines.append(_("update.yes"))
     lines.append("")
-    lines.append(_("unpair.detail"))
+    lines.extend(_("unpair.detail").splitlines())
     button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
     overlay = _build_menu_overlay(lines, button_labels=button_labels,
                                   highlighted_line=3 + unpair_confirmation_selected)
@@ -2668,67 +2668,69 @@ def _unpair_next(_args=None):
     logging.info("unpair: selected %s", "No" if unpair_confirmation_selected == 0 else "Yes")
     _show_unpair_confirmation()
 
+def _reset_settings():
+    """Repeat interrupted cleanup on the original scanner before restoring any settings."""
+    with manage.idle(resetting=True):
+        marker = manage.SSH / "filmkorn_reset"
+        identifier = scanner_identity.scanner_id().encode("ascii")
+        if marker.exists():
+            if marker.read_bytes() != identifier:
+                raise ValueError("The unfinished reset belongs to a different scanner.")
+        else:
+            marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            manage._write(marker, identifier)
+        if not _eeprom_wipe():
+            raise ValueError("Could not verify the EEPROM wipe")
+        # Clear old names and paths too, even if the previous image was longer.
+        blank = bytes(EEPROM_BACKUP_SIZE)
+        if (not _eeprom_write_bytes(1, blank[1:]) or
+                _eeprom_read_bytes(0, len(blank)) != blank):
+            raise ValueError("Could not clear the controller backup")
+        monitor.change_control(display, False, factory_reset=True)
+        manage.factory_reset()
+        subprocess.run(["sudo", "-n", "/usr/bin/python3", str(Path(__file__).parent /
+                        "wifi_portal/portal.py"), "reset"], check=True, timeout=60)
+        preferences = (EXPOSURE_LOCK_FILE, AWB_FILE, TARGET_FILE, MCU_HEX_HASH_FILE,
+                       WIFI_NETWORKS_FILE, MOTOR_CALIB_FILE, FILMEND_FILE, BOARD_REV_FILE, LOCALE_FILE)
+        for path in preferences:
+            Path(path).unlink(missing_ok=True)
+        if any(os.path.lexists(path) for path in (*preferences, *EEPROM_PAIRING_FILES)):
+            raise OSError("Some scanner settings remain on disk")
+        # Disarm and check both defaults. Only a fresh startup may arm the controller.
+        token = secrets.randbelow(0xffffffff) + 1
+        mode = FILMEND_OPTIONS[FILMEND_DEFAULT_IDX][1]
+        _transport_write(Command.CONFIGURE, token, bytes([MOTOR_CALIB_DEFAULT, mode]))
+        status = _read_transport_status()
+        if (not status or status.armed or (status.token, status.duty, status.mode)
+                != (token, MOTOR_CALIB_DEFAULT, mode)):
+            raise ValueError("Could not verify the controller defaults")
+        marker.unlink()
+
+
 def _unpair_confirm(_args=None):
-    global unpair_mode, unpair_confirmation_mode, unpair_in_progress
+    global unpair_in_progress
     if not unpair_mode:
         return
     if unpair_confirmation_selected == 0:
-        # User selected "No" - go back to menu
-        logging.info("unpair: user selected No, returning to menu")
         _unpair_cancel()
         return
-    # User selected "Yes" - proceed with unpair
-    logging.info("unpair: user confirmed, proceeding with factory reset")
-    unpair_mode = False
-    unpair_confirmation_mode = False
+    if state.scanning or _transfer_busy() or update_in_progress or update_deadline:
+        show_update_screen([_("screen.waiting-for-files-to-sync.title")])
+        return
     unpair_in_progress = True
     try:
-        with manage.idle():
-            if not _eeprom_wipe():
-                raise ValueError("Could not verify the EEPROM wipe")
-            monitor.change_control(display, False, factory_reset=True)
-            manage.factory_reset()
+        _reset_settings()
     except (OSError, ValueError, subprocess.SubprocessError):
         logging.exception("Factory reset stopped")
         unpair_in_progress = False
-        _unpair_cancel()
-        return
+        show_update_screen([_("reset.failed")])
+        if not (manage.SSH / "filmkorn_reset").exists():
+            return
+        sleep(3)
+    # Restart through systemd so no old workers, menus or camera controls survive.
+    # An interrupted reset retries before opening the camera or the remote.
+    raise SystemExit(75)
 
-    if state.locked_pot is not None:
-        _return_to_manual([state.locked_pot & 255, state.locked_pot >> 8])
-    # Delete all preference dotfiles
-    preference_files = [
-        EXPOSURE_LOCK_FILE,
-        AWB_FILE,           # .awb_mode
-        TARGET_FILE,        # .scan_target_mode
-        MCU_HEX_HASH_FILE,  # .mcu_hex_hash
-        WIFI_NETWORKS_FILE, # .wifi_networks
-        MOTOR_CALIB_FILE,   # .motor_calibration
-        FILMEND_FILE,       # .filmend_mode
-        BOARD_REV_FILE,     # .board_revision
-        ".user_and_host",
-        ".scan_destination",
-        ".host_path",
-    ]
-    for pref_file in preference_files:
-        file_path = pref_file if os.path.isabs(pref_file) else os.path.join(os.path.dirname(__file__), pref_file)
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-                logging.info("unpair: deleted preference file: %s", file_path)
-            except Exception as exc:
-                logging.warning("unpair: failed to delete %s: %s", file_path, exc)
-
-    show_screen("unpaired-from-client")
-    time.sleep(5)
-    # Go back to menu or ready screen
-    if menu_mode:
-        _show_menu_screen()
-    elif last_status_screen:
-        show_screen(last_status_screen)
-    else:
-        show_ready_to_scan()
-    unpair_in_progress = False
 
 def _unpair_cancel(_args=None):
     global unpair_mode, unpair_confirmation_mode
@@ -5625,6 +5627,8 @@ def setup():
 
     # The first EEPROM read needs checked replies, including on an upgrade.
     _ensure_controller_firmware()
+    if (manage.SSH / "filmkorn_reset").exists():
+        _reset_settings()
 
     # Restore any dotfiles missing from the filesystem from EEPROM backup,
     # then sync all currently present dotfiles back to EEPROM.

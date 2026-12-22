@@ -114,7 +114,8 @@
   "ethernet.line6": "per sincronizzare i file.",
 
   "unpair.title": "Ripristinare?",
-  "unpair.detail": "Disabbina dal client",
+  "unpair.detail": "Cancella impostazioni, lingua e abbinamento.\nRimuovi le reti aggiunte dallo scanner.",
+  "reset.failed": "Ripristino incompleto. Controlla lo scanner.",
 
   "update.confirm-title": "Sei sicuro?",
   "update.no": "No",

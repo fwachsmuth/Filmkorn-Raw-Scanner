@@ -77,9 +77,11 @@ def _locked(mode):
 
 
 @contextmanager
-def idle():
+def idle(*, resetting=False):
     """Keep scans from starting while changing the destination or resetting the scanner."""
     with _locked(fcntl.LOCK_EX):
+        if not resetting and (SSH / "filmkorn_reset").exists():
+            raise ValueError("Wait for the scanner to finish the factory reset.")
         if not RAMDISK.is_mount():
             raise ValueError("The scanner's RAM disk is unavailable.")
         _require_empty(RAMDISK)
