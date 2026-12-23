@@ -1,6 +1,7 @@
 """Use the selected Ethernet endpoint for every step of a pairing."""
 
 from contextlib import contextmanager
+import errno
 import getpass
 import ipaddress
 import json
@@ -53,6 +54,12 @@ def _verify_scanner(endpoint, pin, code):
         raise ValueError("The pairing app is incomplete. Use the latest copy from Filmkorn Tools.") from None
     except (ValueError, OSError) as exc:
         log.warning("scanner verification failed (%s, errno=%s)", type(exc).__name__, getattr(exc, "errno", None))
+        if isinstance(exc, ConnectionRefusedError):
+            raise ValueError("Open SSH / Pairing on the scanner and leave it open while you enter the code.") from None
+        if isinstance(exc, OSError) and exc.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH,
+                                                     errno.EPERM, errno.EACCES):
+            raise ValueError("This Mac found the scanner but couldn’t reach it. "
+                             "Check Ethernet and local network access, then reopen the pairing app.") from None
         raise ValueError("Couldn’t verify the code. Open SSH / Pairing again for a new code. "
                          "Check that the scanner and Mac app are up to date.") from None
     expected = f"{alias(endpoint.id)} {key}\n"

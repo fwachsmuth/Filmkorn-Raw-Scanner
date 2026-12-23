@@ -12,8 +12,6 @@
     <string>com.filmkorn.pair-filmkorn-scanner</string>
     <key>CFBundleExecutable</key>
     <string>InstallRemoteScanning</string>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>Open the Filmkorn pairing steps in a new Terminal window.</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>

@@ -3,6 +3,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import io
 import logging
 import os
@@ -76,6 +77,22 @@ class Codes(unittest.TestCase):
                 connection._remote(DEVICE, connection.COMMAND + " prepare", pin, None)
             self.assertEqual(pin.read_bytes(), original)
             ssh.assert_not_called()
+
+    def test_network_errors_explain_which_step_failed(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(pairing_code, "scanner_key") as proof:
+            pin = Path(temp) / "known_hosts"
+            for error, hint in ((OSError(errno.EHOSTUNREACH, "host unreachable"), "local network access"),
+                                (ConnectionRefusedError(), "leave it open")):
+                proof.side_effect = error
+                with self.assertRaisesRegex(ValueError, hint):
+                    connection._verify_scanner(DEVICE, pin, CODE)
+                self.assertFalse(pin.exists())
+
+    def test_launcher_opens_command_in_terminal_without_automation(self):
+        bundle = Path(scanners.__file__).parent / "Pair Filmkorn-Scanner (Mac).app"
+        script = (bundle / "Contents/MacOS/InstallRemoteScanning").read_text()
+        self.assertIn('/usr/bin/open -a Terminal "$1"', script)
+        self.assertNotIn('tell application "Terminal"', script)
 
     def test_askpass_uses_a_private_pipe_and_cleans_up(self):
         with connection._askpass(CODE) as env:

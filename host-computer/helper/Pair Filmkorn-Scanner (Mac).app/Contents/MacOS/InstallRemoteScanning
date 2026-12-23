@@ -8,24 +8,9 @@ _fail() {
 }
 
 _open_cmd() {
-  # Replace the new Terminal window's login shell so its session history
-  # messages don't scroll the pairing result out of view.
-  if /usr/bin/osascript - "$1" >/dev/null 2>&1 <<'APPLESCRIPT'
-on run argv
-    set commandPath to quoted form of (item 1 of argv)
-    tell application "Terminal"
-        do script ("exec /bin/bash " & commandPath)
-        try
-            activate
-        end try
-    end tell
-end run
-APPLESCRIPT
-  then
-    return
-  fi
-  # Finder can still open the command if Terminal automation is disabled.
-  open "$1" || _fail "Could not open the pairing app."
+  # With AppleScript's "do script", Bonjour can find the scanners while
+  # macOS blocks the pairing connection. Open the file in Terminal directly.
+  /usr/bin/open -a Terminal "$1" || _fail "Could not open the pairing app."
 }
 
 BUNDLE="$(cd "$(dirname "$0")/../.." && pwd)"
