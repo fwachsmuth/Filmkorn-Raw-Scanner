@@ -192,7 +192,7 @@ def perform(reg, unit, device, args):
         print(f"\nOn scanner {unit[-6:].upper()}, open Settings → SSH / Pairing.")
         print("Check the ID and the start of the SHA256 fingerprint on its display.")
         print("Only type yes if both match. Then enter the six-digit password.")
-        link.pair(mac_login(), destination, label, path, SERVER_KEY.read_text())
+        link.pair(mac_login(), destination, label, path, SERVER_KEY.read_text().removesuffix("\n"))
         print("Paired. The scanner will restart.")
     elif action == "unpair":
         if yes(f"Remove the pairing with {title} on both devices? Your scans will stay in place."):

@@ -1,16 +1,19 @@
 """Use disposable Mac homes and local OpenSSH tools. No scanner is needed."""
 
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "host-computer/helper"))
 import registry
+import scanners
 
 
 A, B = "1000000012345678", "10000000abcdef98"
@@ -53,6 +56,27 @@ class Pairings(unittest.TestCase):
         with reg.pair(self.status[identifier], self.hosts[identifier], identifier):
             self.assertTrue(reg.records[identifier]["pending"])
         self.assertFalse(reg.records[identifier]["pending"])
+
+    def test_pair_from_mac_host_key_file(self):
+        key = self.home / "ssh_host_ed25519_key"
+        public = keypair(key, "Mac host")
+        path = key.with_suffix(".pub")
+        args = SimpleNamespace(action="pair", path=str(self.folders[A]))
+        with registry.Registry() as reg, patch.object(scanners, "SERVER_KEY", path), \
+                patch.object(scanners, "setup", return_value="/usr/local/bin/rsync"), \
+                patch.object(scanners, "mac_login", return_value=MAC), \
+                patch.object(scanners.Connection, "_prepare") as prepare, \
+                patch("builtins.input", side_effect=["Super 8", "y"] * 2), \
+                patch("sys.stdout", new=io.StringIO()):
+            device = SimpleNamespace(id=A)
+            path.write_text(public + "\n" + self.hosts[B] + "\n")
+            with self.assertRaisesRegex(ValueError, "SSH public key"):
+                scanners.perform(reg, A, device, args)
+            self.assertNotIn(A, reg.records)
+            path.write_text(public + "\n")
+            scanners.perform(reg, A, device, args)
+            prepare.assert_called_once()
+            self.assertEqual(reg.records[A]["server_key"], " ".join(public.split()[:2]))
 
     def test_isolated_credentials_and_precise_offline_forget(self):
         config = (b"ServerAliveInterval 123\nHost filmkorn-scanner.local dev\n"
