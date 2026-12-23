@@ -44,6 +44,7 @@ from remote_panel import RemotePanel, wifi_setup_overlay
 import ethernet
 import scanner_identity
 import scanner_releases as releases
+from update_dialog import UpdateDialog
 import scanner_overlays as overlays
 import scan_transfer
 from roll_receiver import usb_volume
@@ -129,18 +130,9 @@ usb3_warning_active = False
 dmesg_since = None
 
 update_mode = False
-update_tags = ()
-update_selected = 0
-update_scroll_offset = 0
-update_current_tag = None
+update_dialog = UpdateDialog()
 update_in_progress = False
-update_session = None
-update_choice = None
-update_deadline = None
 update_process = None
-update_error = None
-update_confirmation_mode = False
-update_confirmation_selected = 0  # 0 = No, 1 = Yes
 pairing_mode = False
 pairing_session = None
 pairing_deadline = None
@@ -406,7 +398,7 @@ class State:
             if _end_transport(Command.SCAN_REJECTED, status.token):
                 _recover_stale_menu()
             return
-        if (shutting_down or power_warning_active or update_deadline or update_in_progress
+        if (shutting_down or power_warning_active or update_dialog.deadline or update_in_progress
                 or not _target_lock.acquire(blocking=False)):
             _end_transport(Command.SCAN_REJECTED, status.token)
             return
@@ -812,16 +804,17 @@ def show_update_screen(lines, footer_left=None, footer_right=None, button_labels
     overlay_ready = True
     _apply_overlay_if_ready()
 
+
 def _show_update_selection():
-    global current_screen, pending_overlay, overlay_ready, update_confirmation_mode, update_confirmation_selected, update_scroll_offset, preview_started
-    if update_confirmation_mode and update_choice:
-        lines = [_("update.confirm-title"), update_choice.tag, update_choice.revision[:12]]
+    global current_screen, pending_overlay, overlay_ready
+    if update_dialog.confirmation is not None and update_dialog.choice:
+        lines = [_("update.confirm-title"), update_dialog.choice.tag, update_dialog.choice.revision[:12]]
         lines.append(_("update.no"))
         lines.append(_("update.yes"))
         lines.append("")
         button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
         overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels, scroll_offset=0,
-                                highlighted_line=3 + update_confirmation_selected)
+                                highlighted_line=3 + update_dialog.confirmation)
         current_screen = "update_confirm"
         pending_overlay = overlay
         if not preview_started:
@@ -833,24 +826,24 @@ def _show_update_selection():
         _apply_overlay_if_ready()
         return
     
-    if update_error:
-        logging.error("update: error=%s", update_error)
-        show_update_screen([_("update.error"), update_error, _("update.check-connection")])
+    if update_dialog.error:
+        logging.error("update: error=%s", update_dialog.error)
+        show_update_screen([_("update.error"), update_dialog.error, _("update.check-connection")])
         return
-    if not update_tags:
+    if not update_dialog.tags:
         logging.info("update: no installable tags")
         show_update_screen([_("update.no-update"), _("update.no-tags")])
         return
 
     lines = [_("update.title"), "", ""]
-    for release in update_tags:
+    for release in update_dialog.tags:
         lines.append(release.tag)
     lines.append("")
-    if update_current_tag:
-        lines.append(_("update.current", tag=update_current_tag))
+    if update_dialog.current_tag:
+        lines.append(_("update.current", tag=update_dialog.current_tag))
 
     # Calculate scroll offset to keep selected item visible
-    selected_line_idx = 3 + update_selected  # 3 = title + 2 empty lines
+    selected_line_idx = 3 + update_dialog.selected  # 3 = title + 2 empty lines
     logo_height = overlays.get_logo_height()
     button_area_height = 60
     available_height = preview_size[1] - logo_height - 10 - button_area_height if preview_size else 400
@@ -858,14 +851,14 @@ def _show_update_selection():
     max_visible_lines = max(1, int(available_height / estimated_line_height))
 
     # Adjust scroll to keep selected item visible
-    if selected_line_idx < update_scroll_offset:
-        update_scroll_offset = max(0, selected_line_idx)
-    elif selected_line_idx >= update_scroll_offset + max_visible_lines:
-        update_scroll_offset = max(0, selected_line_idx - max_visible_lines + 1)
+    if selected_line_idx < update_dialog.scroll_offset:
+        update_dialog.scroll_offset = max(0, selected_line_idx)
+    elif selected_line_idx >= update_dialog.scroll_offset + max_visible_lines:
+        update_dialog.scroll_offset = max(0, selected_line_idx - max_visible_lines + 1)
 
     button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels, scroll_offset=update_scroll_offset,
-                            highlighted_line=selected_line_idx)
+    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels,
+                            scroll_offset=update_dialog.scroll_offset, highlighted_line=selected_line_idx)
     current_screen = "update"
     pending_overlay = overlay
     if not preview_started:
@@ -876,31 +869,22 @@ def _show_update_selection():
     overlay_ready = True
     _apply_overlay_if_ready()
 
-def _reset_update_selection():
-    global update_session, update_choice, update_deadline, update_confirmation_mode
-    update_session = update_choice = update_deadline = None
-    update_confirmation_mode = False
-
 
 def _enter_update_mode():
-    global update_mode, update_tags, update_selected, update_current_tag, update_error, update_session
-    if update_in_progress or update_deadline or sleep_mode or shutting_down:
+    global update_mode, update_dialog
+    if update_in_progress or update_dialog.deadline or sleep_mode or shutting_down:
         return
-    _reset_update_selection()
     update_mode = True
-    update_error = None
-    update_current_tag = None
-    update_tags = ()
+    update_dialog = UpdateDialog(scroll_offset=update_dialog.scroll_offset)
     try:
-        update_tags = releases.list_tags(repo_root)
-        update_current_tag = releases.current_tag(repo_root)
+        update_dialog.set_tags(releases.list_tags(repo_root))
+        update_dialog.current_tag = releases.current_tag(repo_root)
     except OSError:
         logging.exception("Cannot read local releases")
-    update_selected = max(0, len(update_tags) - 1)
     _show_update_selection()
 
     # Each visit owns its own mailbox. A late worker can only write to its own.
-    mailbox = update_session = deque()
+    mailbox = update_dialog.mailbox = deque()
 
     def refresh():
         try:
@@ -913,9 +897,9 @@ def _enter_update_mode():
 
 
 def _poll_update():
-    global update_tags, update_selected, update_error, update_in_progress, update_process
+    global update_in_progress, update_process
     if shutting_down or sleep_mode or (not update_mode and update_process is None):
-        _reset_update_selection()
+        update_dialog.reset_selection()
         return
     if update_process is not None:
         status = update_process.poll()
@@ -930,58 +914,34 @@ def _poll_update():
                 logging.error("Update ended before scanner shutdown (%s)", status)
                 show_update_screen([_("update.failed"), _("update.could-not-start")])
         return
-    if update_session:
-        releases = update_session.popleft()
-        previous = update_tags[update_selected] if update_tags else None
-        update_tags = releases or ()
-        update_selected = (update_tags.index(previous) if previous in update_tags
-                           else max(0, len(update_tags) - 1))
-        if releases is None:
-            update_error = _("update.could-not-start")
-        if update_choice and update_choice not in update_tags:
-            _reset_update_selection()
-        if not update_choice:
+    if update_dialog.mailbox:
+        tags = update_dialog.mailbox.popleft()
+        update_dialog.set_tags(tags or ())
+        if tags is None:
+            update_dialog.error = _("update.could-not-start")
+        if not update_dialog.choice:
             _show_update_selection()
-    if update_deadline is not None and time.monotonic() >= update_deadline:
-        choice = update_choice
-        _reset_update_selection()
-        if choice and choice in update_tags and _update_ready():
+    if update_dialog.deadline is not None and time.monotonic() >= update_dialog.deadline:
+        choice = update_dialog.choice
+        update_dialog.reset_selection()
+        if choice and choice in update_dialog.tags and _update_ready():
             _start_update(choice)
 
 
-def _update_prev(_args=None):
-    global update_selected, update_confirmation_mode, update_confirmation_selected
-    if not update_mode or update_deadline or update_in_progress:
+def _move_update_selection(step):
+    if not update_mode or update_dialog.deadline or update_in_progress:
         return
-    if update_confirmation_mode:
-        # Navigate confirmation menu
-        update_confirmation_selected = (update_confirmation_selected - 1) % 2
-        logging.info("update: confirmation selected %s", "No" if update_confirmation_selected == 0 else "Yes")
-        _show_update_selection()
-        return
-    if not update_tags:
-        _show_update_selection()
-        return
-    update_selected = (update_selected - 1) % len(update_tags)
-    logging.info("update: selected tag %s", update_tags[update_selected])
+    update_dialog.move(step)
     _show_update_selection()
 
+
+def _update_prev(_args=None):
+    _move_update_selection(-1)
+
+
 def _update_next(_args=None):
-    global update_selected, update_confirmation_mode, update_confirmation_selected
-    if not update_mode or update_deadline or update_in_progress:
-        return
-    if update_confirmation_mode:
-        # Navigate confirmation menu
-        update_confirmation_selected = (update_confirmation_selected + 1) % 2
-        logging.info("update: confirmation selected %s", "No" if update_confirmation_selected == 0 else "Yes")
-        _show_update_selection()
-        return
-    if not update_tags:
-        _show_update_selection()
-        return
-    update_selected = (update_selected + 1) % len(update_tags)
-    logging.info("update: selected tag %s", update_tags[update_selected])
-    _show_update_selection()
+    _move_update_selection(1)
+
 
 def _update_ready():
     try:
@@ -1020,38 +980,28 @@ def _start_update(choice):
 
 
 def _update_confirm(_args=None):
-    global update_choice, update_confirmation_mode, update_confirmation_selected, update_deadline
-    if not update_mode or update_deadline or update_in_progress or shutting_down or sleep_mode:
+    if not update_mode or update_dialog.deadline or update_in_progress or shutting_down or sleep_mode:
         return
-    if update_confirmation_mode:
-        update_confirmation_mode = False
-        if update_confirmation_selected == 1 and update_choice in update_tags:
-            if _update_ready():
-                update_deadline = time.monotonic() + 5.0
-                show_update_screen([_("update.warning1"), _("update.warning2")])
-                return
-            update_choice = None
-            return
-        update_choice = None
-    elif update_tags:
-        update_choice = update_tags[update_selected]
-        update_confirmation_mode = True
-        update_confirmation_selected = 0
+    if update_dialog.press_ok():
+        if _update_ready():
+            update_dialog.deadline = time.monotonic() + 5.0
+            show_update_screen([_("update.warning1"), _("update.warning2")])
+        else:
+            update_dialog.dismiss_confirmation()
+        return
     _show_update_selection()
 
 
 def _update_cancel(_args=None):
-    global update_mode, update_choice, update_confirmation_mode
+    global update_mode
     if not update_mode or update_in_progress:
         return
-    if update_confirmation_mode:
-        update_confirmation_mode = False
-        update_choice = None
+    if update_dialog.confirmation is not None:
+        update_dialog.dismiss_confirmation()
         _show_update_selection()
         return
-    _reset_update_selection()
+    update_dialog.reset_selection()
     update_mode = False
-    update_confirmation_mode = False
     if menu_mode:
         _show_menu_screen()
     else:
@@ -1799,7 +1749,7 @@ def _unpair_confirm(_args=None):
     if unpair_confirmation_selected == 0:
         _unpair_cancel()
         return
-    if state.scanning or _transfer_busy() or update_in_progress or update_deadline:
+    if state.scanning or _transfer_busy() or update_in_progress or update_dialog.deadline:
         show_update_screen([_("screen.waiting-for-files-to-sync.title")])
         return
     unpair_in_progress = True
@@ -1883,7 +1833,7 @@ def _discard_menu():
     if pairing_mode:
         # Keep the error visible until the loop can verify revocation.
         return False
-    _reset_update_selection()
+    update_dialog.reset_selection()
     menu_mode = False
     remote_panel = None
     update_mode = False
@@ -4529,7 +4479,7 @@ def _poll_controller():
             if command == Command.UPDATE_CANCEL:
                 _update_cancel(received[1:])
                 return
-            if update_deadline or update_in_progress:
+            if update_dialog.deadline or update_in_progress:
                 return
             func = {
                 Command.UPDATE_PREV: _update_prev,
@@ -4680,7 +4630,7 @@ class ServiceCycle:
             self.last_usb_check = now
             sync_usb_resources(_is_paired())
         loop()
-        if update_mode or update_session is not None or update_process is not None:
+        if update_mode or update_dialog.mailbox is not None or update_process is not None:
             _poll_update()
         _send_remote_button()
         if not no_camera:

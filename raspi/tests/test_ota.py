@@ -168,18 +168,16 @@ class Upgrade(unittest.TestCase):
         with patch.object(releases, "_has_dev_keys", return_value=False), \
                 patch.multiple(scanner, create=True, repo_root=self.repo,
                                update_process=None, update_in_progress=False, update_mode=True,
-                               update_choice=None, update_confirmation_mode=False, update_session=None,
-                               update_deadline=None, shutting_down=False, sleep_mode=False,
+                               update_dialog=scanner.UpdateDialog(), shutting_down=False, sleep_mode=False,
                                state=MagicMock(scanning=False, draining=False),
-                               update_selected=0, update_tags=(), update_confirmation_selected=0,
                                _show_update_selection=MagicMock(), show_update_screen=MagicMock(),
                                _update_ready=lambda: True):
-            scanner.update_tags = releases.list_tags(self.repo, remote=True)
+            scanner.update_dialog.set_tags(releases.list_tags(self.repo, remote=True))
             scanner._update_confirm()
             scanner._update_next()
             scanner._update_confirm()
             with patch.object(scanner.subprocess, "Popen") as launch, \
-                    patch.object(scanner.time, "monotonic", return_value=scanner.update_deadline):
+                    patch.object(scanner.time, "monotonic", return_value=scanner.update_dialog.deadline):
                 scanner._poll_update()
             release = launch.call_args.args[0][-2:]
             self.assertEqual(release, [self.tag, self.after])

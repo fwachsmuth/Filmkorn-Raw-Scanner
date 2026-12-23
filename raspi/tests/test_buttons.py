@@ -72,8 +72,7 @@ class Buttons(ControllerFixture):
                    filmend_stored_idx=0, awb_stored_idx=0, target_stored_idx=0, sleep=MagicMock(),
                    menu_selected=0, menu_scroll_offset=0, remote_panel=None, MENU_ITEMS=pi.BASE_MENU_ITEMS,
                    menu_mode=False, unpair_mode=False, unpair_confirmation_mode=False, active_setting=None,
-                   wifi_mode=False, update_mode=False, update_confirmation_mode=False, update_tags=[],
-                   update_selected=0, pairing_mode=False,
+                   wifi_mode=False, update_mode=False, update_dialog=pi.UpdateDialog(), pairing_mode=False,
                    target_mode=False, target_validation_error=False, usb3_warning_active=False,
                    power_warning_active=False, last_usb_speed_check=0, usb_speed_warning_logged=False,
                    last_usb_power_check=0, usb_power_warning_logged=False, pairing_exit_pending=False,
@@ -234,10 +233,10 @@ class Buttons(ControllerFixture):
         self.settings(7)
         self.press("ok")
         self.press("ok")
-        self.assertTrue(pi.update_confirmation_mode)
+        self.assertEqual(pi.update_dialog.confirmation, 0)
         self.press("back")
         self.assertTrue(pi.update_mode)
-        self.assertFalse(pi.update_confirmation_mode)
+        self.assertIsNone(pi.update_dialog.confirmation)
         self.assertEqual(self.board.mode, 2)
         self.press("back")
         self.main(7)
@@ -246,7 +245,7 @@ class Buttons(ControllerFixture):
         self.settings(7)
         self.press("ok")
         self.press("ok")
-        self.assertTrue(pi.update_confirmation_mode)
+        self.assertEqual(pi.update_dialog.confirmation, 0)
         self.press("stop")
         self.idle()
 

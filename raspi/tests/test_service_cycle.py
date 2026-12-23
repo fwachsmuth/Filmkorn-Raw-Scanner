@@ -21,7 +21,7 @@ class ServiceCycle(unittest.TestCase):
 
         with patch.multiple(pi, create=True, state=pi.State(), current_screen="insert-film",
                             idle_since=None, sleep_mode=False, shutting_down=False, no_camera=False,
-                            update_mode=False, update_session=None, update_process=None,
+                            update_mode=False, update_dialog=pi.UpdateDialog(), update_process=None,
                             storage_location=1, _is_paired=lambda: True, _poll_sleep_button=events.button,
                             _check_roll_conflict=events.conflict, _poll_transfer=events.transfer,
                             _poll_target=events.target, sync_usb_resources=events.resources,
