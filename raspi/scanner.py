@@ -153,6 +153,7 @@ target_stored_idx = 2  # Default to GPIO5 (auto mode)
 target_validation_error = False  # True when showing validation error screen
 target_validation_failures = []  # List of failed tests: "ping", "ssh", "write"
 last_target_unknown_command = None  # Track last unknown command to avoid log spam
+TARGET_COMMANDS = (Command.TARGET_PREV, Command.TARGET_NEXT, Command.TARGET_CONFIRM, Command.TARGET_CANCEL)
 TARGET_OPTIONS = [
     ("USB-Drive", 1),      # storage_location = 1
     ("Host Computer", 0),  # storage_location = 0
@@ -873,14 +874,6 @@ def _move_update_selection(step):
     _show_update_selection()
 
 
-def _update_prev(_args=None):
-    _move_update_selection(-1)
-
-
-def _update_next(_args=None):
-    _move_update_selection(1)
-
-
 def _update_ready():
     try:
         if (state.scanning or state.transfer.draining or logs_in_progress or unpair_in_progress
@@ -917,7 +910,7 @@ def _start_update(choice):
         show_update_screen([_("update.failed"), _("update.could-not-start")])
 
 
-def _update_confirm(_args=None):
+def _update_confirm():
     if not update_mode or update_dialog.deadline or update_in_progress or shutting_down or sleep_mode:
         return
     if update_dialog.press_ok():
@@ -930,7 +923,7 @@ def _update_confirm(_args=None):
     _show_update_selection()
 
 
-def _update_cancel(_args=None):
+def _update_cancel():
     global update_mode
     if not update_mode or update_in_progress:
         return
@@ -1119,31 +1112,17 @@ def _enter_target_mode():
     target_selected = target_stored_idx
     _show_target_selection()
 
-def _target_prev(_args=None):
-    global target_selected, target_validation_error, target_mode
-    if not target_mode:
-        logging.warning("target: _target_prev called but target_mode is False")
-        return
-    # Ignore navigation when in validation error mode
+
+def _move_target_selection(step):
+    global target_selected
+    direction = "prev" if step < 0 else "next"
     if target_validation_error:
-        logging.debug("target: ignoring prev navigation in validation error mode")
+        logging.debug("target: ignoring %s navigation in validation error mode", direction)
         return
-    target_selected = (target_selected - 1) % len(TARGET_OPTIONS)
-    logging.info("target: selected %s (prev)", TARGET_OPTIONS[target_selected][0])
+    target_selected = (target_selected + step) % len(TARGET_OPTIONS)
+    logging.info("target: selected %s (%s)", TARGET_OPTIONS[target_selected][0], direction)
     _show_target_selection()
 
-def _target_next(_args=None):
-    global target_selected, target_validation_error, target_mode
-    if not target_mode:
-        logging.warning("target: _target_next called but target_mode is False")
-        return
-    # Ignore navigation when in validation error mode
-    if target_validation_error:
-        logging.debug("target: ignoring next navigation in validation error mode")
-        return
-    target_selected = (target_selected + 1) % len(TARGET_OPTIONS)
-    logging.info("target: selected %s (next)", TARGET_OPTIONS[target_selected][0])
-    _show_target_selection()
 
 def _validate_host_target() -> list:
     """The same pinned, Ethernet-bound SSH path used for scans must be writable."""
@@ -1193,7 +1172,7 @@ def _show_target_validation_error():
     overlay_ready = True
     _apply_overlay_if_ready()
 
-def _target_confirm(_args=None):
+def _target_confirm():
     global target_mode, target_stored_idx, target_selected, menu_mode, target_validation_error, target_validation_failures
     if not target_mode:
         return
@@ -1254,7 +1233,7 @@ def _target_confirm(_args=None):
     else:
         show_ready_to_scan()
 
-def _target_cancel(_args=None):
+def _target_cancel():
     global target_mode, menu_mode, target_validation_error, target_validation_failures
     if not target_mode:
         return
@@ -1360,29 +1339,18 @@ def _enter_wifi_mode():
     wifi_scroll_offset = 0
     _show_wifi_menu()
 
-def _wifi_prev(_args=None):
-    """Navigate up in the WiFi menu."""
+
+def _move_wifi_selection(step):
     global wifi_selected
     if no_camera or not overlay_supported or not wifi_mode or wifi_portal_process or wifi_result_until:
         return
-    networks = _load_wifi_networks()
-    menu_count = 1 + len(networks)  # "Start Setup" + configured networks
-    wifi_selected = (wifi_selected - 1 + menu_count) % menu_count
+    menu_count = 1 + len(_load_wifi_networks())  # "Start Setup" and configured networks
+    wifi_selected = (wifi_selected + step) % menu_count
     logging.info("wifi: selected item %d", wifi_selected)
     _show_wifi_menu()
 
-def _wifi_next(_args=None):
-    """Navigate down in the WiFi menu."""
-    global wifi_selected
-    if no_camera or not overlay_supported or not wifi_mode or wifi_portal_process or wifi_result_until:
-        return
-    networks = _load_wifi_networks()
-    menu_count = 1 + len(networks)
-    wifi_selected = (wifi_selected + 1) % menu_count
-    logging.info("wifi: selected item %d", wifi_selected)
-    _show_wifi_menu()
 
-def _wifi_confirm(_args=None):
+def _wifi_confirm():
     global wifi_portal_process, wifi_pending_setup
     if no_camera or not overlay_supported or not wifi_mode or wifi_portal_process or wifi_result_until:
         return
@@ -1414,7 +1382,7 @@ def _wifi_confirm(_args=None):
         _show_access_screen([_("wifi.error-title")])
 
 
-def _wifi_cancel(_args=None, *, redraw=True):
+def _wifi_cancel(*, redraw=True):
     global wifi_mode, wifi_result_until, wifi_pending_setup
     wifi_mode = False
     wifi_pending_setup = None
@@ -1607,21 +1575,15 @@ def _show_unpair_confirmation():
     overlay_ready = True
     _apply_overlay_if_ready()
 
-def _unpair_prev(_args=None):
+
+def _move_unpair_selection(step):
     global unpair_confirmation_selected
     if not unpair_mode:
         return
-    unpair_confirmation_selected = (unpair_confirmation_selected - 1) % 2
+    unpair_confirmation_selected = (unpair_confirmation_selected + step) % 2
     logging.info("unpair: selected %s", "No" if unpair_confirmation_selected == 0 else "Yes")
     _show_unpair_confirmation()
 
-def _unpair_next(_args=None):
-    global unpair_confirmation_selected
-    if not unpair_mode:
-        return
-    unpair_confirmation_selected = (unpair_confirmation_selected + 1) % 2
-    logging.info("unpair: selected %s", "No" if unpair_confirmation_selected == 0 else "Yes")
-    _show_unpair_confirmation()
 
 def _reset_settings():
     """Repeat interrupted cleanup on the original scanner before restoring any settings."""
@@ -1656,7 +1618,7 @@ def _reset_settings():
         marker.unlink()
 
 
-def _unpair_confirm(_args=None):
+def _unpair_confirm():
     global unpair_in_progress
     if not unpair_mode:
         return
@@ -1684,7 +1646,7 @@ def _unpair_confirm(_args=None):
     raise SystemExit(75)
 
 
-def _unpair_cancel(_args=None):
+def _unpair_cancel():
     global unpair_mode, unpair_confirmation_mode
     logging.info("unpair: canceled by user")
     unpair_mode = False
@@ -1786,21 +1748,14 @@ def _exit_menu_mode():
         show_ready_to_scan()
 
 
-def _menu_prev():
+def _move_menu_selection(step):
     global menu_selected
     if not menu_mode:
         return
-    menu_selected = (menu_selected - 1 + len(MENU_ITEMS)) % len(MENU_ITEMS)
+    menu_selected = (menu_selected + step) % len(MENU_ITEMS)
     logging.info("menu: selected item %d: %s", menu_selected, MENU_ITEMS[menu_selected])
     _show_menu_screen()
 
-def _menu_next():
-    global menu_selected
-    if not menu_mode:
-        return
-    menu_selected = (menu_selected + 1) % len(MENU_ITEMS)
-    logging.info("menu: selected item %d: %s", menu_selected, MENU_ITEMS[menu_selected])
-    _show_menu_screen()
 
 def _menu_select():
     global menu_selected
@@ -4316,9 +4271,9 @@ def _dispatch_settings(command, received):
     elif command == Command.MENU_EXIT:
         _exit_menu_mode()
     elif command == Command.MENU_PREV:
-        _menu_prev()
+        _move_menu_selection(-1)
     elif command == Command.MENU_NEXT:
-        _menu_next()
+        _move_menu_selection(1)
     elif command == Command.MENU_SELECT:
         _menu_select()
     elif command == Command.PAIRING_ENTER:
@@ -4332,25 +4287,25 @@ def _dispatch_settings(command, received):
         _enter_unpair_mode()
     elif unpair_mode:
         if command == Command.UNPAIR_CANCEL:
-            _unpair_cancel(received[1:])
+            _unpair_cancel()
         elif command == Command.UNPAIR_PREV:
-            _unpair_prev(received[1:])
+            _move_unpair_selection(-1)
         elif command == Command.UNPAIR_NEXT:
-            _unpair_next(received[1:])
+            _move_unpair_selection(1)
         elif command == Command.UNPAIR_CONFIRM:
-            _unpair_confirm(received[1:])
+            _unpair_confirm()
     elif command == Command.UPDATE_ENTER:
         _enter_update_mode()
     elif update_mode:
         if command == Command.UPDATE_CANCEL:
-            _update_cancel(received[1:])
+            _update_cancel()
         elif not update_dialog.deadline and not update_in_progress:
             if command == Command.UPDATE_PREV:
-                _update_prev(received[1:])
+                _move_update_selection(-1)
             elif command == Command.UPDATE_NEXT:
-                _update_next(received[1:])
+                _move_update_selection(1)
             elif command == Command.UPDATE_CONFIRM:
-                _update_confirm(received[1:])
+                _update_confirm()
     elif active_setting is not None:
         _setting_command(command)
     elif command == Command.AWB_ENTER:
@@ -4362,13 +4317,13 @@ def _dispatch_settings(command, received):
     elif command == Command.TARGET_ENTER:
         _enter_target_mode()
     elif target_mode:
-        _target_command(command, received)
-    elif command in (Command.TARGET_PREV, Command.TARGET_NEXT, Command.TARGET_CONFIRM, Command.TARGET_CANCEL):
+        _target_command(command)
+    elif command in TARGET_COMMANDS:
         logging.warning("target: received %s but target_mode is False - state mismatch!", command)
     elif command == Command.WIFI_ENTER:
         _enter_wifi_mode()
     elif command in (Command.WIFI_PREV, Command.WIFI_NEXT, Command.WIFI_CONFIRM, Command.WIFI_CANCEL):
-        _wifi_command(command, received)
+        _wifi_command(command)
     elif command == Command.CALIB_MOTOR_START:
         logging.info("motor calib: calibration starting — showing calibrating screen")
         menu_mode = False
@@ -4381,34 +4336,37 @@ def _dispatch_settings(command, received):
     return True
 
 
-def _target_command(command, received):
+def _target_command(command):
     global last_target_unknown_command
-    action = {
-        Command.TARGET_PREV: _target_prev,
-        Command.TARGET_NEXT: _target_next,
-        Command.TARGET_CONFIRM: _target_confirm,
-        Command.TARGET_CANCEL: _target_cancel,
-    }.get(command)
-    if action is not None:
-        last_target_unknown_command = None
-        action(received[1:])
-    elif last_target_unknown_command != command:
-        logging.warning("target: received unknown command %s (value %d) while in target_mode", command, command.value)
-        last_target_unknown_command = command
+    if command not in TARGET_COMMANDS:
+        if last_target_unknown_command != command:
+            logging.warning("target: received unknown command %s (value %d) while in target_mode", command, command.value)
+            last_target_unknown_command = command
+        return
+    last_target_unknown_command = None
+    if command == Command.TARGET_PREV:
+        _move_target_selection(-1)
+    elif command == Command.TARGET_NEXT:
+        _move_target_selection(1)
+    elif command == Command.TARGET_CONFIRM:
+        _target_confirm()
+    elif command == Command.TARGET_CANCEL:
+        _target_cancel()
 
 
-def _wifi_command(command, received):
+def _wifi_command(command):
     logging.info("wifi: received %s, wifi_mode=%s", command, wifi_mode)
     if not wifi_mode:
         logging.warning("wifi: received %s but wifi_mode is False - state mismatch!", command)
         return
-    action = {
-        Command.WIFI_PREV: _wifi_prev,
-        Command.WIFI_NEXT: _wifi_next,
-        Command.WIFI_CONFIRM: _wifi_confirm,
-        Command.WIFI_CANCEL: _wifi_cancel,
-    }[command]
-    action(received[1:])
+    if command == Command.WIFI_PREV:
+        _move_wifi_selection(-1)
+    elif command == Command.WIFI_NEXT:
+        _move_wifi_selection(1)
+    elif command == Command.WIFI_CONFIRM:
+        _wifi_confirm()
+    elif command == Command.WIFI_CANCEL:
+        _wifi_cancel()
 
 
 def _dispatch_camera(command, received):

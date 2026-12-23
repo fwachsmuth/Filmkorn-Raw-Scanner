@@ -174,7 +174,7 @@ class Upgrade(unittest.TestCase):
                                _update_ready=lambda: True):
             scanner.update_dialog.set_tags(releases.list_tags(self.repo, remote=True))
             scanner._update_confirm()
-            scanner._update_next()
+            scanner._move_update_selection(1)
             scanner._update_confirm()
             with patch.object(scanner.subprocess, "Popen") as launch, \
                     patch.object(scanner.time, "monotonic", return_value=scanner.update_dialog.deadline):

@@ -174,7 +174,7 @@ class Maintenance(unittest.TestCase):
                 patch.object(scanner, "_show_update_selection"):
             scanner._enter_update_mode()
             scanner._update_confirm()
-            scanner._update_next()
+            scanner._move_update_selection(1)
             thread.call_args.kwargs["target"]()
             self.assertEqual(scanner.update_dialog.tags, (self.release,))
             self.assertEqual(scanner.update_dialog.confirmation, 1)
