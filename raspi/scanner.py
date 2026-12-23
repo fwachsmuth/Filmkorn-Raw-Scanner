@@ -742,6 +742,21 @@ def show_update_screen(lines, footer_left=None, footer_right=None, button_labels
     _apply_overlay_if_ready()
 
 
+def _menu_buttons():
+    return {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
+
+
+def _menu_scroll_offset(highlight, offset):
+    # Reserve the logo margin and button strip before counting 40-pixel rows.
+    height = preview_size[1] - overlays.get_logo_height() - 10 - 60 if preview_size else 400
+    visible = max(1, height // 40)
+    if highlight < offset:
+        return highlight
+    if highlight >= offset + visible:
+        return highlight - visible + 1
+    return offset
+
+
 def _show_update_selection():
     global current_screen, pending_overlay, overlay_ready
     if update_dialog.confirmation is not None and update_dialog.choice:
@@ -749,8 +764,7 @@ def _show_update_selection():
         lines.append(_("update.no"))
         lines.append(_("update.yes"))
         lines.append("")
-        button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-        overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels, scroll_offset=0,
+        overlay = overlays.menu(lines, size=preview_size, button_labels=_menu_buttons(), scroll_offset=0,
                                 highlighted_line=3 + update_dialog.confirmation)
         current_screen = "update_confirm"
         pending_overlay = overlay
@@ -773,29 +787,16 @@ def _show_update_selection():
         return
 
     lines = [_("update.title"), "", ""]
+    highlight = len(lines) + update_dialog.selected
     for release in update_dialog.tags:
         lines.append(release.tag)
     lines.append("")
     if update_dialog.current_tag:
         lines.append(_("update.current", tag=update_dialog.current_tag))
 
-    # Calculate scroll offset to keep selected item visible
-    selected_line_idx = 3 + update_dialog.selected  # 3 = title + 2 empty lines
-    logo_height = overlays.get_logo_height()
-    button_area_height = 60
-    available_height = preview_size[1] - logo_height - 10 - button_area_height if preview_size else 400
-    estimated_line_height = 40
-    max_visible_lines = max(1, int(available_height / estimated_line_height))
-
-    # Adjust scroll to keep selected item visible
-    if selected_line_idx < update_dialog.scroll_offset:
-        update_dialog.scroll_offset = max(0, selected_line_idx)
-    elif selected_line_idx >= update_dialog.scroll_offset + max_visible_lines:
-        update_dialog.scroll_offset = max(0, selected_line_idx - max_visible_lines + 1)
-
-    button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels,
-                            scroll_offset=update_dialog.scroll_offset, highlighted_line=selected_line_idx)
+    update_dialog.scroll_offset = _menu_scroll_offset(highlight, update_dialog.scroll_offset)
+    overlay = overlays.menu(lines, size=preview_size, button_labels=_menu_buttons(),
+                            scroll_offset=update_dialog.scroll_offset, highlighted_line=highlight)
     current_screen = "update"
     pending_overlay = overlay
     if not preview_started:
@@ -970,17 +971,9 @@ def _show_settings_page(page, labels, selected, offset, *, notice="", current=""
     if current:
         lines.append(current)
 
-    # Reserve the logo margin and button strip before counting 40-pixel rows.
-    height = preview_size[1] - overlays.get_logo_height() - 10 - 60 if preview_size else 400
-    visible = max(1, height // 40)
-    if highlight < offset:
-        offset = highlight
-    elif highlight >= offset + visible:
-        offset = highlight - visible + 1
-
-    buttons = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    pending_overlay = overlays.menu(lines, size=preview_size, button_labels=buttons, scroll_offset=offset,
-                                    highlighted_line=highlight)
+    offset = _menu_scroll_offset(highlight, offset)
+    pending_overlay = overlays.menu(lines, size=preview_size, button_labels=_menu_buttons(),
+                                    scroll_offset=offset, highlighted_line=highlight)
     current_screen = page
     if start_preview and not preview_started:
         try:
@@ -1327,6 +1320,7 @@ def _show_wifi_menu():
     
     networks = _load_wifi_networks()
     lines = [_("wifi.title"), "", ""]
+    highlight = len(lines) + wifi_selected
 
     menu_options = [_("wifi.start-setup")]
     for net in networks:
@@ -1341,22 +1335,9 @@ def _show_wifi_menu():
     else:
         lines.append(_("wifi.no-networks"))
 
-    # Calculate scroll offset to keep selected item visible
-    selected_line_idx = 3 + wifi_selected
-    logo_height = overlays.get_logo_height()
-    button_area_height = 60
-    available_height = preview_size[1] - logo_height - 10 - button_area_height if preview_size else 400
-    estimated_line_height = 40
-    max_visible_lines = max(1, int(available_height / estimated_line_height))
-
-    if selected_line_idx < wifi_scroll_offset:
-        wifi_scroll_offset = max(0, selected_line_idx)
-    elif selected_line_idx >= wifi_scroll_offset + max_visible_lines:
-        wifi_scroll_offset = max(0, selected_line_idx - max_visible_lines + 1)
-
-    button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels, scroll_offset=wifi_scroll_offset,
-                            highlighted_line=selected_line_idx)
+    wifi_scroll_offset = _menu_scroll_offset(highlight, wifi_scroll_offset)
+    overlay = overlays.menu(lines, size=preview_size, button_labels=_menu_buttons(),
+                            scroll_offset=wifi_scroll_offset, highlighted_line=highlight)
     current_screen = "wifi"
     pending_overlay = overlay
     logging.info("wifi: showing menu with %d options, selected=%d, preview_started=%s", 
@@ -1614,8 +1595,7 @@ def _show_unpair_confirmation():
     lines.append(_("update.yes"))
     lines.append("")
     lines.extend(_("unpair.detail").splitlines())
-    button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels,
+    overlay = overlays.menu(lines, size=preview_size, button_labels=_menu_buttons(),
                             highlighted_line=3 + unpair_confirmation_selected)
     current_screen = "unpair_confirm"
     pending_overlay = overlay
