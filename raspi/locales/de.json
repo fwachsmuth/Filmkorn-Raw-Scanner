@@ -8,6 +8,7 @@
   "locale.current": "Aktuell: {name}",
 
   "exposure.measuring": "Belichtung wird gemessen…",
+  "exposure.empty-gate": "Referenzaufnahme ohne Film…",
   "exposure.manual": "Für manuelle Belichtung 💡 gedrückt halten",
   "exposure.failed": "Messung fehlgeschlagen. Manuelle Belichtung",
 

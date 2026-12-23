@@ -8,6 +8,7 @@
   "locale.current": "Corrente: {name}",
 
   "exposure.measuring": "Misurazione in corso…",
+  "exposure.empty-gate": "Acquisizione senza pellicola…",
   "exposure.manual": "Tieni premuto 💡 per il modo manuale",
   "exposure.failed": "Misurazione fallita. Esposizione manuale",
 

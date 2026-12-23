@@ -8,6 +8,7 @@
   "locale.current": "Actual: {name}",
 
   "exposure.measuring": "Midiendo la exposición…",
+  "exposure.empty-gate": "Capturando referencia sin película…",
   "exposure.manual": "Mantén pulsado 💡 para el modo manual",
   "exposure.failed": "Error de medición. Exposición manual",
 

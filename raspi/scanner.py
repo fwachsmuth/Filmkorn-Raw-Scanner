@@ -3640,6 +3640,8 @@ def _cancel_flat():
     if state.flat_capture is not None:
         state.flat_capture = None
         _apply_exposure()
+        if preview_zoom == 1 and current_screen is None and not state.scanning and not state.calibration:
+            _show_preview_shutter(confirm=bool(state.exposure_notice_until))
 
 
 def _discard_flat():
@@ -3678,7 +3680,6 @@ def _poll_flat():
         state.flat_dng = completed
         _cancel_flat()
         logging.info("Empty gate ready at %d µs, film exposure %d µs", capture.preview.shutter, shutter_speed)
-        _show_preview_shutter(confirm=bool(state.exposure_notice_until))
         return
     elif capture.next_shutter is not None:
         trial = FlatCapture(capture.next_shutter, capture.meter)
@@ -3691,6 +3692,8 @@ def _poll_flat():
     camera.set_controls({**_exposure_controls(), "ExposureTime": trial.preview.shutter})
     trial.preview.after_ns = time.monotonic_ns() + (1_000_000_000 if capture is None else 0)
     state.flat_capture = trial
+    if capture is None:
+        _show_preview_shutter(confirm=bool(state.exposure_notice_until))
 
 
 def _monitor_frame(request):
@@ -4819,8 +4822,14 @@ def _show_preview_badge(text, *, locked=False, hint=""):
         if bulb:
             _draw_lightbulb(draw, hint_x + before_width, 16)
             draw.text((hint_x + before_width + bulb_width, 25), after, font=font, anchor="lm", fill="white")
-    if state.flat_dng is not None and preview_zoom == 1 and not state.calibration:
-        _draw_flat_badge(image, 43)
+    if preview_zoom == 1 and not state.calibration:
+        if state.flat_dng is not None:
+            _draw_flat_badge(image, 43)
+        elif state.flat_capture is not None:
+            message = _("exposure.empty-gate")
+            right = 32 + round(draw.textlength(message, font=font))
+            draw.rounded_rectangle((12, 43, right, 70), radius=5, fill=(0, 0, 0, 175))
+            draw.text((22, 56), message, font=font, anchor="lm", fill="white")
     pending_overlay = np.array(image)
     _apply_overlay_if_ready()
 
@@ -5619,6 +5628,7 @@ def _poll_controller():
         if state.scanning:
             state.stop_scan()
             show_screen("transport-error")
+        _discard_flat()
         state.reset_gate()
         _reset_panel()
         _configure_controller()

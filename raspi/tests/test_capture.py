@@ -1345,6 +1345,34 @@ class Capture(unittest.TestCase):
         self.send(cmd.IDLE)
         self.assertIsNotNone(scanner.state.flat_dng)
 
+    def test_flat_progress_keeps_lock_and_only_confirms_a_verified_reference(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_INITVALUES, 400)
+        scanner.state.locked_pot = 400
+        self.send(cmd.LAMP_ON)
+        original = self.camera.set_overlay.call_args.args[0]
+        self.arm_gate()
+        progress = self.camera.set_overlay.call_args.args[0]
+        np.testing.assert_array_equal(progress[:43], original[:43])
+        self.assertTrue(progress[43:71, 105:, 3].any())
+        self.assertFalse(progress[71:, :, 3].any())
+        self.camera.set_overlay.reset_mock()
+        self.confirm_gate()
+        self.camera.set_overlay.assert_not_called()
+        with patch.object(scanner, "_read_transport_status", return_value=None):
+            self.send(cmd.IDLE)
+        np.testing.assert_array_equal(self.camera.set_overlay.call_args.args[0], original)
+        self.arm_gate()
+        self.confirm_gate()
+        self.send(cmd.IDLE)
+        done = self.camera.set_overlay.call_args.args[0]
+        np.testing.assert_array_equal(done[:43], original[:43])
+        self.assertTrue((done[43:71, :, :3] == [118, 235, 144]).all(axis=2).any())
+        self.assertFalse(done[43:, 105:, 3].any())
+        with patch.object(scanner, "_configure_controller"):
+            self.send(cmd.NEEDS_SETUP)
+        np.testing.assert_array_equal(self.camera.set_overlay.call_args.args[0], original)
+
     def test_flat_holds_the_plot_but_never_reuses_a_measurement(self):
         cmd = scanner.Command
         self.send(cmd.SET_INITVALUES, 400)

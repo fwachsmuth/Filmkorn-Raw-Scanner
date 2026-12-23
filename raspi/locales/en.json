@@ -8,6 +8,7 @@
   "locale.current": "Current: {name}",
 
   "exposure.measuring": "Measuring exposure…",
+  "exposure.empty-gate": "Capturing empty gate…",
   "exposure.manual": "Hold 💡 for manual exposure",
   "exposure.failed": "Measurement failed. Manual exposure",
 
