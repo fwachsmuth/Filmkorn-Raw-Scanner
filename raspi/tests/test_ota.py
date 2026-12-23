@@ -13,6 +13,8 @@ from unittest.mock import patch, MagicMock
 
 from test_capture import scanner
 
+releases = scanner.releases
+
 spec = importlib.util.spec_from_file_location(
     "ota", Path(__file__).resolve().parents[1] / "ota-updating/install.py")
 ota = importlib.util.module_from_spec(spec)
@@ -144,16 +146,35 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.services[ota.WIFI[0]], "active")
         self.assertFalse(ota.WORK.exists())
 
+    def test_version_label_falls_back_to_short_revision_only_without_a_tag(self):
+        self.assertIsNone(releases.current_tag(self.repo))
+        self.assertEqual(releases.version_label(self.repo), self.git("rev-parse", "--short", "HEAD"))
+        self.assertEqual(releases.current_tag(self.origin), self.tag)
+        self.assertEqual(releases.version_label(self.origin), self.tag)
+
+    def test_remote_versions_keep_git_order_and_leave_local_tags_untouched(self):
+        for tag in ("v1.10.0-beta", "1.4.0", "v1.2.0", "other"):
+            self.git("tag", tag, self.before, origin=True)
+        public = (releases.Release("v1.2.0", self.before), releases.Release(self.tag, self.after),
+                  releases.Release("v1.10.0-beta", self.before))
+        with patch.object(releases, "_has_dev_keys", return_value=False):
+            self.assertEqual(releases.list_tags(self.repo, remote=True), public)
+        with patch.object(releases, "_has_dev_keys", return_value=True):
+            self.assertEqual(releases.list_tags(self.repo, remote=True),
+                             (releases.Release("1.4.0", self.before), *public))
+        self.assertEqual(self.git("tag", "--list"), "")
+
     def test_choice_reaches_verified_checkout(self):
-        with patch.multiple(scanner, create=True, repo_root=self.repo, _has_dev_keys=lambda: False,
-                            update_process=None, update_in_progress=False, update_mode=True,
-                            update_choice=None, update_confirmation_mode=False, update_session=None,
-                            update_deadline=None, shutting_down=False, sleep_mode=False,
-                            state=MagicMock(scanning=False, draining=False),
-                            update_selected=0, update_tags=(), update_confirmation_selected=0,
-                            _show_update_selection=MagicMock(), show_update_screen=MagicMock(),
-                            _update_ready=lambda: True):
-            scanner.update_tags = scanner._list_tags(remote=True)
+        with patch.object(releases, "_has_dev_keys", return_value=False), \
+                patch.multiple(scanner, create=True, repo_root=self.repo,
+                               update_process=None, update_in_progress=False, update_mode=True,
+                               update_choice=None, update_confirmation_mode=False, update_session=None,
+                               update_deadline=None, shutting_down=False, sleep_mode=False,
+                               state=MagicMock(scanning=False, draining=False),
+                               update_selected=0, update_tags=(), update_confirmation_selected=0,
+                               _show_update_selection=MagicMock(), show_update_screen=MagicMock(),
+                               _update_ready=lambda: True):
+            scanner.update_tags = releases.list_tags(self.repo, remote=True)
             scanner._update_confirm()
             scanner._update_next()
             scanner._update_confirm()
@@ -163,7 +184,7 @@ class Upgrade(unittest.TestCase):
             release = launch.call_args.args[0][-2:]
             self.assertEqual(release, [self.tag, self.after])
             ota.update(*release)
-            self.assertEqual(scanner._list_tags()[0], scanner.Release(*release))
+            self.assertEqual(releases.list_tags(self.repo)[0], releases.Release(*release))
         self.assertEqual(self.git("rev-parse", "HEAD"), self.after)
         self.assertEqual(self.firmware, self.after)
         self.assertEqual(self.service.read_text(), "after")

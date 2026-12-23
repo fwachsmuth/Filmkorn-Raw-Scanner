@@ -68,7 +68,7 @@ class Buttons(ControllerFixture):
                    preview_size=(640, 480), shutter_speed=None, last_shutter_value=None,
                    _load_board_rev=lambda: "F", _load_awb_setting=lambda: 0, _load_target_setting=lambda: 0,
                    _load_motor_calib=lambda: 100, _load_filmend_setting=lambda: 0, _load_wifi_networks=lambda: [],
-                   preview_zoom=0, raw_preview=None, _get_current_tag=lambda: "v1", _list_tags=lambda: [pi.Release("v2", "2" * 40)], _fetch_tags=lambda: True,
+                   preview_zoom=0, raw_preview=None,
                    filmend_stored_idx=0, awb_stored_idx=0, target_stored_idx=0, sleep=MagicMock(),
                    menu_selected=0, menu_scroll_offset=0, remote_panel=None, MENU_ITEMS=pi.BASE_MENU_ITEMS,
                    menu_mode=False, unpair_mode=False, unpair_confirmation_mode=False, active_setting=None,
@@ -79,6 +79,8 @@ class Buttons(ControllerFixture):
                    last_usb_power_check=0, usb_power_warning_logged=False, pairing_exit_pending=False,
                    default_scaler_crop=None, _transfer_busy=lambda: False, target_validation_failures=[],
                    RemotePanel=MagicMock(), _enter_pairing_mode=self.pairing)
+        self.patch(pi.releases, current_tag=lambda repo: "v1",
+                   list_tags=lambda repo, **kwargs: (pi.releases.Release("v2", "2" * 40),))
         self.patch(pi.subprocess, run=MagicMock(return_value=MagicMock(returncode=0)))
         pi.camera.camera_properties = {"ScalerCropMaximum": (0, 0, *pi.FULL_RESOLUTION)}
         pi.camera.capture_metadata.return_value.get_result.return_value = {"ScalerCrop": (0, 0, *pi.FULL_RESOLUTION)}

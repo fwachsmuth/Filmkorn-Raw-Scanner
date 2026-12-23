@@ -31,7 +31,7 @@ class Maintenance(unittest.TestCase):
         self.run.return_value = MagicMock(stdout="tmpfs /\n", returncode=0)
         self.clock = stack.enter_context(patch.object(scanner.time, "monotonic", return_value=1.0))
         self.launch = stack.enter_context(patch.object(scanner.subprocess, "Popen"))
-        self.release = scanner.Release("v1.1.0", "1" * 40)
+        self.release = scanner.releases.Release("v1.1.0", "1" * 40)
         self.screen = MagicMock()
         stack.enter_context(patch.multiple(
             scanner, create=True, state=MagicMock(scanning=False, draining=False), logs_in_progress=False,
@@ -170,8 +170,8 @@ class Maintenance(unittest.TestCase):
         self.assertFalse(scanner.update_in_progress)
 
     def visit(self, new):
-        with patch.object(scanner, "_list_tags", side_effect=[(self.release,), new]), \
-                patch.object(scanner, "_get_current_tag", return_value=None), \
+        with patch.object(scanner.releases, "list_tags", side_effect=[(self.release,), new]), \
+                patch.object(scanner.releases, "current_tag", return_value=None), \
                 patch.object(scanner.threading, "Thread") as thread, \
                 patch.object(scanner, "_show_update_selection"):
             scanner._enter_update_mode()
@@ -182,7 +182,7 @@ class Maintenance(unittest.TestCase):
             self.assertTrue(scanner.update_confirmation_mode)
 
     def test_confirmation_keeps_revision_and_single_warning_deadline(self):
-        self.visit((self.release, scanner.Release("v1.2.0", "2" * 40)))
+        self.visit((self.release, scanner.releases.Release("v1.2.0", "2" * 40)))
         scanner._poll_update()
         with patch.object(scanner.overlays, "menu") as menu, \
                 patch.multiple(scanner, preview_started=True, _apply_overlay_if_ready=MagicMock(),
@@ -203,7 +203,7 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(self.launch.call_args.args[0][-2:], list(self.release))
 
     def test_removed_changed_or_unavailable_tag_requires_another_choice(self):
-        for result in ((), (scanner.Release(self.release.tag, "3" * 40),), OSError()):
+        for result in ((), (scanner.releases.Release(self.release.tag, "3" * 40),), OSError()):
             with self.subTest(result=result), patch.object(scanner, "_show_update_selection"):
                 self.visit(result)
                 scanner._poll_update()

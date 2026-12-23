@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 from time import sleep
-from typing import NamedTuple, Optional
+from typing import Optional
 import argparse
 import enum
 import errno
@@ -43,6 +43,7 @@ import monitor
 from remote_panel import RemotePanel, wifi_setup_overlay
 import ethernet
 import scanner_identity
+import scanner_releases as releases
 import scanner_overlays as overlays
 import scan_transfer
 from roll_receiver import usb_volume
@@ -124,15 +125,6 @@ last_usb_speed_check = 0.0
 power_warning_active = False
 usb3_warning_active = False
 dmesg_since = None
-
-# OTA updates: only consider tags that start with this prefix (e.g. "v" for v0.9.2). Use "" to allow any semver tag.
-OTA_TAG_PREFIX = "v"
-
-
-class Release(NamedTuple):
-    tag: str
-    revision: str
-
 
 update_mode = False
 update_tags = ()
@@ -882,71 +874,6 @@ def show_update_screen(lines, footer_left=None, footer_right=None, button_labels
     overlay_ready = True
     _apply_overlay_if_ready()
 
-def _git(*args, timeout=None):
-    logging.info("update: git %s", " ".join(args))
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo_root,
-        timeout=timeout,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-def _get_version_label() -> Optional[str]:
-    result = _git("describe", "--tags", "--exact-match")
-    if result.returncode == 0:
-        return result.stdout.strip() or None
-    sha_result = _git("rev-parse", "--short", "HEAD")
-    if sha_result.returncode != 0:
-        logging.info("version: git rev-parse failed: %s", sha_result.stderr.strip())
-        return None
-    return sha_result.stdout.strip() or None
-
-def _has_dev_keys() -> bool:
-    """Return True if ~/.ssh/id_filmkorn-scanner-dev_ed25519* keys are present."""
-    ssh_dir = os.path.expanduser("~/.ssh")
-    try:
-        return any(
-            f.startswith("id_filmkorn-scanner-dev_ed25519")
-            for f in os.listdir(ssh_dir)
-        )
-    except OSError:
-        return False
-
-
-def _list_tags(*, remote=False):
-    # Read the refs without changing the working scanner's tags or its origin.
-    dev = _has_dev_keys()
-    if remote:
-        url = _git("remote", "get-url", "origin").stdout.strip()
-        if url.startswith("git@github.com:") and not dev:
-            url = "https://github.com/" + url.split(":", 1)[1]
-        result = _git("ls-remote", "--sort=v:refname", "--tags", "--", url, timeout=30)
-    else:
-        result = _git("tag", "--list", "--sort=v:refname",
-                      "--format=%(objectname) %(refname)%0a%(*objectname) %(refname)^{}")
-    if result.returncode:
-        raise OSError(result.stderr.strip())
-    refs = {}
-    for line in result.stdout.splitlines():
-        # Prefer the peeled commit of an annotated tag.
-        match = re.fullmatch(r"([0-9a-f]{40})\s+refs/tags/(v?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9._-]+)?)(\^\{\})?", line)
-        if match:
-            revision, tag, peeled = match.groups()
-            if (tag.startswith(OTA_TAG_PREFIX) or dev) and (peeled or tag not in refs):
-                refs[tag] = revision
-    return tuple(Release(tag, sha) for tag, sha in refs.items())
-
-
-def _get_current_tag() -> Optional[str]:
-    result = _git("describe", "--tags", "--exact-match")
-    if result.returncode != 0:
-        logging.info("update: no exact tag for current commit")
-        return None
-    logging.info("update: current tag is %s", result.stdout.strip())
-    return result.stdout.strip() or None
-
 def _show_update_selection():
     global current_screen, pending_overlay, overlay_ready, update_confirmation_mode, update_confirmation_selected, update_scroll_offset, preview_started
     if update_confirmation_mode and update_choice:
@@ -1027,8 +954,8 @@ def _enter_update_mode():
     update_current_tag = None
     update_tags = ()
     try:
-        update_tags = _list_tags()
-        update_current_tag = _get_current_tag()
+        update_tags = releases.list_tags(repo_root)
+        update_current_tag = releases.current_tag(repo_root)
     except OSError:
         logging.exception("Cannot read local releases")
     update_selected = max(0, len(update_tags) - 1)
@@ -1039,7 +966,7 @@ def _enter_update_mode():
 
     def refresh():
         try:
-            mailbox.append(_list_tags(remote=True))
+            mailbox.append(releases.list_tags(repo_root, remote=True))
         except (OSError, subprocess.SubprocessError):
             logging.exception("Cannot refresh releases")
             mailbox.append(None)
@@ -4579,7 +4506,7 @@ def setup():
     start_time = datetime.now()
     dmesg_since = start_time.strftime('%Y-%m-%d %H:%M:%S')
     logging.info("Scanner started at %s", start_time.strftime('%Y-%m-%d %H:%M:%S'))
-    current_version_label = _get_version_label()
+    current_version_label = releases.version_label(repo_root)
     if current_version_label:
         logging.info("Version: %s", current_version_label)
 
