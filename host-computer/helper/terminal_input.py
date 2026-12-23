@@ -3,6 +3,7 @@
 import os
 import re
 import select
+import shutil
 import sys
 import termios
 import tty
@@ -45,7 +46,16 @@ def number(prompt, *, rows=None):
             if code and len(value) > 3:
                 shown = value[:3] + " " + value[3:]
             elif moved:
-                shown += "  " + rows[int(value) - 1][-6:].upper()
+                title = rows[int(value) - 1]
+                # Keep the ID visible and the editable prompt on one line.
+                columns = shutil.get_terminal_size().columns or 80
+                room = columns - len(prompt) - len(value) - 3
+                if len(title) > room:
+                    identifier = title.rsplit(" ", 1)[-1]
+                    keep = room - len(identifier) - 2
+                    title = title[:keep] + "… " + identifier if keep > 0 else identifier
+                if room >= len(title):
+                    shown += "  " + title
             print("\r\033[2K" + prompt + shown, end="", flush=True)
             key = _key(fd)
             if key in (b"\r", b"\n"):

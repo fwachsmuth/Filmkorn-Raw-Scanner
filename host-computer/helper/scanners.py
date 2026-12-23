@@ -168,12 +168,14 @@ def folder(reg, identifier, label, supplied=None):
 def describe(reg, endpoints, *, detailed=False):
     devices = {device.id: device for device in endpoints if device.id}
     identifiers = list(reg.records) + [unit for unit in devices if unit not in reg.records]
+    titles = []
     for index, unit in enumerate(identifiers, 1):
         record = reg.records.get(unit)
         device = devices.get(unit)
         collision = sum(other.endswith(unit[-6:]) for other in identifiers) > 1
         name = record["label"] if record else None
         title = scanner_name(unit, name, show_id=True, full_id=collision)
+        titles.append(title)
         state = "Offline"
         if device:
             state = ("Connected" if record else
@@ -192,7 +194,7 @@ def describe(reg, endpoints, *, detailed=False):
         print("\nAn older scanner is connected. Update it to 1.3 to manage it here.")
     if not identifiers:
         print("No 1.3 scanners found. Check Ethernet and wake the scanner.")
-    return identifiers, devices
+    return identifiers, devices, titles
 
 
 def choose(reg, endpoints, args):
@@ -201,7 +203,7 @@ def choose(reg, endpoints, args):
         devices = {d.id: d for d in endpoints if d.id}
         identifiers = list(dict.fromkeys([*reg.records, *devices]))
     else:
-        identifiers, devices = describe(reg, endpoints, detailed=args.action == "list")
+        identifiers, devices, titles = describe(reg, endpoints, detailed=args.action == "list")
     if args.action == "list":
         return None, None
     if args.id:
@@ -213,7 +215,7 @@ def choose(reg, endpoints, args):
         unit = identifiers[0]
     else:
         print()
-        answer = number("  Scanner number or ↑↓, [R]efresh, [Q]uit   ", rows=identifiers).strip().lower()
+        answer = number("  Scanner number or ↑↓, [R]efresh, [Q]uit   ", rows=titles).strip().lower()
         if answer == "r":
             return "refresh", None
         if answer in ("", "q"):

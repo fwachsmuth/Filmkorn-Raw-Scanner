@@ -205,7 +205,7 @@ class Codes(unittest.TestCase):
         source = """
 from terminal_input import number
 from scanner_connection import _read_code
-rows = ['000001', '000002']
+rows = ['16 mm   ·   000001', 'Unnamed Scanner 000002']
 assert number('choose ', rows=rows)=='2'
 assert number('again ', rows=rows)=='2'
 assert _read_code()=='001234'
@@ -223,9 +223,12 @@ print('finished')
             try:
                 until(b"choose ")
                 os.write(master, b"\x1b[B\x1b[A2\r")
-                self.assertNotIn(b"^[[", until(b"again "))
+                output = until(b"again ")
+                self.assertNotIn(b"^[[", output)
+                self.assertIn(b"2  Unnamed Scanner 000002", output)
+                self.assertIn(b"1  16 mm", output)
                 os.write(master, b"\x1bOB\r")
-                until(b"6 digits")
+                self.assertIn(b"2  Unnamed Scanner 000002", until(b"6 digits"))
                 os.write(master, b"001 235\x7f4")
                 until(b"001 234")
                 os.write(master, b"\r")
@@ -239,6 +242,19 @@ print('finished')
             finally:
                 if child.poll() is None:
                     child.kill()
+
+    def test_arrow_choices_match_list_including_duplicate_short_ids(self):
+        reg = scanners.Registry()
+        reg.records = {UNIT: dict(label="16 mm", pending=False)}
+        other = "20000000abcd1234"
+        device = Endpoint(other, alias(other), DEVICE.address, DEVICE.port, available=True)
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(scanners, "number", return_value="2") as prompt:
+            self.assertEqual(scanners.choose(reg, [device], MagicMock(id=None, action="manage")), (other, device))
+        titles = prompt.call_args.kwargs["rows"]
+        self.assertEqual(titles, ["16 mm   ·   " + UNIT.upper(), "Unnamed Scanner " + other.upper()])
+        for title in titles:
+            self.assertIn(title, output.getvalue())
 
     def test_automatic_display_and_unnamed_scanners(self):
         reg = scanners.Registry()
