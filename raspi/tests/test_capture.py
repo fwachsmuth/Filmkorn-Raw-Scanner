@@ -724,6 +724,33 @@ class Capture(unittest.TestCase):
             self.assertEqual(scanner.sleep.call_args_list, [call(t) for t in (.01, .02, .04, .08)])
             scanner.sleep.reset_mock()
 
+    def test_stop_wins_at_scan_watchdog_deadline(self):
+        cmd = scanner.Command
+        with patch.object(scanner.state, "set_raws_path"), patch.object(scanner.time, "monotonic") as clock:
+            clock.return_value = 100
+            self.send(cmd.START_SCAN, 1)
+            self.assertTrue(scanner.state.scanning)
+            clock.return_value = 115
+            self.send(cmd.STOP_SCAN, 1)
+        self.assertFalse(scanner.state.scanning)
+        scanner._end_transport.assert_called_once_with(cmd.ACK_STOP, self.token)
+
+    def test_missing_polls_do_not_extend_the_scan_watchdog(self):
+        cmd = scanner.Command
+        with patch.object(scanner.state, "set_raws_path"), patch.object(scanner.time, "monotonic") as clock:
+            clock.return_value = 100
+            self.send(cmd.START_SCAN, 1)
+            with patch.object(scanner, "ask_arduino", return_value=None):
+                clock.return_value = 114.999
+                scanner.loop()
+                self.assertTrue(scanner.state.scanning)
+                clock.return_value = 115
+                with self.assertLogs(level="ERROR"):
+                    scanner.loop()
+        self.assertFalse(scanner.state.scanning)
+        scanner._end_transport.assert_called_once_with(cmd.ABORT_SCAN, self.token)
+        scanner.show_screen.assert_called_with("transport-error")
+
     def test_watchdog_and_remote_stop_during_retry(self):
         cmd = scanner.Command
         self.send(cmd.SET_INITVALUES, 450)
