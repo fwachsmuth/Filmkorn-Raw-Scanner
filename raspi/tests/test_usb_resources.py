@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import scanner
 import usb_resources as usb
 
 
@@ -23,9 +24,6 @@ class Resources(unittest.TestCase):
         self.msi = self.drive / usb.WINDOWS / "Filmkorn Decoder Installer.msi"
 
     def test_wait_for_drive_and_switch_back(self):
-        hardware = ("RPi", "RPi.GPIO", "smbus2", "picamera2", "libcamera")
-        with patch.dict(sys.modules, {name: MagicMock() for name in hardware}):
-            import scanner
         mounted = False
 
         refresh = MagicMock()

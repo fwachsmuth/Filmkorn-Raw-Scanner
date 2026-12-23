@@ -29,8 +29,8 @@ class ServiceCycle(unittest.TestCase):
                             _ack_panel=events.ack, _poll_update=events.update,
                             _send_remote_button=events.remote, _check_usb_power_warning=events.power,
                             _check_usb3_speed_warning=events.speed, _select_resolution=events.resolution,
-                            _start_shutdown_timer=events.shutdown), \
-                patch.object(pi.GPIO, "input", events.switch), patch.object(pi.time, "sleep", events.pause):
+                            GPIO=MagicMock(input=events.switch), _start_shutdown_timer=events.shutdown), \
+                patch.object(pi.time, "sleep", events.pause):
             panel = [call.overlay(), call.controller(), call.ack()]
             checks = [call.remote(), call.power(), call.speed()]
             resolution = [call.switch(17), call.resolution(1)]

@@ -27,12 +27,8 @@ import threading
 from collections import deque
 import json
 import re
-import RPi.GPIO as GPIO
 import logging
 
-from smbus2 import SMBus
-from picamera2 import Picamera2, Preview
-from libcamera import Transform, controls
 from datetime import datetime
 from raw_histogram import (CAMERA_BUFFERS, FULL_RESOLUTION, HALF_RESOLUTION, ExposureCalibration,
                            RawPreview, settled_exposure)
@@ -264,7 +260,6 @@ def _claim_instance():
     _instance.truncate(0)
     _instance.write(str(os.getpid()))
     _instance.flush()
-    signal.signal(signal.SIGTERM, _request_shutdown)
 
 
 class FlatCapture:
@@ -2743,7 +2738,7 @@ def _preview_frame(request):
     try:
         if preview.metering or check_flat:
             scan_dng.check_raw_config(request.config, _raw_size())
-        reading = preview.draw(request, show_histogram=not state.scanning,
+        reading = preview.draw(request, MappedArray, show_histogram=not state.scanning,
                                adjust_wb=awb_stored_idx == AWB_ON, check_flat=check_flat)
     except Exception:
         # A preview failure must never stop the camera request loop.
@@ -4079,8 +4074,19 @@ def _apply_preferences():
 
 
 def setup():
-    global arduino, state, camera, preview_size, overlay_ready, overlay_supported, overlay_retry_count, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
+    global arduino, state, camera, preview_size, overlay_ready, overlay_supported, overlay_retry_count
+    global current_resolution_switch, last_resolution_label, last_sleep_button_state
+    global last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
+    global GPIO, SMBus, MappedArray, Preview, Transform, controls
     _claim_instance()
+
+    import RPi.GPIO as GPIO
+    from smbus2 import SMBus
+    from picamera2 import MappedArray, Picamera2, Preview
+    from libcamera import Transform, controls
+
+    # During driver imports SIGTERM must still terminate before hardware startup.
+    signal.signal(signal.SIGTERM, _request_shutdown)
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
     
     atexit.register(cleanup_terminal)

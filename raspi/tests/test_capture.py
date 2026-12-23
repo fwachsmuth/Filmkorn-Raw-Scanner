@@ -1,6 +1,8 @@
 """Run without a camera using python3 -m unittest discover -s raspi/tests."""
 
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 import fcntl
 import json
 import struct
@@ -16,11 +18,17 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "raspi"))
 sys.path.insert(0, str(ROOT / "host-computer/dng-tool/tests"))
 from check_dng_normalize import fixture
+import raw_histogram
+import scanner
 
-hardware = ("RPi", "RPi.GPIO", "smbus2", "picamera2", "libcamera")
-with patch.dict(sys.modules, {name: MagicMock() for name in hardware}):
-    import scanner
-    import raw_histogram
+
+def mapped_arrays(raw, main):
+    buffers = {("raw", False): raw.view("u1"), ("main", True): main}
+
+    def mapped(request, name, *, write=True):
+        return nullcontext(SimpleNamespace(array=buffers[name, write]))
+
+    return mapped
 
 
 read_status = scanner._read_transport_status
@@ -78,6 +86,7 @@ class Capture(unittest.TestCase):
         queue.mkdir()
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
+            controls=MagicMock(), Transform=MagicMock(), Preview=MagicMock(),
             arduino=MagicMock(), arduino_i2c_address=42,
             current_resolution_switch=1, GPIO=self.gpio, last_resolution_label="2K Raw",
             camera_running=True, shutter_speed=None, display=scanner.monitor.Monitor(),
@@ -121,13 +130,8 @@ class Capture(unittest.TestCase):
         main = np.zeros((480, 640, 4), dtype="u1")
         self.gate_display = main
 
-        def mapped(_, name, **kwargs):
-            mapping = MagicMock()
-            mapping.__enter__.return_value.array = raw.view("u1") if name == "raw" else main
-            return mapping
-
         scanner.raw_preview.refresh_at = 0
-        with patch.object(raw_histogram, "MappedArray", mapped):
+        with patch.object(scanner, "MappedArray", mapped_arrays(raw, main), create=True):
             scanner._preview_frame(request)
         return request
 
@@ -2104,13 +2108,8 @@ class Capture(unittest.TestCase):
         original, _ = fixture()
         request.save_dng.side_effect = lambda out, name: out.write(original)
 
-        def mapped(_, name, **kwargs):
-            mapping = MagicMock()
-            mapping.__enter__.return_value.array = raw.view("u1") if name == "raw" else main
-            return mapping
-
         results = []
-        with patch.object(raw_histogram, "MappedArray", mapped):
+        with patch.object(scanner, "MappedArray", mapped_arrays(raw, main), create=True):
             for mode, expected in ((scanner.AWB_ON, [188, 188, 188]), (scanner.AWB_OFF, [137, 188, 99])):
                 scanner.awb_stored_idx = mode
                 scanner.state.scanning = False
@@ -2147,12 +2146,7 @@ class Capture(unittest.TestCase):
         raw = np.tile(np.array([[256, 4095], [256, 4095]], dtype="<u2"), (8, 8))
         main = np.zeros((480, 648, 4), dtype="u1")
 
-        def mapped(_, name, **kwargs):
-            mapping = MagicMock()
-            mapping.__enter__.return_value.array = raw.view("u1") if name == "raw" else main
-            return mapping
-
-        with patch.object(raw_histogram, "MappedArray", mapped):
+        with patch.object(scanner, "MappedArray", mapped_arrays(raw, main), create=True):
             scanner._preview_frame(request)
             self.assertIsNotNone(scanner.raw_preview.image)
             expected = main[0, 0, :3].copy()
@@ -2499,13 +2493,7 @@ class Histogram(unittest.TestCase):
         raw = np.full((16, 32), 15, dtype="u1")
         main = np.zeros((480, 640, 4), dtype="u1")
 
-        def mapped(_, name, **kwargs):
-            mapping = MagicMock()
-            mapping.__enter__.return_value.array = raw if name == "raw" else main
-            return mapping
-
-        with patch.object(raw_histogram, "MappedArray", mapped):
-            raw_histogram.RawPreview(12500).draw(request, show_histogram=True)
+        raw_histogram.RawPreview(12500).draw(request, mapped_arrays(raw, main), show_histogram=True)
         self.assertTrue(main[:, :, :3].any())
         self.assertFalse(main[:, :, 3].any())
         self.assertTrue((raw == 15).all())

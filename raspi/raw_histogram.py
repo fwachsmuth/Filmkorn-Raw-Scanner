@@ -6,7 +6,6 @@ from functools import lru_cache
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from picamera2 import MappedArray
 
 BLACK_LEVEL = 256
 WHITE_LEVEL = 4095
@@ -316,16 +315,16 @@ class RawPreview:
             peak, clipped = exposure_peak(buffer, config)
             return exposure, peak, clipped or any(highlights), any(shadows)
 
-    def draw(self, request, *, show_histogram, adjust_wb=True, check_flat=False):
+    def draw(self, request, mapped_array, *, show_histogram, adjust_wb=True, check_flat=False):
         """Return the RAW reading for this empty-gate request once it settles."""
         flat = None
         meta = request.get_metadata() if adjust_wb or show_histogram else {}
         gains = _preview_gains(meta) if adjust_wb else (1.0, 1.0, 1.0)
-        with MappedArray(request, "raw", write=False) as raw:
+        with mapped_array(request, "raw", write=False) as raw:
             if show_histogram:
                 flat = self._refresh_histogram(request, raw.array, meta, check_flat=check_flat)
             # XBGR8888 is RGBX in memory. Only the HDMI stream gets the display.
-            with MappedArray(request, "main") as main:
+            with mapped_array(request, "main") as main:
                 width, height = request.config["main"]["size"]
                 rgb = main.array[:height, :width, :3]
                 _draw_rgb(raw.array, request.config["raw"], rgb, gains)

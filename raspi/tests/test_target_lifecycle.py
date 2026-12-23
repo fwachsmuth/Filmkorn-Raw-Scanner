@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
@@ -11,6 +12,18 @@ from test_capture import scanner as pi
 
 
 class Lifecycle(unittest.TestCase):
+    def test_driver_load_precedes_shutdown_handler_and_power_up(self):
+        drivers = {"RPi": MagicMock(), "RPi.GPIO": MagicMock(), "smbus2": MagicMock(), "picamera2": None}
+        with tempfile.TemporaryDirectory() as temp, patch.object(pi, "_instance", None), \
+                patch.object(pi, "PID_FILE_PATH", str(Path(temp) / "pid")), \
+                patch.object(pi.signal, "signal") as install, patch.object(pi, "clear_tty1") as tty, \
+                patch.multiple(pi, create=True, GPIO=None, SMBus=None), patch.dict(sys.modules, drivers):
+            with self.assertRaises(ImportError):
+                pi.setup()
+            with pi._instance:
+                install.assert_not_called()
+                tty.assert_not_called()
+
     def test_instance_lock_through_shutdown(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(pi, "_instance", None), \
                 patch.object(pi, "PID_FILE_PATH", str(Path(temp) / "pid")), \

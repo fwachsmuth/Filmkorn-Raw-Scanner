@@ -59,6 +59,7 @@ class Board:
 class Buttons(ControllerFixture):
     def setUp(self):
         self.patch(pi, create=True, arduino_i2c_address=42, arduino=None, camera=MagicMock(),
+                   controls=MagicMock(), Transform=MagicMock(), Preview=MagicMock(),
                    no_camera=False, state=pi.State(), display=pi.monitor.Monitor(), ssh_subprocess=None,
                    _check_pairing_file_mtimes=MagicMock(), GPIO=MagicMock(),
                    current_screen="insert-film", idle_since=None, sleep_mode=False,
