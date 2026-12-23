@@ -38,7 +38,7 @@ from raw_histogram import (CAMERA_BUFFERS, FULL_RESOLUTION, HALF_RESOLUTION, Exp
                            RawPreview, settled_exposure)
 from usb_resources import sync_host_resources, sync_usb_resources
 import controller_protocol as protocol
-from controller_protocol import Command, Page, PanelStatus, TransportStatus, crc8 as _crc8
+from controller_protocol import Command, Page, PanelStatus, TransportStatus
 import monitor
 from remote_panel import RemotePanel, wifi_setup_overlay
 import ethernet
@@ -49,6 +49,8 @@ import scan_transfer
 from roll_receiver import usb_volume
 import storage_guard
 from pairing import manage
+from settings_backup import (AWB_FILE, BOARD_REV_FILE, FILMEND_FILE, LOCALE_FILE, MOTOR_CALIB_FILE,
+                             PAIRING_FILES, TARGET_FILE, WIFI_NETWORKS_FILE, SettingsBackup, valid_motor_calib)
 import dng_packing
 import scan_dng
 from scan_dng import SENSOR_BIT_DEPTH
@@ -151,7 +153,6 @@ unpair_confirmation_selected = 0  # 0 = No, 1 = Yes
 AWB_ON, AWB_OFF = 0, 1
 awb_stored_idx = AWB_ON
 AWB_OPTIONS = ("awb.on", "awb.off")
-AWB_FILE = os.path.join(os.path.dirname(__file__), ".awb_mode")
 menu_mode = False
 menu_selected = 0
 menu_scroll_offset = 0
@@ -169,7 +170,6 @@ TARGET_OPTIONS = [
     ("Host Computer", 0),  # storage_location = 0
     ("GPIO5", 2),          # storage_location = read from GPIO5
 ]
-TARGET_FILE = os.path.join(os.path.dirname(__file__), ".scan_target_mode")
 # WiFi setup mode
 wifi_mode = False
 wifi_selected = 0
@@ -178,7 +178,6 @@ wifi_portal_process = None
 wifi_pending_setup = None
 wifi_result_until = None
 wifi_result_success = False
-WIFI_NETWORKS_FILE = os.path.join(os.path.dirname(__file__), ".wifi_networks")
 BASE_MENU_ITEMS = [
     "menu.item.language",
     "menu.item.calibrate-motor",
@@ -202,8 +201,6 @@ LOCALE_OPTIONS = [
     ("fr", "Français"),
 ]
 LOCALES_DIR = os.path.join(os.path.dirname(__file__), "locales")
-LOCALE_FILE = os.path.join(os.path.dirname(__file__), ".locale")
-MOTOR_CALIB_FILE = os.path.join(os.path.dirname(__file__), ".motor_calibration")
 MOTOR_CALIB_DEFAULT = 100  # default motorMinDuty when no calibration is stored
 # Film-end sensor mode
 filmend_stored_idx = 0  # Default to Normal
@@ -212,9 +209,7 @@ FILMEND_OPTIONS = [
     ("filmend.option.inverted", 1),  # LOW=film present, HIGH=no film
     ("filmend.option.none",     2),  # skip all checks, film always present
 ]
-FILMEND_FILE = os.path.join(os.path.dirname(__file__), ".filmend_mode")
 FILMEND_DEFAULT_IDX = 0
-BOARD_REV_FILE = os.path.join(os.path.dirname(__file__), ".board_revision")
 current_locale = "en"
 _translations: dict = {}
 
@@ -223,61 +218,11 @@ mcu_flash_in_progress = False
 MCU_FLASH_SCRIPT = os.path.join(repo_root, "scan-controller", "bootstrap", "flash-atmega328.sh")
 MCU_HEX_HASH_FILE = os.path.join(os.path.dirname(__file__), ".mcu_hex_hash")
 
-# EEPROM dotfile backup layout (ATmega328P, 1024 bytes total)
-# Addr 0-4: unused (reserved — formerly motorMinDuty/magic; kept empty for layout compatibility)
-# Addr 5+: backup region: [magic:1][len_lsb:1][len_msb:1][TLV entries...]
-#   TLV entry: [file_id:1][len_hi:1][len_lo:1][data:N]
-# Wipe = set magic byte at addr 5 to 0x00
-EEPROM_BACKUP_MAGIC = 0xC7
-EEPROM_BACKUP_SIZE = 1024 - 5
-EEPROM_CHUNK_SIZE = 28
-EEPROM_ATTEMPTS = 3
-EEPROM_BUSY = 0xF0
-_eeprom_tag = 0xEF
-_eeprom_restore_pending = True
+arduino_i2c_address = 42
+settings_backup = SettingsBackup(arduino_i2c_address)
 
-# Backup ID 0 belonged to the retired capture delay setting.
-EEPROM_FILE_HOST_PATH        = 1
-EEPROM_FILE_USER_AND_HOST    = 2
-EEPROM_FILE_SCAN_DESTINATION = 3
-EEPROM_FILE_WIFI_NETWORKS    = 4
-EEPROM_FILE_AWB_MODE         = 5
-EEPROM_FILE_SCAN_TARGET_MODE = 6
-EEPROM_FILE_LOCALE           = 7
-EEPROM_FILE_MOTOR_CALIB      = 8
-EEPROM_FILE_FILMEND_MODE     = 9
-EEPROM_FILE_BOARD_REV        = 10
-
-# Each entry: (file_id, absolute_path_or_relative_name)
-# Relative names are resolved with os.path.join(os.path.dirname(__file__), name)
-def _eeprom_dotfile_path(name_or_abs: str) -> str:
-    """Return absolute path for a dotfile name or pass through if already absolute."""
-    if os.path.isabs(name_or_abs):
-        return name_or_abs
-    return os.path.join(os.path.dirname(__file__), name_or_abs)
-
-# Maps file_id → absolute path
-EEPROM_BACKUP_FILES: "list[tuple[int, str]]" = [
-    (EEPROM_FILE_HOST_PATH,        _eeprom_dotfile_path(".host_path")),
-    (EEPROM_FILE_USER_AND_HOST,    _eeprom_dotfile_path(".user_and_host")),
-    (EEPROM_FILE_SCAN_DESTINATION, _eeprom_dotfile_path(".scan_destination")),
-    (EEPROM_FILE_WIFI_NETWORKS,    WIFI_NETWORKS_FILE),
-    (EEPROM_FILE_AWB_MODE,         AWB_FILE),
-    (EEPROM_FILE_SCAN_TARGET_MODE, TARGET_FILE),
-    (EEPROM_FILE_LOCALE,           LOCALE_FILE),
-    (EEPROM_FILE_MOTOR_CALIB,      MOTOR_CALIB_FILE),
-    (EEPROM_FILE_FILMEND_MODE,     FILMEND_FILE),
-    (EEPROM_FILE_BOARD_REV,        BOARD_REV_FILE),
-]
-
-# Pairing files are written externally (host-side SSH scripts); watch their mtimes
-# in the main loop and trigger EEPROM backup when any of them changes.
-EEPROM_PAIRING_FILES = [
-    _eeprom_dotfile_path(".host_path"),
-    _eeprom_dotfile_path(".user_and_host"),
-    _eeprom_dotfile_path(".scan_destination"),
-]
-EEPROM_WATCH_FILES = [*EEPROM_PAIRING_FILES, WIFI_NETWORKS_FILE]
+# Pairing scripts and the WiFi portal can change these files outside the scanner.
+EEPROM_WATCH_FILES = [*PAIRING_FILES, WIFI_NETWORKS_FILE]
 EEPROM_PAIRING_MTIME_INTERVAL = 3.0  # seconds between mtime checks
 _eeprom_pairing_mtimes: "dict[str, float]" = {}
 _eeprom_last_mtime_check: float = 0.0
@@ -683,20 +628,13 @@ def _save_locale_setting(code):
     return _save_preference(LOCALE_FILE, code)
 
 
-def _valid_motor_calib(data: bytes) -> bool:
-    try:
-        return 0 <= int(data) < 255
-    except ValueError:
-        return False
-
-
 def _load_motor_calib() -> int:
     """Return the persisted motorMinDuty value, falling back to MOTOR_CALIB_DEFAULT."""
     if os.path.exists(MOTOR_CALIB_FILE):
         try:
             with open(MOTOR_CALIB_FILE, "rb") as f:
                 data = f.read()
-                if _valid_motor_calib(data):
+                if valid_motor_calib(data):
                     return int(data)
         except (IOError, ValueError):
             pass
@@ -1829,13 +1767,7 @@ def _reset_settings():
         else:
             marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             manage._write(marker, identifier)
-        if not _eeprom_wipe():
-            raise ValueError("Could not verify the EEPROM wipe")
-        # Clear old names and paths too, even if the previous image was longer.
-        blank = bytes(EEPROM_BACKUP_SIZE)
-        if (not _eeprom_write_bytes(1, blank[1:]) or
-                _eeprom_read_bytes(0, len(blank)) != blank):
-            raise ValueError("Could not clear the controller backup")
+        settings_backup.clear(arduino)
         monitor.change_control(display, False, factory_reset=True)
         manage.factory_reset()
         subprocess.run(["sudo", "-n", "/usr/bin/python3", str(Path(__file__).parent /
@@ -1844,7 +1776,7 @@ def _reset_settings():
                        WIFI_NETWORKS_FILE, MOTOR_CALIB_FILE, FILMEND_FILE, BOARD_REV_FILE, LOCALE_FILE)
         for path in preferences:
             Path(path).unlink(missing_ok=True)
-        if any(os.path.lexists(path) for path in (*preferences, *EEPROM_PAIRING_FILES)):
+        if any(os.path.lexists(path) for path in (*preferences, *PAIRING_FILES)):
             raise OSError("Some scanner settings remain on disk")
         # Disarm and check both defaults. Only a fresh startup may arm the controller.
         token = secrets.randbelow(0xffffffff) + 1
@@ -3152,7 +3084,7 @@ def _configure_controller():
 
 
 def ask_arduino() -> Optional["list[int]"]:
-    global arduino, arduino_i2c_address
+    global arduino
     # Check if arduino is initialized
     if 'arduino' not in globals() or arduino is None:
         return None
@@ -3189,94 +3121,15 @@ def ask_arduino() -> Optional["list[int]"]:
     return None
 
 
-# ---------------------------------------------------------------------------
-# EEPROM dotfile backup helpers
-# ---------------------------------------------------------------------------
-
-def _eeprom_read_chunk(offset: int, length: int) -> bytes:
-    global _eeprom_tag
-    # Each new request gets a different marker, including retries at the same offset.
-    _eeprom_tag = 0xE0 | ((_eeprom_tag + 1) & 0x0F)
-    hi, lo, tag = offset >> 8, offset & 0xFF, _eeprom_tag
-    arduino.write_i2c_block_data(arduino_i2c_address, Command.EEPROM_READ_CHECKED.value,
-                                 [hi, lo, length, tag])
-    for _ in range(16):
-        time.sleep(0.010)
-        raw = bytes(arduino.read_i2c_block_data(arduino_i2c_address, Command.EEPROM_REPLY.value, length + 4))
-        if raw and raw[0] == EEPROM_BUSY:
-            continue
-        if len(raw) != length + 4 or raw[:3] != bytes([tag, hi, lo]):
-            raise OSError("unexpected EEPROM reply")
-        if _crc8(raw[:-1]) != raw[-1]:
-            raise OSError("EEPROM checksum mismatch")
-        return raw[3:-1]
-    raise OSError("EEPROM still busy")
-
-
-def _eeprom_chunk(offset: int, length: int, write: Optional[bytes] = None) -> Optional[bytes]:
-    """Read one chunk, optionally writing it first and checking every byte."""
-    address = [offset >> 8, offset & 0xFF]
-    wipe = offset == 0 and write == b"\x00"
-    operation = "wipe" if wipe else "write" if write is not None else "read"
-    for attempt in range(1, EEPROM_ATTEMPTS + 1):
-        try:
-            if write is not None:
-                if wipe:
-                    arduino.write_byte(arduino_i2c_address, Command.EEPROM_WIPE.value)
-                else:
-                    arduino.write_i2c_block_data(arduino_i2c_address, Command.EEPROM_WRITE_CHUNK.value,
-                                                 address + list(write) + [_crc8(address + list(write))])
-                # The controller processes writes in loop() after acknowledging I2C.
-                time.sleep(0.005 * length + 0.020)
-
-            raw = _eeprom_read_chunk(offset, length)
-            if write is not None and raw != write:
-                raise OSError("readback mismatch")
-            # Confirm a blank or wiped chip before allowing a new backup.
-            if offset == 0 and raw[0] in (0x00, 0xFF) and _eeprom_read_chunk(0, length) != raw:
-                raise OSError("inconsistent empty backup marker")
-            return raw
-        except OSError as exc:
-            log = logging.error if attempt == EEPROM_ATTEMPTS else logging.warning
-            log("EEPROM %s failed at offset %d (attempt %d/%d): %s",
-                operation, offset, attempt, EEPROM_ATTEMPTS, exc)
-            if attempt < EEPROM_ATTEMPTS:
-                # A failed transfer may still have queued a write on the controller.
-                time.sleep(0.150 * attempt)
-    return None
-
-
-def _eeprom_write_bytes(offset: int, data: bytes) -> bool:
-    if arduino is None or offset < 0 or offset + len(data) > EEPROM_BACKUP_SIZE:
-        return False
-    for i in range(0, len(data), EEPROM_CHUNK_SIZE):
-        chunk = data[i:i + EEPROM_CHUNK_SIZE]
-        if _eeprom_chunk(offset + i, len(chunk), write=chunk) is None:
-            return False
-    return True
-
-
-def _eeprom_read_bytes(offset: int, length: int) -> Optional[bytes]:
-    if arduino is None or offset < 0 or length < 0 or offset + length > EEPROM_BACKUP_SIZE:
-        return None
-    result = bytearray()
-    for i in range(0, length, EEPROM_CHUNK_SIZE):
-        chunk = _eeprom_chunk(offset + i, min(EEPROM_CHUNK_SIZE, length - i))
-        if chunk is None:
-            return None
-        result.extend(chunk)
-    return bytes(result)
-
-
 _backup_incomplete = False
 _backup_retry_at = 0.0
 
 
 def _eeprom_backup_all():
     global _backup_incomplete, _backup_retry_at
-    restoring = _eeprom_restore_pending
-    result = _backup_settings()
-    if (restoring and not _eeprom_restore_pending and globals().get("state")
+    restoring = settings_backup.restore_pending
+    result = settings_backup.sync(arduino)
+    if (restoring and not settings_backup.restore_pending and globals().get("state")
             and state.preferences_loaded):
         _apply_preferences()
         state.needs_setup = True
@@ -3287,166 +3140,6 @@ def _eeprom_backup_all():
     # Retrying cannot make a smaller EEPROM hold more network history.
     _backup_retry_at = time.monotonic() + 60 if result is None else 0
     return not _backup_incomplete
-
-
-def _backup_settings() -> Optional[bool]:
-    """Return True for a full backup, False for a capacity limit, None on I/O failure."""
-    global _eeprom_restore_pending
-    if arduino is None:
-        return
-    previous = None
-    if _eeprom_restore_pending:
-        # A board revision or menu change can trigger another backup after a failed startup read.
-        previous = _eeprom_restore_all()
-        if previous is None:
-            logging.error("Skipping EEPROM backup because restore failed")
-            return
-        _eeprom_restore_pending = False
-
-    try:
-        records = {}
-        for file_id, file_path in EEPROM_BACKUP_FILES:
-            try:
-                data = Path(file_path).read_bytes()
-            except FileNotFoundError:
-                continue
-            if file_id != EEPROM_FILE_MOTOR_CALIB or _valid_motor_calib(data):
-                records[file_id] = data
-        # Keep legacy images byte-for-byte when everything fits. Hardware
-        # settings take precedence over names and remembered destinations.
-        def size():
-            return 3 + sum(3 + len(value) for value in records.values())
-        if size() > EEPROM_BACKUP_SIZE and records.get(EEPROM_FILE_HOST_PATH) == records.get(EEPROM_FILE_SCAN_DESTINATION):
-            records.pop(EEPROM_FILE_HOST_PATH, None)
-        complete = True
-        for group in ((EEPROM_FILE_WIFI_NETWORKS,), (EEPROM_FILE_HOST_PATH,
-                      EEPROM_FILE_USER_AND_HOST, EEPROM_FILE_SCAN_DESTINATION)):
-            if size() <= EEPROM_BACKUP_SIZE:
-                break
-            for key in group:
-                if records.pop(key, None) is not None:
-                    logging.warning("No EEPROM space for network setting %d", key)
-                    complete = False
-        if size() > EEPROM_BACKUP_SIZE:
-            logging.error("EEPROM backup exceeds %d bytes", EEPROM_BACKUP_SIZE)
-            return False
-        payload = b"".join(struct.pack(">BH", key, len(data)) + data for key, data in records.items())
-        file_count = len(records)
-        total = len(payload)
-        image = bytes([EEPROM_BACKUP_MAGIC, total & 0xFF, total >> 8]) + payload
-        if image == previous:
-            logging.info("EEPROM backup matches all %d files", file_count)
-            return complete
-
-        # Until the length and all entries verify, restore must ignore this image.
-        if not _eeprom_write_bytes(0, b"\x00"):
-            return
-        if not _eeprom_write_bytes(1, image[1:]):
-            return
-        # A misdirected write could have damaged an earlier verified chunk.
-        if _eeprom_read_bytes(0, len(image)) != b"\0" + image[1:]:
-            logging.error("EEPROM contents changed before publication")
-            _eeprom_wipe()
-            return None
-        if not _eeprom_write_bytes(0, image[:1]) or _eeprom_read_bytes(0, len(image)) != image:
-            logging.error("Cannot verify published EEPROM contents")
-            _eeprom_wipe()
-            return None
-        logging.info("EEPROM backup verified (%d bytes, %d files)", len(image), file_count)
-        return complete
-    except Exception as exc:
-        logging.error("EEPROM backup failed: %s", exc)
-
-
-def _eeprom_read_image() -> Optional[tuple[bytes, dict]]:
-    """Read and validate the entire backup before restoring any files."""
-    header = _eeprom_read_bytes(0, 3)
-    if header is None:
-        return None
-    if header[0] in (0x00, 0xFF):
-        logging.info("EEPROM backup is empty")
-        return b"", {}
-    if header[0] != EEPROM_BACKUP_MAGIC:
-        logging.warning("Invalid EEPROM backup marker 0x%02x", header[0])
-        return None
-    total = header[1] | (header[2] << 8)
-    if total > EEPROM_BACKUP_SIZE - 3:
-        logging.warning("Invalid EEPROM payload length %d", total)
-        return None
-
-    payload = _eeprom_read_bytes(3, total)
-    if payload is None:
-        return None
-
-    entries = {}
-    pos = 0
-    while pos < total:
-        if pos + 3 > total:
-            logging.warning("Truncated EEPROM entry at offset %d", pos)
-            return None
-        file_id = payload[pos]
-        length = (payload[pos + 1] << 8) | payload[pos + 2]
-        pos += 3
-        if pos + length > total or file_id in entries:
-            logging.warning("Invalid EEPROM entry at offset %d", pos - 3)
-            return None
-        entries[file_id] = payload[pos:pos + length]
-        pos += length
-    return header + payload, entries
-
-
-def _eeprom_restore_all() -> Optional[bytes]:
-    """Return the restored image, empty bytes for a blank or wiped chip, or None on failure."""
-    if arduino is None:
-        return None
-    try:
-        result = _eeprom_read_image()
-        if result is None:
-            logging.warning("Retrying the complete EEPROM read")
-            time.sleep(0.150)
-            result = _eeprom_read_image()
-            if result is None:
-                return None
-        image, entries = result
-        if EEPROM_FILE_SCAN_DESTINATION in entries:
-            entries.setdefault(EEPROM_FILE_HOST_PATH, entries[EEPROM_FILE_SCAN_DESTINATION])
-        restored = 0
-        unpaired = any((manage.SSH / name).exists() for name in
-                       ("filmkorn_unpaired", manage.QUARANTINE, "filmkorn_reset"))
-        for file_id, file_path in EEPROM_BACKUP_FILES:
-            if unpaired and file_path in EEPROM_PAIRING_FILES:
-                continue
-            if file_id == EEPROM_FILE_MOTOR_CALIB:
-                # A previous release could store 255 on the card or in EEPROM.
-                if os.path.isfile(file_path):
-                    with open(file_path, "rb") as f:
-                        valid = _valid_motor_calib(f.read())
-                    if not valid:
-                        os.remove(file_path)
-                if not _valid_motor_calib(entries.get(file_id, b"")):
-                    continue
-            if file_id in entries and not os.path.isfile(file_path):
-                os.makedirs(os.path.dirname(file_path), exist_ok=True)
-                manage._write(Path(file_path), entries[file_id])
-                logging.info("EEPROM restore: wrote %s (%d bytes)", os.path.basename(file_path), len(entries[file_id]))
-                restored += 1
-
-        if restored:
-            logging.info("EEPROM restore: restored %d file(s) from EEPROM", restored)
-        else:
-            logging.info("EEPROM restore: nothing to restore")
-        return image
-    except Exception as exc:
-        logging.error("EEPROM restore failed: %s", exc)
-        return None
-
-
-def _eeprom_wipe() -> bool:
-    """Clear the backup marker and check that the controller stored zero."""
-    if not _eeprom_write_bytes(0, b"\x00"):
-        return False
-    logging.info("EEPROM backup: wiped")
-    return True
 
 
 def _request_shutdown(_signum=None, _frame=None):
@@ -4482,7 +4175,7 @@ def _apply_preferences():
 
 
 def setup():
-    global arduino, arduino_i2c_address, state, camera, preview_size, overlay_ready, overlay_supported, overlay_retry_count, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
+    global arduino, state, camera, preview_size, overlay_ready, overlay_supported, overlay_retry_count, current_resolution_switch, last_resolution_label, last_sleep_button_state, last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
     _claim_instance()
     os.chdir("/home/pi/Filmkorn-Raw-Scanner/raspi")
     
@@ -4539,7 +4232,6 @@ def setup():
     # Restore settings before choosing a storage route or building overlays.
     arduino = SMBus(1) # Indicates /dev/ic2-1 where the Arduino is connected
     sleep(1) # wait a bit here to avoid i2c IO Errors
-    arduino_i2c_address = 42 # This is the Arduino's i2c arduinoI2cAddress
 
     # The first EEPROM read needs checked replies, including on an upgrade.
     _ensure_controller_firmware()

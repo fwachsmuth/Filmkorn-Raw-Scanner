@@ -301,7 +301,7 @@ class Capture(unittest.TestCase):
             self.send(scanner.Command.SET_INITVALUES, 500)
             scanner.tell_arduino.assert_any_call(scanner.Command.TELL_BOARD_REV)
             panel = [147, 1, 23, 0, 0, 0, 1, 0, 0, 0, 0, 11, 255]
-            scanner.arduino.read_i2c_block_data.return_value = panel + [scanner._crc8(panel)]
+            scanner.arduino.read_i2c_block_data.return_value = panel + [scanner.protocol.crc8(panel)]
             self.send(scanner.Command.BOARD_REV, ord("F") + (140 << 8), 115)
             self.assertTrue(controls.ready)
             self.assertFalse(scanner._send_remote_button())
@@ -704,15 +704,15 @@ class Capture(unittest.TestCase):
         self.assertEqual(state.frame_sequence, 0)
         scanner.sleep.assert_not_called()
         token = [0x78, 0x56, 0x34, 0x12]
-        first = call(42, 141, token + [255, 255, scanner._crc8([141] + token + [255, 255])])
-        second = call(42, 141, token + [0, 0, scanner._crc8([141] + token + [0, 0])])
+        first = call(42, 141, token + [255, 255, scanner.protocol.crc8([141] + token + [255, 255])])
+        second = call(42, 141, token + [0, 0, scanner.protocol.crc8([141] + token + [0, 0])])
         self.assertEqual(write.call_args_list, [first, first, second, second])
 
     def test_poll_retries_damaged_scan_packets(self):
         scanner.state.scanning = True
         read = scanner.arduino.read_i2c_block_data
         for cmd in (5, 8, 9):
-            valid = [cmd, 7, 42, scanner._crc8([cmd, 7, 42]), cmd ^ 255]
+            valid = [cmd, 7, 42, scanner.protocol.crc8([cmd, 7, 42]), cmd ^ 255]
             read.side_effect = [OSError(5, "lost"), valid[:2], valid[:4] + [cmd],
                                 [cmd, 6, *valid[2:]], valid]
             with patch.object(scanner.errno, "EREMOTEIO", 121, create=True), self.assertLogs(level="WARNING"):
@@ -754,9 +754,9 @@ class Capture(unittest.TestCase):
         replies = []
         for flags, token, duty, mode in [(0, 0, 100, 0), (0, 23, 174, 1), (1, 23, 174, 1)]:
             data = list(struct.pack("<BBBBIHH", 142, flags, duty, mode, token, 0, 0))
-            replies.append(data + [scanner._crc8(data)])
+            replies.append(data + [scanner.protocol.crc8(data)])
         panel = [147, 1, 23, 0, 0, 0, 0, 0, 0, 0, 82, 11, 255]
-        replies.insert(2, panel + [scanner._crc8(panel)])
+        replies.insert(2, panel + [scanner.protocol.crc8(panel)])
         with patch.multiple(scanner, _read_transport_status=read_status, filmend_stored_idx=1,
                             _load_motor_calib=lambda: 174), \
                 patch.object(scanner.secrets, "randbelow", return_value=22), \
@@ -764,7 +764,7 @@ class Capture(unittest.TestCase):
             scanner.loop()
         self.assertFalse(scanner.state.needs_setup)
         packet = [143, 23, 0, 0, 0, 174, 1]
-        scanner.arduino.write_i2c_block_data.assert_any_call(42, 143, packet[1:] + [scanner._crc8(packet)])
+        scanner.arduino.write_i2c_block_data.assert_any_call(42, 143, packet[1:] + [scanner.protocol.crc8(packet)])
         scanner.tell_arduino.assert_called_with(scanner.Command.TELL_INITVALUES)
 
     def test_reset_stops_scan_and_bad_readback_never_arms(self):
@@ -801,7 +801,7 @@ class Capture(unittest.TestCase):
             write.side_effect = [OSError("dropped"), None]
             self.assertTrue(end_transport(scanner.Command.ABORT_SCAN, self.token))
         payload = list(struct.pack("<I", self.token))
-        self.assertEqual(write.call_args_list, [call(42, 145, payload + [scanner._crc8([145] + payload)])]*2)
+        self.assertEqual(write.call_args_list, [call(42, 145, payload + [scanner.protocol.crc8([145] + payload)])]*2)
 
     def test_idle_repairs_lost_knob_sample_and_start_checks_again(self):
         self.send(scanner.Command.SET_EXP, 500)
@@ -974,7 +974,7 @@ class Capture(unittest.TestCase):
 
     def test_corrupt_status_does_not_authorize_capture(self):
         data = list(struct.pack("<BBBBIHH", 142, 71, 100, 0, self.token, 1, 500))
-        data.append(scanner._crc8(data))
+        data.append(scanner.protocol.crc8(data))
         data[1] ^= 4
         scanner.arduino.read_i2c_block_data.return_value = data
         scanner.state.set_raws_path = MagicMock()
@@ -1305,7 +1305,7 @@ class Capture(unittest.TestCase):
         self.assertTrue(scanner.state.gate_empty)
         for flags, mode, damage in ((5, 0, 0), (129, 0, 0), (135, 0, 0), (133, 1, 0), (133, 0, 1)):
             data = list(struct.pack("<BBBBIHH", 142, flags, 100, mode, self.token, 1, 500))
-            data.append(scanner._crc8(data) ^ damage)
+            data.append(scanner.protocol.crc8(data) ^ damage)
             read.return_value = data
             with patch.object(scanner, "_read_transport_status", read_status), \
                     patch.object(scanner.logging, "error"):
@@ -2073,24 +2073,24 @@ class Capture(unittest.TestCase):
             self.camera.set_controls.assert_not_called()
 
     def test_preview_wb_eeprom_round_trip(self):
-        self.assertIn((5, str(ROOT / "raspi/.awb_mode")), scanner.EEPROM_BACKUP_FILES)
+        self.assertEqual(scanner.settings_backup.files[5], str(ROOT / "raspi/.awb_mode"))
         for value in (b"0", b"1", b"2", b"3"):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as root:
-                files = [(i, str(Path(root) / str(i))) for i in (4, 5, 6)]
+                files = {i: Path(root) / str(i) for i in (4, 5, 6)}
                 data = b"\x04\x00\x02ab\x05\x00\x01" + value + b"\x06\x00\x011"
                 image = bytes([0xc7, len(data), 0]) + data
-                with patch.multiple(scanner, create=True, arduino=MagicMock(),
-                                    EEPROM_BACKUP_FILES=files, AWB_FILE=files[1][1],
-                                    _eeprom_read_bytes=lambda offset, n: image[offset:offset+n],
-                                    _eeprom_restore_pending=True, _eeprom_write_bytes=MagicMock()):
+                backup = scanner.SettingsBackup(42, files)
+                with patch.multiple(scanner, settings_backup=backup, AWB_FILE=files[5]), \
+                        patch.object(backup, "_read_bytes", side_effect=[image[:3], data, b"\0" + image[1:], image]), \
+                        patch.object(backup, "_write_bytes") as write:
                     scanner._eeprom_backup_all()
-                    scanner._eeprom_write_bytes.assert_not_called()
+                    write.assert_not_called()
                     expected = scanner.AWB_OFF if value == b"3" else scanner.AWB_ON
                     self.assertEqual(scanner._load_awb_setting(), expected)
-                    with patch.object(scanner, "_eeprom_read_bytes", side_effect=[b"\0" + image[1:], image]):
-                        scanner._eeprom_backup_all()
-                    self.assertEqual(scanner._eeprom_write_bytes.call_args_list, [
-                        call(0, b"\x00"), call(1, image[1:]), call(0, image[:1]),
+                    scanner._eeprom_backup_all()
+                    self.assertEqual(write.call_args_list, [
+                        call(scanner.arduino, 0, b"\x00"), call(scanner.arduino, 1, image[1:]),
+                        call(scanner.arduino, 0, image[:1]),
                     ])
 
     def test_preview_wb_only_changes_display(self):
@@ -2191,7 +2191,7 @@ class Capture(unittest.TestCase):
         cmd = scanner.Command.MOTOR_CALIB_RESULT.value
         def reply(value):
             data = [cmd, value, value ^ 255]
-            return data + [scanner._crc8(data), cmd ^ 255]
+            return data + [scanner.protocol.crc8(data), cmd ^ 255]
 
         damaged = reply(255)
         damaged[1] ^= 128
