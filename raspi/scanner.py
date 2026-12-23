@@ -2,7 +2,6 @@
 """Raspi-side Scan Control Glue communicating between Raspi, Arduino and the Raspi HQ Cam"""
 
 from dataclasses import dataclass
-from functools import lru_cache
 from time import sleep
 from typing import NamedTuple, Optional
 import argparse
@@ -32,8 +31,6 @@ import re
 import RPi.GPIO as GPIO
 import logging
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
 from smbus2 import SMBus
 from picamera2 import Picamera2, Preview
 from libcamera import Transform, controls
@@ -47,6 +44,7 @@ import monitor
 from remote_panel import RemotePanel, wifi_setup_overlay
 import ethernet
 import scanner_identity
+import scanner_overlays as overlays
 import scan_transfer
 from roll_receiver import usb_volume
 import storage_guard
@@ -320,106 +318,6 @@ SCAN_BLOCKING_SCREENS = {
     "usb-check-failed",
     "roll-conflict",
     "controller-error",
-}
-
-SCREEN_DEFINITIONS = {
-    "checking-host": {
-        "icon_name": "hourglass.png",
-        "title_key": "target.checking",
-    },
-    "transport-error": {
-        "icon_name": "warning.png",
-        "title_key": "screen.transport-error.title",
-        "description_key": "screen.transport-error.description",
-    },
-    "controller-error": {
-        "icon_name": "warning.png",
-        "title_key": "screen.controller-error.title",
-    },
-    "roll-conflict": {
-        "icon_name": "warning.png",
-        "title_key": "screen.roll-conflict.title",
-        "description_key": "screen.roll-conflict.description",
-    },
-    "storage-error": {
-        "icon_name": "warning.png",
-        "title_key": "screen.storage-error.title",
-    },
-    "dng-error": {
-        "icon_name": "warning.png",
-        "title_key": "screen.dng-error.title",
-    },
-    "insert-film": {
-        "icon_name": "film.png",
-        "title_key": "screen.insert-film.title",
-    },
-    "no-drive-connected": {
-        "icon_name": "warning.png",
-        "title_key": "screen.no-drive-connected.title",
-    },
-    "usb-check-failed": {
-        "icon_name": "warning.png",
-        "title_key": "screen.usb-check-failed.title",
-    },
-    "checking-filesystem": {
-        "icon_name": "hourglass.png",
-        "title_key": "screen.checking-filesystem.title",
-    },
-    "generating-debug-log": {
-        "icon_name": "bug.png",
-        "title_key": "screen.generating-debug-log.title",
-    },
-    "updating-ino": {
-        "icon_name": "lightning.png",
-        "title_key": "screen.updating-ino.title",
-    },
-    "waiting-for-files-to-sync": {
-        "icon_name": "hourglass.png",
-        "title_key": "screen.waiting-for-files-to-sync.title",
-    },
-    "ready-to-scan": {
-        "title_key": "screen.ready-to-scan.title",
-    },
-    "ready-to-scan-local": {
-        "title_key": "screen.ready-to-scan.title",
-    },
-    "ready-to-scan-net": {
-        "title_key": "screen.ready-to-scan-net.title",
-    },
-    "no-host-computer-paired-yet": {
-        "icon_name": "warning.png",
-        "title_key": "screen.no-host-computer-paired-yet.title",
-        "description_key": "screen.no-host-computer-paired-yet.description",
-    },
-    "too-much-power": {
-        "icon_name": "warning.png",
-        "title_key": "screen.too-much-power.title",
-        "description_key": "screen.too-much-power.description",
-    },
-    "no-usb3-drive": {
-        "icon_name": "snail.png",
-        "title_key": "screen.no-usb3-drive.title",
-        "description_key": "screen.no-usb3-drive.description",
-    },
-    "target-dir-does-not-exist": {
-        "icon_name": "warning.png",
-        "title_key": "screen.target-dir-does-not-exist.title",
-        "description_key": "screen.target-dir-does-not-exist.description",
-    },
-    "unpaired-from-client": {
-        "icon_name": "construction.png",
-        "title_key": "screen.unpaired-from-client.title",
-        "description_key": "screen.unpaired-from-client.description",
-    },
-    "motor-calibration-failed": {
-        "icon_name": "warning.png",
-        "title_key": "screen.motor-calibration-failed.title",
-        "description_key": "screen.motor-calibration-failed.description",
-    },
-    "calibrating-motor": {
-        "icon_name": "hourglass.png",
-        "title_key": "screen.calibrating-motor.title",
-    },
 }
 
 PID_FILE_PATH = "/tmp/scanner.pid"
@@ -766,8 +664,6 @@ class State:
         if self.draining:
             show_screen("waiting-for-files-to-sync")
 
-_icon_cache = {}
-
 
 def _load_locale_setting() -> str:
     """Return the persisted locale code, falling back to 'en'."""
@@ -924,113 +820,6 @@ def _(key: str, **kwargs) -> str:
     return text.format(**kwargs) if kwargs else text
 
 
-def build_status_screen(title, icon_name=None, description=None):
-    """Build a status screen overlay with logo, optional icon, title, and optional description.
-
-    Args:
-        title: Main text, may contain newlines for multi-line titles.
-        icon_name: Filename of an icon in controller-screens/icons/ (e.g. "warning.png").
-        description: Smaller text shown below the title.
-
-    Returns:
-        A numpy RGBA array (H, W, 4) suitable for use as a camera overlay,
-        or None if preview_size is not set.
-    """
-    if preview_size is None:
-        return None
-
-    base = Image.new("RGBA", preview_size, (0, 0, 0, 255))
-    draw = ImageDraw.Draw(base)
-
-    has_description = description is not None and description.strip()
-    title_size = 36 if has_description else 48
-
-    try:
-        title_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", title_size)
-    except OSError:
-        title_font = ImageFont.load_default()
-    try:
-        desc_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 22)
-    except OSError:
-        desc_font = ImageFont.load_default()
-
-    logo_height = _get_logo_height()
-    w, h = preview_size
-
-    icon_img = None
-    if icon_name:
-        icon_img = _icon_cache.get(icon_name)
-        if icon_img is None:
-            icon_path = os.path.join("controller-screens", "icons", icon_name)
-            if os.path.exists(icon_path):
-                try:
-                    icon_img = Image.open(icon_path).convert("RGBA")
-                    _icon_cache[icon_name] = icon_img
-                except Exception:
-                    pass
-
-    def _text_block_height(text, font):
-        lines = text.split("\n")
-        total = 0
-        for line in lines:
-            if hasattr(draw, "textbbox"):
-                bbox = draw.textbbox((0, 0), line or " ", font=font)
-                total += bbox[3] - bbox[1]
-            else:
-                total += draw.textsize(line or " ", font=font)[1]
-        total += 6 * max(0, len(lines) - 1)
-        return total
-
-    icon_h = icon_img.size[1] if icon_img else 0
-    icon_gap = 35 if icon_img else 0
-    title_gap = 20
-    desc_gap = 25
-
-    title_h = _text_block_height(title, title_font)
-    desc_h = _text_block_height(description, desc_font) if has_description else 0
-
-    content_h = icon_h + (icon_gap > 0) * icon_gap + title_h + (desc_h > 0) * (desc_gap + desc_h)
-    available = h - logo_height - 10
-    start_y = logo_height + 10 + max(0, (available - content_h) // 2)
-
-    y = start_y
-
-    if icon_img:
-        icon_x = (w - icon_img.size[0]) // 2
-        base.paste(icon_img, (icon_x, y), icon_img)
-        y += icon_h + title_gap
-
-    title_lines = title.split("\n")
-    for line in title_lines:
-        if hasattr(draw, "textbbox"):
-            bbox = draw.textbbox((0, 0), line, font=title_font)
-            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        else:
-            tw, th = draw.textsize(line, font=title_font)
-        tx = (w - tw) // 2
-        draw.text((tx, y), line, font=title_font, fill=(255, 255, 255, 255))
-        y += th + 6
-
-    if has_description:
-        y += desc_gap - 6
-        desc_lines = description.split("\n")
-        for line in desc_lines:
-            if hasattr(draw, "textbbox"):
-                bbox = draw.textbbox((0, 0), line or " ", font=desc_font)
-                tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-            else:
-                tw, th = draw.textsize(line or " ", font=desc_font)
-            tx = (w - tw) // 2
-            draw.text((tx, y), line, font=desc_font, fill=(200, 200, 200, 255))
-            y += th + 6
-
-    base = _stamp_logo(base)
-
-    rgba = np.array(base, dtype=np.uint8)
-    rgba[..., 3] = 255
-    return rgba
-
-
 def show_screen(message):
     global current_screen, pending_overlay, last_status_screen, idle_since
     if no_camera:
@@ -1053,16 +842,7 @@ def show_screen(message):
     overlay = overlay_cache.get(message)
 
     if overlay is None:
-        screen_def = SCREEN_DEFINITIONS.get(message)
-        if screen_def:
-            build_kwargs = {"icon_name": screen_def.get("icon_name")}
-            build_kwargs["title"] = _(screen_def["title_key"])
-            if "description_key" in screen_def:
-                build_kwargs["description"] = _(screen_def["description_key"])
-            overlay = build_status_screen(**build_kwargs)
-        else:
-            logging.warning("No screen definition for '%s'", message)
-            overlay = build_status_screen(title=message.replace("-", " ").title())
+        overlay = overlays.status(message, _, size=preview_size)
         if overlay is not None:
             overlay_cache[message] = overlay
 
@@ -1082,281 +862,14 @@ def show_screen(message):
     # when not scanning), leaving pending_overlay as the base screen. Apply it now in that case.
     _apply_overlay_if_ready()
 
-def _build_update_overlay(lines, footer_left=None, footer_right=None, button_labels=None, scroll_offset=0):
-    if preview_size is None:
-        return None
-    base = Image.new("RGBA", preview_size, (0, 0, 0, 255))
-    draw = ImageDraw.Draw(base)
-    try:
-        text_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 28)
-    except OSError:
-        text_font = ImageFont.load_default()
-
-    def _measure_mixed(text: str):
-        width = 0
-        height = 0
-        for ch in text:
-            if hasattr(draw, "textbbox"):
-                bbox = draw.textbbox((0, 0), ch, font=text_font)
-                w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
-            else:
-                w, h = draw.textsize(ch, font=text_font)
-            width += w
-            height = max(height, h)
-        return width, height
-
-    def _draw_mixed(text: str, x: int, y: int):
-        for ch in text:
-            draw.text((x, y), ch, font=text_font, fill=(255, 255, 255, 255))
-            if hasattr(draw, "textbbox"):
-                bbox = draw.textbbox((0, 0), ch, font=text_font)
-                x += bbox[2] - bbox[0]
-            else:
-                x += draw.textsize(ch, font=text_font)[0]
-
-    # Get logo height to avoid overlapping
-    logo_height = _get_logo_height()
-    logo_margin = 10  # Small margin below logo
-
-    # Calculate button label area height if labels are provided
-    button_area_height = 0
-    if button_labels:
-        try:
-            label_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
-        except OSError:
-            label_font = ImageFont.load_default()
-        if hasattr(draw, "textbbox"):
-            bbox = draw.textbbox((0, 0), "Test", font=label_font)
-            button_area_height = (bbox[3] - bbox[1]) + 20  # Add padding
-        else:
-            button_area_height = draw.textsize("Test", font=label_font)[1] + 20
-    
-    metrics = []
-    for line in lines:
-        line_w, line_h = _measure_mixed(line)
-        metrics.append((line, line_w, line_h))
-    spacing = 10
-    total_height = sum(h for _, _, h in metrics) + spacing * (len(metrics) - 1)
-    
-    # Calculate available height: screen - logo - button labels - footer space
-    footer_space = 40 if (footer_left or footer_right) else 0
-    available_height = preview_size[1] - logo_height - logo_margin - button_area_height - footer_space
-    
-    # Calculate how many lines fit on screen
-    if not metrics:
-        visible_metrics = []
-    else:
-        # Estimate lines that fit (using average line height)
-        avg_line_height = total_height / len(metrics) if metrics else 0
-        if avg_line_height > 0:
-            max_visible_lines = int(available_height / (avg_line_height + spacing))
-        else:
-            max_visible_lines = len(metrics)
-        
-        # Clamp scroll_offset
-        max_scroll = max(0, len(metrics) - max_visible_lines)
-        scroll_offset = max(0, min(scroll_offset, max_scroll))
-        
-        # Determine which lines to render
-        visible_metrics = metrics[scroll_offset:]
-    
-    # Start y position below logo
-    start_y = logo_height + logo_margin
-    y = start_y
-    for line, w, h in visible_metrics:
-        # Only draw if it fits in available space
-        if y + h <= preview_size[1] - button_area_height - footer_space:
-            x = max(0, (preview_size[0] - w) // 2)
-            _draw_mixed(line, x, y)
-            y += h + spacing
-        else:
-            break  # Stop if we've run out of space
-    
-    if footer_left or footer_right:
-        margin = 16
-        footer_h = 0
-        if footer_left:
-            _, h = _measure_mixed(footer_left)
-            footer_h = max(footer_h, h)
-        if footer_right:
-            _, h = _measure_mixed(footer_right)
-            footer_h = max(footer_h, h)
-        footer_y = max(0, preview_size[1] - footer_h - margin)
-        if footer_left:
-            footer_left_x = int(preview_size[0] * 9 / 16)
-            _draw_mixed(footer_left, footer_left_x, footer_y)
-        if footer_right:
-            footer_right_w, _ = _measure_mixed(footer_right)
-            footer_right_x = max(0, preview_size[0] - footer_right_w)
-            _draw_mixed(footer_right, footer_right_x, footer_y)
-    
-    # Draw button labels at the bottom
-    if button_labels:
-        try:
-            label_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
-        except OSError:
-            label_font = ImageFont.load_default()
-        # Make slots 15% smaller and center them
-        slot_width = (preview_size[0] / 6) * 0.85
-        total_width = slot_width * 6
-        start_x = (preview_size[0] - total_width) / 2
-        label_y = preview_size[1] - button_area_height + 10
-        for slot in range(1, 7):  # Slots 1-6
-            if slot in button_labels:
-                label_text = button_labels[slot]
-                # Center the label in its slot
-                if hasattr(draw, "textbbox"):
-                    bbox = draw.textbbox((0, 0), label_text, font=label_font)
-                    label_w = bbox[2] - bbox[0]
-                else:
-                    label_w = draw.textsize(label_text, font=label_font)[0]
-                label_x = start_x + (slot - 1) * slot_width + (slot_width - label_w) / 2
-                draw.text((label_x, label_y), label_text, font=label_font, fill=(255, 255, 255, 255))
-    
-    # Stamp logo before converting to numpy
-    base = _stamp_logo(base)
-    
-    rgba = np.array(base, dtype=np.uint8)
-    rgba[..., 3] = 255
-    return rgba
-
-
-@lru_cache(maxsize=3)
-def _menu_font(size, symbols=False):
-    name = "noto/NotoSansSymbols2-Regular.ttf" if symbols else "dejavu/DejaVuSans.ttf"
-    try:
-        return ImageFont.truetype("/usr/share/fonts/truetype/" + name, size)
-    except OSError:
-        return ImageFont.load_default()
-
-
-@lru_cache(maxsize=256)
-def _menu_glyph(ch):
-    # Reuse the same mask on both sides of the highlight. Never cache a menu page.
-    font = _menu_font(28, ch in "⏪⏩⏺⏹")
-    left, top, right, bottom = font.getbbox(ch)
-    mask = Image.new("L", (right - left, bottom - top))
-    if mask.width and mask.height:
-        ImageDraw.Draw(mask).text((-left, -top), ch, font=font, fill=255)
-    return left, top, mask
-
-
-def _build_menu_overlay(lines, button_labels=None, scroll_offset=0, highlighted_line=None):
-    """Build a left-aligned menu overlay with optional button labels at the bottom.
-    
-    button_labels: dict with keys 2-6 (slot numbers) mapping to label text.
-                   For example: {2: "Back", 3: "Up", 5: "Down", 6: "OK"}
-    scroll_offset: Number of lines to skip from the top (for scrolling)
-    """
-    if preview_size is None:
-        return None
-    base = Image.new("RGBA", preview_size, (0, 0, 0, 255))
-    draw = ImageDraw.Draw(base)
-    label_font = _menu_font(24)
-
-    def _draw_mixed(text: str, x: int, y: int, fill=(255, 255, 255, 255)):
-        for ch in text:
-            left, top, mask = _menu_glyph(ch)
-            if mask.width and mask.height:
-                draw.bitmap((x + left, y + top), mask, fill=fill)
-            x += mask.width
-
-    # Get logo height to avoid overlapping
-    logo_height = _get_logo_height()
-    logo_margin = 10  # Small margin below logo
-    
-    # Calculate button label area height if labels are provided
-    button_area_height = 0
-    if button_labels:
-        # Measure label height
-        if hasattr(draw, "textbbox"):
-            bbox = draw.textbbox((0, 0), "Test", font=label_font)
-            button_area_height = (bbox[3] - bbox[1]) + 20  # Add padding
-        else:
-            button_area_height = draw.textsize("Test", font=label_font)[1] + 20
-
-    metrics = [(line, max((_menu_glyph(ch)[2].height for ch in line), default=0)) for line in lines]
-    spacing = 20
-    total_height = sum(h for _, h in metrics) + spacing * (len(metrics) - 1)
-
-    # Calculate available height: screen - logo - button labels
-    available_height = preview_size[1] - logo_height - logo_margin - button_area_height
-
-    # Start y position below logo
-    start_y = logo_height + logo_margin
-
-    # Calculate how many lines fit on screen
-    if not metrics:
-        visible_metrics = []
-        visible_lines = 0
-    else:
-        # Estimate lines that fit (using average line height)
-        avg_line_height = total_height / len(metrics) if metrics else 0
-        if avg_line_height > 0:
-            max_visible_lines = int(available_height / (avg_line_height + spacing))
-        else:
-            max_visible_lines = len(metrics)
-
-        # Clamp scroll_offset
-        max_scroll = max(0, len(metrics) - max_visible_lines)
-        scroll_offset = max(0, min(scroll_offset, max_scroll))
-
-        # Determine which lines to render
-        visible_metrics = metrics[scroll_offset:]
-        visible_lines = len(visible_metrics)
-
-    # Vertical padding around each row (top and bottom of highlight rect)
-    row_pad_top = 8
-    row_pad_bottom = 14  # Extra for descenders
-
-    # Draw visible lines starting below logo
-    y = start_y
-    left_margin = 20  # Left margin for menu alignment
-    for render_idx, (line, h) in enumerate(visible_metrics):
-        # Only draw if it fits in available space
-        if y + h <= preview_size[1] - button_area_height:
-            abs_line_idx = scroll_offset + render_idx
-            if highlighted_line is not None and abs_line_idx == highlighted_line:
-                draw.rectangle((0, y - row_pad_top, preview_size[0], y + h + row_pad_bottom), fill=(140, 140, 140, 255))
-                _draw_mixed(line, left_margin, y, fill=(0, 0, 0, 255))
-            else:
-                _draw_mixed(line, left_margin, y)
-            y += h + spacing
-        else:
-            break  # Stop if we've run out of space
-    
-    # Draw button labels at the bottom
-    if button_labels:
-        # Make slots 15% smaller and center them
-        slot_width = (preview_size[0] / 6) * 0.85
-        total_width = slot_width * 6
-        start_x = (preview_size[0] - total_width) / 2
-        label_y = preview_size[1] - button_area_height + 10
-        for slot in range(1, 7):  # Slots 1-6
-            if slot in button_labels:
-                label_text = button_labels[slot]
-                # Center the label in its slot
-                if hasattr(draw, "textbbox"):
-                    bbox = draw.textbbox((0, 0), label_text, font=label_font)
-                    label_w = bbox[2] - bbox[0]
-                else:
-                    label_w = draw.textsize(label_text, font=label_font)[0]
-                label_x = start_x + (slot - 1) * slot_width + (slot_width - label_w) / 2
-                draw.text((label_x, label_y), label_text, font=label_font, fill=(255, 255, 255, 255))
-    
-    # Stamp logo before converting to numpy
-    base = _stamp_logo(base)
-    
-    rgba = np.array(base, dtype=np.uint8)
-    rgba[..., 3] = 255
-    return rgba
 
 def show_update_screen(lines, footer_left=None, footer_right=None, button_labels=None):
     global current_screen, pending_overlay, idle_since, overlay_ready
     overlay_key = "update:" + "|".join(lines) + f"|{footer_left}|{footer_right}|{button_labels}"
     overlay = None if pairing_mode else overlay_cache.get(overlay_key)
     if overlay is None:
-        overlay = _build_update_overlay(lines, footer_left=footer_left, footer_right=footer_right, button_labels=button_labels)
+        overlay = overlays.update(lines, size=preview_size, footer_left=footer_left,
+                                  footer_right=footer_right, button_labels=button_labels)
         if not pairing_mode:
             overlay_cache[overlay_key] = overlay
     current_screen = "update"
@@ -1444,8 +957,8 @@ def _show_update_selection():
         lines.append(_("update.yes"))
         lines.append("")
         button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-        overlay = _build_menu_overlay(lines, button_labels=button_labels, scroll_offset=0,
-                                      highlighted_line=3 + update_confirmation_selected)
+        overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels, scroll_offset=0,
+                                highlighted_line=3 + update_confirmation_selected)
         current_screen = "update_confirm"
         pending_overlay = overlay
         if not preview_started:
@@ -1475,7 +988,7 @@ def _show_update_selection():
 
     # Calculate scroll offset to keep selected item visible
     selected_line_idx = 3 + update_selected  # 3 = title + 2 empty lines
-    logo_height = _get_logo_height()
+    logo_height = overlays.get_logo_height()
     button_area_height = 60
     available_height = preview_size[1] - logo_height - 10 - button_area_height if preview_size else 400
     estimated_line_height = 40
@@ -1488,8 +1001,8 @@ def _show_update_selection():
         update_scroll_offset = max(0, selected_line_idx - max_visible_lines + 1)
 
     button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels, scroll_offset=update_scroll_offset,
-                                  highlighted_line=selected_line_idx)
+    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels, scroll_offset=update_scroll_offset,
+                            highlighted_line=selected_line_idx)
     current_screen = "update"
     pending_overlay = overlay
     if not preview_started:
@@ -1708,7 +1221,7 @@ def _show_settings_page(page, labels, selected, offset, *, notice="", current=""
         lines.append(current)
 
     # Reserve the logo margin and button strip before counting 40-pixel rows.
-    height = preview_size[1] - _get_logo_height() - 10 - 60 if preview_size else 400
+    height = preview_size[1] - overlays.get_logo_height() - 10 - 60 if preview_size else 400
     visible = max(1, height // 40)
     if highlight < offset:
         offset = highlight
@@ -1716,8 +1229,8 @@ def _show_settings_page(page, labels, selected, offset, *, notice="", current=""
         offset = highlight - visible + 1
 
     buttons = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    pending_overlay = _build_menu_overlay(lines, button_labels=buttons, scroll_offset=offset,
-                                          highlighted_line=highlight)
+    pending_overlay = overlays.menu(lines, size=preview_size, button_labels=buttons, scroll_offset=offset,
+                                    highlighted_line=highlight)
     current_screen = page
     if start_preview and not preview_started:
         try:
@@ -1926,7 +1439,7 @@ def _show_target_validation_error():
             lines.append(_("target.error.write-hint"))
 
     button_labels = {2: _("btn.back")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels)
+    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels)
     current_screen = "target_validation_error"
     pending_overlay = overlay
     if not preview_started:
@@ -2080,7 +1593,7 @@ def _show_wifi_menu():
 
     # Calculate scroll offset to keep selected item visible
     selected_line_idx = 3 + wifi_selected
-    logo_height = _get_logo_height()
+    logo_height = overlays.get_logo_height()
     button_area_height = 60
     available_height = preview_size[1] - logo_height - 10 - button_area_height if preview_size else 400
     estimated_line_height = 40
@@ -2092,8 +1605,8 @@ def _show_wifi_menu():
         wifi_scroll_offset = max(0, selected_line_idx - max_visible_lines + 1)
 
     button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels, scroll_offset=wifi_scroll_offset,
-                                  highlighted_line=selected_line_idx)
+    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels, scroll_offset=wifi_scroll_offset,
+                            highlighted_line=selected_line_idx)
     current_screen = "wifi"
     pending_overlay = overlay
     logging.info("wifi: showing menu with %d options, selected=%d, preview_started=%s", 
@@ -2228,7 +1741,7 @@ def _show_access_screen(lines):
     global current_screen, pending_overlay
     pending_overlay = None
     current_screen = "pairing" if pairing_mode else "wifi-portal"
-    overlay = _build_update_overlay(lines, button_labels={2: _("btn.back")})
+    overlay = overlays.update(lines, size=preview_size, button_labels={2: _("btn.back")})
     _set_private_overlay(overlay)
 
 
@@ -2352,8 +1865,8 @@ def _show_unpair_confirmation():
     lines.append("")
     lines.extend(_("unpair.detail").splitlines())
     button_labels = {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels,
-                                  highlighted_line=3 + unpair_confirmation_selected)
+    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels,
+                            highlighted_line=3 + unpair_confirmation_selected)
     current_screen = "unpair_confirm"
     pending_overlay = overlay
     if not preview_started:
@@ -2618,7 +2131,6 @@ def _set_overlay(overlay):
         _set_private_overlay(overlay)
         return
     if state.draining and preview_size:
-        image = Image.fromarray(overlay.copy(), "RGBA") if overlay is not None else Image.new("RGBA", preview_size)
         route = "USB" if storage_location == 1 else "Ethernet"
         label = f"{route} · {state.pending_count or '…'}"
         try:
@@ -2627,8 +2139,7 @@ def _set_overlay(overlay):
                 label += f" · {Path(pending[0]).name} · " + _("screen.storage-error.title")
         except OSError:
             pass
-        _draw_text_badge(image, label, "top-right")
-        overlay = np.asarray(image)
+        overlay = overlays.transfer(overlay, label, size=preview_size)
     display.controls.local_only = (
         current_screen in ("update", "update_confirm", "unpair_confirm") or
         (current_screen == "menu" and MENU_ITEMS[menu_selected] in (
@@ -2744,118 +2255,12 @@ def _show_ethernet_warning():
         _("ethernet.line6"),
     ]
     button_labels = {2: _("btn.back")}
-    overlay = _build_menu_overlay(lines, button_labels=button_labels)
+    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels)
     current_screen = "ethernet-warning"
     pending_overlay = overlay
     overlay_ready = True
     _apply_overlay_if_ready()
 
-
-_LOGO_SCALE = 0.8  # Display the logo at 80% of its original size
-
-def _get_logo_height() -> int:
-    """Get the scaled height of the logo if it exists, otherwise return 0."""
-    logo_path = "controller-screens/logo.png"
-    if not os.path.exists(logo_path):
-        return 0
-    try:
-        logo = Image.open(logo_path)
-        return round(logo.size[1] * _LOGO_SCALE)
-    except Exception:
-        return 0
-
-def _stamp_logo(base_img: Image.Image) -> Image.Image:
-    """Stamp a logo onto the base image if logo.png exists in controller-screens/.
-
-    The logo is scaled to _LOGO_SCALE and placed at the top center.
-    If the logo doesn't exist, the image is returned unchanged.
-    """
-    logo_path = "controller-screens/logo.png"
-    if not os.path.exists(logo_path):
-        return base_img
-
-    try:
-        logo = Image.open(logo_path).convert("RGBA")
-        new_w = round(logo.size[0] * _LOGO_SCALE)
-        new_h = round(logo.size[1] * _LOGO_SCALE)
-        logo = logo.resize((new_w, new_h), Image.LANCZOS)
-        x = (base_img.size[0] - new_w) // 2  # Center horizontally
-        y = 0  # At the very top
-        base_img.paste(logo, (x, y), logo)
-    except Exception as e:
-        logging.warning(f"Failed to stamp logo: {e}")
-
-    return base_img
-
-def _draw_padlock(draw, x, y):
-    # Draw the icon directly so it also works on scanners without emoji fonts.
-    draw.arc((x + 2, y, x + 11, y + 10), 180, 360, fill="white", width=2)
-    for dx in (2, 10):
-        draw.rectangle((x + dx, y + 5, x + dx + 1, y + 7), fill="white")
-    draw.rounded_rectangle((x, y + 7, x + 13, y + 16), radius=2, fill="#ffce49")
-    draw.ellipse((x + 5, y + 9, x + 8, y + 12), fill="#302410")
-    draw.rectangle((x + 6, y + 12, x + 7, y + 14), fill="#302410")
-
-
-def _draw_lightbulb(draw, x, y):
-    # The scanner font has no lightbulb glyph.
-    draw.ellipse((x + 1, y, x + 13, y + 12), fill="#ffce49")
-    draw.rectangle((x + 4, y + 10, x + 10, y + 12), fill="#ffce49")
-    draw.line([(x + 4, y + 6), (x + 7, y + 9), (x + 10, y + 6)], fill="#805410")
-    draw.line((x + 7, y + 9, x + 7, y + 12), fill="#805410")
-    draw.rectangle((x + 4, y + 14, x + 10, y + 15), fill="white")
-    draw.line((x + 5, y + 17, x + 9, y + 17), fill="white")
-
-
-def _draw_flat_badge(image, y):
-    draw = ImageDraw.Draw(image)
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
-    except OSError:
-        font = ImageFont.load_default()
-    green = "#76eb90"
-    draw.rounded_rectangle((12, y, 104, y + 27), radius=5, fill=(0, 0, 0, 175))
-    draw.text((33, y + 13), "FFC", font=font, anchor="lm", fill=green)
-    draw.line([(70, y + 13), (75, y + 18), (85, y + 8)], fill=green, width=3)
-
-
-def _draw_text_badge(base_img, text: str, position: str, y_offset: int = 0, *, locked=False):
-    draw = ImageDraw.Draw(base_img)
-    font = None
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 20)
-    except OSError:
-        font = ImageFont.load_default()
-    if hasattr(draw, "textbbox"):
-        bbox = draw.textbbox((0, 0), text, font=font)
-        text_w, text_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    else:
-        text_w, text_h = draw.textsize(text, font=font)
-    pad = 0
-    margin = 12
-    if locked:
-        text_w += 20
-    if position == "bottom-right":
-        x = max(0, preview_size[0] - text_w - margin)
-    elif position == "bottom-center":
-        x = max(0, (preview_size[0] - text_w) // 2)
-    elif position == "top-right":
-        x = max(0, preview_size[0] - text_w - margin)
-    elif position == "top-left":
-        x = margin
-    else:
-        x = margin
-    if position == "top-left" or position == "top-right":
-        y = y_offset  # Start at actual top, no margin
-    else:
-        y = max(0, preview_size[1] - text_h - margin)
-    draw.rectangle(
-        (x - pad, y - pad, x + text_w + pad, y + text_h + pad),
-        fill=(0, 0, 0, 160),
-    )
-    draw.text((x, y), text, font=font, fill=(160, 160, 160, 255))
-    if locked:
-        _draw_padlock(draw, x + text_w - 14, y + 3)
 
 def _render_scan_overlay():
     global pending_overlay
@@ -2872,53 +2277,24 @@ def _render_scan_overlay():
         return
     if preview_size is None:
         return
-    if current_screen:
-        base_overlay = overlay_cache.get(current_screen)
-    else:
-        base_overlay = None
-    if base_overlay is not None:
-        base_img = Image.fromarray(base_overlay.copy(), "RGBA")
-    else:
-        base_img = Image.new("RGBA", preview_size, (0, 0, 0, 0))
-    if last_fps_label is not None and state.scanning:
-        _draw_text_badge(base_img, last_fps_label, "bottom-left")
-    # Draw resolution label and shutter speed in top-left, stacked vertically
-    top_left_y_offset = 0
-    if (
-        current_screen in STATUS_SCREENS
-        and current_screen != "target-dir-does-not-exist"
-        and last_resolution_label
-    ):
-        # Calculate actual badge height for proper spacing
-        try:
-            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 20)
-        except OSError:
-            font = ImageFont.load_default()
-        draw = ImageDraw.Draw(base_img)
-        if hasattr(draw, "textbbox"):
-            bbox = draw.textbbox((0, 0), last_resolution_label, font=font)
-            text_h = bbox[3] - bbox[1]
-        else:
-            text_h = draw.textsize(last_resolution_label, font=font)[1]
-        badge_height = text_h  # No padding, just text height
-        _draw_text_badge(base_img, last_resolution_label, "top-left", top_left_y_offset)
-        # Offset for next badge: text height + 1/4 character height spacing
-        spacing = int(text_h * 0.25)  # 1/4 of character height
-        top_left_y_offset = badge_height + spacing
-    if last_shutter_value is not None and show_shutter:
-        _draw_text_badge(base_img, _format_shutter_speed(last_shutter_value), "top-left",
-                         top_left_y_offset, locked=state.locked_pot is not None)
-        if state.flat_dng is not None and not state.scanning:
-            _draw_flat_badge(base_img, top_left_y_offset + 25)
-    if current_screen in STATUS_SCREENS and current_version_label:
-        _draw_text_badge(base_img, current_version_label, "top-right")
-    
-    # Stamp logo before converting to numpy (hide during scanning)
-    if not state.scanning:
-        base_img = _stamp_logo(base_img)
-    
-    pending_overlay = np.array(base_img, dtype=np.uint8)
+    is_status = current_screen in STATUS_SCREENS
+    show_resolution = is_status and current_screen != "target-dir-does-not-exist"
+    shutter = None
+    if show_shutter and last_shutter_value is not None:
+        shutter = _format_shutter_speed(last_shutter_value)
+    pending_overlay = overlays.scan(
+        overlay_cache.get(current_screen) if current_screen else None,
+        size=preview_size,
+        fps=last_fps_label if state.scanning else None,
+        resolution=last_resolution_label if show_resolution else None,
+        shutter=shutter,
+        locked=shutter is not None and state.locked_pot is not None,
+        flat=shutter is not None and state.flat_dng is not None,
+        version=current_version_label if is_status else None,
+        show_logo=not state.scanning,
+    )
     _apply_overlay_if_ready()
+
 
 def update_fps_overlay(avg_fps: float):
     global last_fps_label
@@ -4635,41 +4011,14 @@ def _show_preview_shutter(*, confirm=False):
 def _show_preview_badge(text, *, locked=False, hint=""):
     global current_screen, pending_overlay
     current_screen = None
-    image = Image.new("RGBA", preview_size)
-    draw = ImageDraw.Draw(image)
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
-    except OSError:
-        font = ImageFont.load_default()
-    label_width = round(draw.textlength(text, font=font))
-    content_width = label_width + (20 if locked else 0)
-    if hint:
-        hint_offset = content_width + 16
-        before, bulb, after = hint.partition("💡")
-        bulb_width = 15 if bulb else 0
-        before_width = round(draw.textlength(before, font=font))
-        content_width = hint_offset + before_width + bulb_width + round(draw.textlength(after, font=font))
-    width = max(92, content_width + 20)
-    draw.rounded_rectangle((12, 12, 12 + width, 39), radius=5, fill=(0, 0, 0, 175))
-    x = 12 + (width - content_width) // 2
-    draw.text((x, 25), text, font=font, anchor="lm", fill="white")
-    if locked:
-        _draw_padlock(draw, x + label_width + 6, 17)
-    if hint:
-        hint_x = x + hint_offset
-        draw.text((hint_x, 25), before, font=font, anchor="lm", fill="white")
-        if bulb:
-            _draw_lightbulb(draw, hint_x + before_width, 16)
-            draw.text((hint_x + before_width + bulb_width, 25), after, font=font, anchor="lm", fill="white")
+    flat = False
+    empty_gate = None
     if preview_zoom == 1 and not state.calibration:
-        if state.flat_dng is not None:
-            _draw_flat_badge(image, 43)
-        elif state.flat_capture is not None:
-            message = _("exposure.empty-gate")
-            right = 32 + round(draw.textlength(message, font=font))
-            draw.rounded_rectangle((12, 43, right, 70), radius=5, fill=(0, 0, 0, 175))
-            draw.text((22, 56), message, font=font, anchor="lm", fill="white")
-    pending_overlay = np.array(image)
+        flat = state.flat_dng is not None
+        if not flat and state.flat_capture is not None:
+            empty_gate = _("exposure.empty-gate")
+    pending_overlay = overlays.preview(text, size=preview_size, locked=locked, hint=hint,
+                                       flat=flat, empty_gate=empty_gate)
     _apply_overlay_if_ready()
 
 

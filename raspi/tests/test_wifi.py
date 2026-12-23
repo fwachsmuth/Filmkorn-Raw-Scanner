@@ -304,8 +304,8 @@ class Onboarding(unittest.TestCase):
         with patch.multiple(scanner, wifi_mode=True, wifi_selected=0, menu_mode=True, pairing_mode=False,
                             wifi_portal_process=None, wifi_pending_setup=None, wifi_result_until=None, wifi_result_success=False,
                             _show_menu_screen=Mock(), _save_wifi_network=Mock(), _set_private_overlay=Mock(),
-                            _build_update_overlay=Mock(), display=Mock(), overlay_cache={}, pending_overlay=None,
-                            current_screen="wifi"), \
+                            display=Mock(), overlay_cache={}, pending_overlay=None, current_screen="wifi"), \
+                patch.object(scanner.overlays, "update") as update, \
                 patch.object(scanner, "wifi_setup_overlay") as qr, \
                 patch.object(scanner.select, "select", return_value=([first.stdout], [], [])), \
                 patch.object(scanner.subprocess, "Popen", side_effect=[first, second]) as launch:
@@ -317,7 +317,7 @@ class Onboarding(unittest.TestCase):
             self.assertNotIn(setup["password"], str(launch.call_args))
             self.assertRegex(setup["name"], r"^Filmkorn [A-F0-9]{4}$")
             self.assertEqual(len(setup["password"]), 12)
-            self.assertNotIn(setup["password"], scanner._build_update_overlay.call_args.args[0])
+            self.assertNotIn(setup["password"], update.call_args.args[0])
             qr.assert_not_called()
             first.stdout = StringIO("READY\n")
             scanner._poll_access(9)

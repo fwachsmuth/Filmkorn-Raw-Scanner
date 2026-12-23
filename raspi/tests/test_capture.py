@@ -216,8 +216,8 @@ class Capture(unittest.TestCase):
         display = scanner.display
         display.controls.ready = True
         with patch.multiple(scanner, menu_mode=False, menu_selected=0, menu_scroll_offset=0,
-                            MENU_ITEMS=scanner.BASE_MENU_ITEMS, remote_panel=None,
-                            _build_menu_overlay=MagicMock(return_value=np.zeros((8, 8, 4), dtype="u1"))), \
+                            MENU_ITEMS=scanner.BASE_MENU_ITEMS, remote_panel=None), \
+                patch.object(scanner.overlays, "menu", return_value=np.zeros((8, 8, 4), dtype="u1")), \
                 patch.object(scanner.monitor, "SAVED_CONTROL", self.path.parent / "remote.key"), \
                 patch.object(scanner.monitor, "change_control", return_value="ab" * 32) as change, \
                 patch("remote_panel._host", return_value="scanner.local"):
@@ -1145,7 +1145,7 @@ class Capture(unittest.TestCase):
         frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
         with patch.multiple(scanner, storage_location=0, shutter_speed=10000, sleep_mode=False,
                             show_screen=real_screen, _is_paired=lambda: True, _is_ethernet_up=lambda: True,
-                            ethernet_sync_ready=True, overlay_cache={k: k for k in scanner.SCREEN_DEFINITIONS},
+                            ethernet_sync_ready=True, overlay_cache={k: k for k in scanner.overlays.SCREEN_DEFINITIONS},
                             _render_scan_overlay=MagicMock(), _apply_overlay_if_ready=MagicMock(),
                             _switch_lsyncd_config=MagicMock(), set_lamp_off=MagicMock(),
                             _selected_route=lambda: 0, say_ready=MagicMock()), \
@@ -1220,9 +1220,9 @@ class Capture(unittest.TestCase):
         frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
         overlay = np.zeros((480, 640, 4), dtype=np.uint8)
         with patch.multiple(scanner, storage_location=1, show_screen=real_screen,
-                            overlay_cache={name: overlay for name in scanner.SCREEN_DEFINITIONS},
+                            overlay_cache={name: overlay for name in scanner.overlays.SCREEN_DEFINITIONS},
                             _render_scan_overlay=MagicMock(), set_lamp_off=MagicMock()), \
-                patch.object(scanner, "_draw_text_badge") as badge, \
+                patch.object(scanner.overlays, "transfer", wraps=scanner.overlays.transfer) as badge, \
                 patch.object(scanner.os, "sync"):
             frame.write_bytes(b"pending")
             state.stop_scan()
@@ -1682,10 +1682,10 @@ class Capture(unittest.TestCase):
     def test_padlock_clear_of_logo_and_hidden_in_manual(self):
         logo = ROOT / "raspi/controller-screens/logo.png"
         with Image.open(logo) as image:
-            logo_left = (640 - round(image.width * scanner._LOGO_SCALE)) // 2
+            logo_left = (640 - round(image.width * scanner.overlays._LOGO_SCALE)) // 2
         scanner.current_screen = "insert-film"
         scanner.last_shutter_value = scanner.shutter_speed = 300
-        with patch.object(scanner, "_stamp_logo", side_effect=lambda image: image), \
+        with patch.object(scanner.overlays, "_stamp_logo", side_effect=lambda image: image), \
                 patch.object(scanner, "overlay_cache", {}):
             for pot in (None, 0):
                 scanner.state.locked_pot = pot

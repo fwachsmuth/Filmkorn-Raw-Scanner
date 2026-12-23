@@ -133,7 +133,8 @@ class Buttons(ControllerFixture):
         self.assertEqual((self.board.mode, self.board.motor), (0, 0))
 
     def test_settings_keep_saved_value_while_moving(self):
-        self.patch(pi, _translations={}, current_locale="en", _get_logo_height=lambda: 87)
+        self.patch(pi, _translations={}, current_locale="en")
+        self.patch(pi.overlays, get_logo_height=lambda: 87)
         pi._load_locale("en")
         buttons = {2: pi._("btn.back"), 3: pi._("btn.up"), 5: pi._("btn.down"), 6: pi._("btn.ok")}
         pages = (
@@ -143,7 +144,7 @@ class Buttons(ControllerFixture):
             (3, "awb", pi.Page.AWB, pi._("awb.off"), pi._("awb.current", label=pi._("awb.on"))),
             (6, "target", pi.Page.TARGET, "Target Switch", pi._("target.current", label="USB-Drive")),
         )
-        with patch.object(pi, "_build_menu_overlay", wraps=pi._build_menu_overlay) as draw:
+        with patch.object(pi.overlays, "menu", wraps=pi.overlays.menu) as draw:
             for row, name, page, last, saved in pages:
                 with self.subTest(page=name):
                     self.settings(row)
@@ -168,8 +169,9 @@ class Buttons(ControllerFixture):
                     self.idle()
 
     def test_settings_scroll_and_restore_main_row(self):
-        self.patch(pi, _get_logo_height=lambda: 87, _backup_incomplete=True)
-        with patch.object(pi, "_build_menu_overlay", wraps=pi._build_menu_overlay) as draw:
+        self.patch(pi, _backup_incomplete=True)
+        self.patch(pi.overlays, get_logo_height=lambda: 87)
+        with patch.object(pi.overlays, "menu", wraps=pi.overlays.menu) as draw:
             self.settings()
             self.press("up")
             self.main(10)
@@ -247,13 +249,13 @@ class Buttons(ControllerFixture):
         self.idle()
 
     def test_highlight_reuses_glyphs_without_changing_published_pixels(self):
-        self.patch(pi, _get_logo_height=lambda: 0, _stamp_logo=lambda image: image)
+        self.patch(pi.overlays, get_logo_height=lambda: 0, _stamp_logo=lambda image: image)
         labels = ["English", "Deutsch"]
-        first = pi._build_menu_overlay(labels, highlighted_line=0)
+        first = pi.overlays.menu(labels, size=pi.preview_size, highlighted_line=0)
         published = first.copy()
-        with patch.object(pi.ImageDraw.ImageDraw, "text", side_effect=AssertionError("Rebuilt a glyph")):
-            second = pi._build_menu_overlay(labels, highlighted_line=1)
-            restored = pi._build_menu_overlay(labels, highlighted_line=0)
+        with patch.object(pi.overlays.ImageDraw.ImageDraw, "text", side_effect=AssertionError("Rebuilt a glyph")):
+            second = pi.overlays.menu(labels, size=pi.preview_size, highlighted_line=1)
+            restored = pi.overlays.menu(labels, size=pi.preview_size, highlighted_line=0)
         self.assertFalse(np.array_equal(first, second))
         np.testing.assert_array_equal(first, published)
         np.testing.assert_array_equal(restored, published)
@@ -455,7 +457,7 @@ class Buttons(ControllerFixture):
         self.settings(9)
         self.press("ok")
         with patch.object(pi, "_reset_settings") as reset:
-            with patch.object(pi, "_build_menu_overlay", return_value=None):
+            with patch.object(pi.overlays, "menu", return_value=None):
                 self.press("down")
             self.press("ok")
             reset.assert_not_called()
@@ -713,7 +715,7 @@ class Buttons(ControllerFixture):
 
     def test_missing_menu_pixels_do_not_acknowledge_calibration(self):
         self.settings()
-        with patch.object(pi, "_build_menu_overlay", return_value=None):
+        with patch.object(pi.overlays, "menu", return_value=None):
             self.press("down")
         self.assertFalse(pi.display.controls.ready)
         before = self.board.ticks

@@ -184,11 +184,12 @@ class Maintenance(unittest.TestCase):
     def test_confirmation_keeps_revision_and_single_warning_deadline(self):
         self.visit((self.release, scanner.Release("v1.2.0", "2" * 40)))
         scanner._poll_update()
-        with patch.multiple(scanner, _build_menu_overlay=MagicMock(), preview_started=True,
-                            _apply_overlay_if_ready=MagicMock(), current_screen=None, pending_overlay=None), \
+        with patch.object(scanner.overlays, "menu") as menu, \
+                patch.multiple(scanner, preview_started=True, _apply_overlay_if_ready=MagicMock(),
+                               current_screen=None, pending_overlay=None), \
                 patch.object(scanner.threading, "Timer"):
             scanner._show_update_selection()
-            lines = scanner._build_menu_overlay.call_args.args[0]
+            lines = menu.call_args.args[0]
             self.assertIn(self.release.tag, lines)
             self.assertIn(self.release.revision[:12], lines)
         scanner._update_confirm()
