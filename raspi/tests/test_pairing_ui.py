@@ -8,12 +8,16 @@ import io
 import logging
 import os
 from pathlib import Path
+import pty
+import select
 import socket
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "host-computer/helper"))
 import pairing_code
@@ -34,14 +38,14 @@ def public(byte):
 
 
 class Codes(unittest.TestCase):
-    def exchange(self, unit=UNIT, code=CODE):
+    def exchange(self, unit=UNIT, code=CODE, before_reply=None):
         left, right = socket.socketpair()
         left.settimeout(4)
         right.settimeout(4)
 
         def display():
             with left, left.makefile("rwb") as stream:
-                pairing_code.prove(stream, UNIT, public(b"x"), CODE)
+                pairing_code.prove(stream, UNIT, public(b"x"), CODE, before_reply)
 
         with ThreadPoolExecutor(1) as pool:
             result = pool.submit(display)
@@ -53,11 +57,73 @@ class Codes(unittest.TestCase):
         return key
 
     def test_code_verifies_entire_host_key_and_serial(self):
-        self.assertEqual(self.exchange(), public(b"x"))
+        activate = MagicMock()
+        self.assertEqual(self.exchange(before_reply=activate), public(b"x"))
+        activate.assert_called_once()
+        activate.reset_mock()
         with self.assertRaises(ValueError):
-            self.exchange(code="123400")
+            self.exchange(code="123400", before_reply=activate)
         with self.assertRaises(ValueError):
-            self.exchange(unit="20000000abcd1234")
+            self.exchange(unit="20000000abcd1234", before_reply=activate)
+        activate.assert_not_called()
+
+    def test_request_must_match_serial_and_wait_for_private_display(self):
+        requests = pairing_code.DisplayRequests(UNIT)
+        peer = MagicMock()
+        with patch.object(socket, "SO_BINDTODEVICE", 25, create=True), patch.object(socket, "socket") as server:
+            server.return_value.accept.return_value = peer, ("192.0.2.1", 3456)
+            self.assertFalse(requests.poll(1, False))
+            server.assert_not_called()
+            peer.recv.side_effect = [b"SHOW 20000000abcd1234\n", b"SHOW ", UNIT.encode()+b"\n"]
+            self.assertFalse(requests.poll(2, True))
+            peer.close.assert_called_once()
+            self.assertFalse(requests.poll(3, True))
+            self.assertTrue(requests.poll(3.2, True))
+            self.assertTrue(requests.waiting)
+            peer.send.assert_not_called()
+            requests.shown()
+            peer.send.assert_called_once_with(b"+")
+            self.assertFalse(requests.poll(4, True))
+            self.assertIsNone(requests.listener)
+            self.assertIsNone(requests.peer)
+            server.return_value.setsockopt.assert_any_call(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"eth0\0")
+
+    def test_abandoned_request_cannot_open_a_page_later(self):
+        requests = pairing_code.DisplayRequests(UNIT)
+        peer = MagicMock()
+        with patch.object(socket, "SO_BINDTODEVICE", 25, create=True), patch.object(socket, "socket") as server:
+            server.return_value.accept.return_value = peer, ("192.0.2.1", 3456)
+            peer.recv.return_value = pairing_code._request(UNIT)
+            self.assertTrue(requests.poll(0, True))
+            self.assertFalse(requests.poll(3, False))
+            self.assertFalse(requests.waiting)
+            requests.shown()
+            peer.send.assert_not_called()
+
+    def test_automatic_pairing_waits_for_login_before_answering_mac(self):
+        for cancel in (False, True):
+            left, right = socket.socketpair()
+            right.settimeout(4)
+            listener = MagicMock()
+            listener.accept.return_value = left, ("192.0.2.1", 3456)
+            with patch.object(socket, "SO_BINDTODEVICE", 25, create=True), \
+                    patch.object(socket, "socket", return_value=listener):
+                page = pairing_code.DisplaySession(UNIT, public(b"x"), CODE, time.monotonic()+120,
+                                                   defer_login=True)
+            try:
+                with right, right.makefile("rwb") as stream, ThreadPoolExecutor(1) as pool:
+                    reply = pool.submit(pairing_code.verify, stream, UNIT, CODE)
+                    self.assertTrue(page.login_requested.wait(3))
+                    self.assertFalse(reply.done())
+                    if cancel:
+                        page.close()
+                        with self.assertRaises((ValueError, OSError)):
+                            reply.result(timeout=3)
+                    else:
+                        page.login_ready.set()
+                        self.assertEqual(reply.result(timeout=3), public(b"x"))
+            finally:
+                page.close()
 
     def test_otp_never_sent_to_an_unverified_or_changed_host(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(connection, "_read_code", return_value=CODE), \
@@ -106,7 +172,7 @@ class Codes(unittest.TestCase):
         self.assertFalse(helper.exists())
 
     def test_user_can_enter_grouped_code_or_cancel(self):
-        with patch.object(connection.getpass, "getpass", side_effect=["oops", "001 234", ""]), \
+        with patch.object(connection, "number", side_effect=["oops", "001 234", ""]), \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(connection._read_code(), CODE)
             with self.assertRaises(KeyboardInterrupt):
@@ -119,15 +185,83 @@ class Codes(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             scanners.describe(reg, [DEVICE])
-            scanners.code_instructions(UNIT)
+            scanners.code_instructions(DEVICE, record["label"])
             scanners.paired(reg, UNIT)
         self.assertIn("Super 8 is paired", out.getvalue())
+        self.assertIn("On Super 8, hold Stop", out.getvalue())
+        self.assertIn("Move the Target Switch on the scanner to its upward position.", out.getvalue())
         self.assertIn(record["destination"], out.getvalue())
         for noise in (UNIT, "fingerprint", "SHA256", "pi@", "known_hosts"):
             self.assertNotIn(noise, out.getvalue())
         record["pending"] = True
         with self.assertRaisesRegex(ValueError, "unfinished"):
             scanners.paired(reg, UNIT)
+
+    def test_arrow_keys_numbers_and_visible_code_on_a_real_terminal(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        saved = termios.tcgetattr(slave)
+        source = """
+from terminal_input import number
+from scanner_connection import _read_code
+rows = ['000001', '000002']
+assert number('choose ', rows=rows)=='2'
+assert number('again ', rows=rows)=='2'
+assert _read_code()=='001234'
+print('finished')
+"""
+        def until(marker):
+            output = b""
+            deadline = time.monotonic() + 4
+            while marker not in output:
+                self.assertTrue(select.select([master], [], [], max(0, deadline - time.monotonic()))[0], output)
+                output += os.read(master, 2048)
+            return output
+        with subprocess.Popen([sys.executable, "-B", "-c", source], cwd=scanners.HERE, stdin=slave,
+                              stdout=slave, stderr=slave) as child:
+            try:
+                until(b"choose ")
+                os.write(master, b"\x1b[B\x1b[A2\r")
+                self.assertNotIn(b"^[[", until(b"again "))
+                os.write(master, b"\x1bOB\r")
+                until(b"6 digits")
+                os.write(master, b"001 235\x7f4")
+                until(b"001 234")
+                os.write(master, b"\r")
+                self.assertIn(b"\x1b[2K", until(b"finished"))
+                self.assertEqual(child.wait(timeout=4), 0)
+                restored = termios.tcgetattr(slave)
+                # macOS may set the transient PENDIN flag on leaving cbreak.
+                restored[3] &= ~getattr(termios, "PENDIN", 0)
+                saved[3] &= ~getattr(termios, "PENDIN", 0)
+                self.assertEqual(restored, saved)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+    def test_automatic_display_and_unnamed_scanners(self):
+        reg = scanners.Registry()
+        reg.records = {}
+        device = Endpoint(UNIT, alias(UNIT), DEVICE.address, DEVICE.port, available=True)
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(pairing_code, "request_display", return_value=True) as request:
+            scanners.describe(reg, [device])
+            scanners.code_instructions(device, "Super 8")
+            request.assert_called_once_with(device)
+        self.assertIn("Unnamed Scanner CD1234", output.getvalue())
+        self.assertIn("Connect Super 8", output.getvalue())
+        self.assertIn("Enter the six digits", output.getvalue())
+        self.assertNotIn("hold Stop", output.getvalue())
+        with patch.object(pairing_code, "request_display", side_effect=ConnectionRefusedError), redirect_stdout(output):
+            scanners.code_instructions(device, "Super 8")
+        self.assertIn("On Super 8, hold Stop", output.getvalue())
+
+    def test_new_destination_prompt_uses_selected_name(self):
+        with patch("builtins.input", return_value="") as prompt:
+            with self.assertRaisesRegex(ValueError, "No folder"):
+                scanners.folder(None, UNIT, "8 mm")
+            self.assertIn("Drag a destination folder for scans from 8 mm here", prompt.call_args.args[0])
 
     def test_log_never_copies_exceptions_or_ssh_arguments(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(scanners, "LOG_PATH", Path(temp)/"pair.log"), \

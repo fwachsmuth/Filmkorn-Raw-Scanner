@@ -177,7 +177,7 @@ class Installer(unittest.TestCase):
     def test_pairing_app_contains_wired_helper(self):
         with tempfile.TemporaryDirectory() as drive:
             resources = dict(usb._resources(usb.ROOT, Path(drive), paired=False))
-            for entry in ("pairing_code.py", "vendor/six-1.17.0-py2.py3-none-any.whl",
+            for entry in ("terminal_input.py", "pairing_code.py", "vendor/six-1.17.0-py2.py3-none-any.whl",
                           "vendor/srp-1.0.22-py3-none-any.whl"):
                 source = Path(mac.__file__).parent / entry
                 self.assertTrue(source.is_file())

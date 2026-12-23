@@ -312,9 +312,14 @@ def _label(text):
 def display_name():
     if is_paired():
         text = _read(SSH / LABEL)
-        if text and text.isprintable():
+        if text and text != "Filmkorn" and text.isprintable():
             return text[:80]
-    return "Filmkorn"
+    return "Unnamed Scanner"
+
+
+def available():
+    return (not any((SSH / name).exists() for name in (OWNER, JOURNAL, QUARANTINE, "filmkorn_reset"))
+            and not _authorized(scanner_id())[0])
 
 
 def _owner(identifier, control, changes):
@@ -674,8 +679,7 @@ if __name__ == "__main__":
         if sys.argv[1] == "reconcile":
             reconcile(before_ssh=True)
         elif sys.argv[1] == "available":
-            print(int(not any((SSH / name).exists() for name in (OWNER, JOURNAL, QUARANTINE))
-                      and not _authorized(scanner_id())[0]))
+            print(int(available()))
         else:
             print(json.dumps(dispatch(sys.argv[1], json.load(sys.stdin))))
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:

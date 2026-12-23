@@ -117,6 +117,24 @@ class TwoScanners(unittest.TestCase):
         self.assertIn(str(self.folders[B]), out.getvalue())
         self.assertNotIn(str(self.folders[A]), out.getvalue())
 
+    def test_first_pairing_runs_mac_setup_once_then_adds_a_second_scanner(self):
+        args = Namespace(action="pair", path=None)
+        out = io.StringIO()
+        with patch.object(scanners, "receiver", side_effect=[None, RSYNC, RSYNC]), \
+                patch.object(scanners, "mac_login", return_value=MAC), \
+                patch.object(scanners, "SERVER_KEY", self.root / "host.pub"), \
+                patch.object(scanners, "subprocess") as setup, \
+                patch("builtins.input", side_effect=["y", "16 mm", str(self.folders[A]), "y",
+                                                     "8 mm", str(self.folders[B]), "y"]), redirect_stdout(out):
+            self.assertFalse(self.reg.records)
+            for unit in (A, B):
+                scanners.perform(self.reg, unit, self.devices[unit].endpoint, args)
+            setup.run.assert_called_once_with(["bash", str(scanners.HERE / "setup_mac.sh")], check=True)
+        for unit, name in ((A, "16 mm"), (B, "8 mm")):
+            self.assertIn(name + " is paired", out.getvalue())
+            self.assertEqual(self.devices[unit].test()["destination"], str(self.folders[unit]))
+            self.assertEqual((self.root / unit / ".ssh" / manage.LABEL).read_text(), name)
+
     def test_scanner_names_follow_their_own_pairing(self):
         self.pair(A)
         self.pair(B)

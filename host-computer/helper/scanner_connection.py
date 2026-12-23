@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 import errno
-import getpass
 import ipaddress
 import json
 import logging
@@ -11,9 +10,9 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-import warnings
 
 from registry import alias, _public as checked_public
+from terminal_input import number
 
 log = logging.getLogger("filmkorn.pairing")
 log.addHandler(logging.NullHandler())
@@ -31,19 +30,14 @@ def _public(key):
 
 
 def _read_code():
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        prompt = "  Pairing code (6 digits, hidden)   "
-        while True:
-            try:
-                code = getpass.getpass(prompt).replace(" ", "")
-            except getpass.GetPassWarning:
-                raise ValueError("Open the pairing app in Terminal to enter the code privately.") from None
-            if not code:
-                raise KeyboardInterrupt
-            if re.fullmatch("[0-9]{6}", code):
-                return code
-            prompt = "  Enter all six digits or press Return to cancel   "
+    prompt = "  Pairing code (6 digits)   "
+    while True:
+        code = number(prompt).replace(" ", "")
+        if not code:
+            raise KeyboardInterrupt
+        if re.fullmatch("[0-9]{6}", code):
+            return code
+        prompt = "  Enter all six digits or press Return to cancel   "
 
 
 def _verify_scanner(endpoint, pin, code):

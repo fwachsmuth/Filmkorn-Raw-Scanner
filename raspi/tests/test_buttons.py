@@ -10,6 +10,8 @@ import numpy as np
 from test_capture import scanner as pi
 from test_transport import ControllerFixture
 
+enter_pairing = pi._enter_pairing_mode
+
 
 class Board:
     def __init__(self, binary):
@@ -421,6 +423,37 @@ class Buttons(ControllerFixture):
             save.assert_called_once_with(255)
         self.assertGreater(self.board.ticks - before, 3000 * 64)
         self.assertEqual(self.board.motor, 0)
+
+    def test_wired_pairing_opens_private_page_with_transport_stopped(self):
+        requests = MagicMock(waiting=False, deadline=pi.time.monotonic() + 2)
+        requests.poll.side_effect = lambda now, idle: bool(idle and not requests.waiting)
+        check = MagicMock(deferred_code="001234")
+        check.login_requested.is_set.return_value = False
+        self.patch(pi, pairing_requests=requests, pairing_automatic=False, pairing_session=None,
+                   pairing_display=None, pairing_deadline=None, _enter_pairing_mode=enter_pairing,
+                   _can_offer_pairing=lambda: True, _start_pairing_check=MagicMock(return_value=check),
+                   _enable_pairing_password=MagicMock(return_value=True), current_screen="no-host-computer-paired-yet")
+        self.patch(pi.scanner_identity, scanner_id=lambda: "10000000abcd1234")
+        self.patch(pi.manage, display_name=lambda: "Unnamed Scanner", _revoke_otp=MagicMock())
+        self.patch(pi.overlays, pairing=MagicMock(return_value=self.private))
+        pi.state.startup_confirmed = True
+        pi.loop()
+        requests.waiting = True
+        self.press("release")
+        self.assertTrue(pi.pairing_automatic)
+        self.assertEqual(self.board.mode, pi.Page.PAIRING)
+        self.assertEqual(pi.display.mode, pi.monitor.PAIRING_SCREEN)
+        self.assertEqual(self.board.motor, 0)
+        requests.shown.assert_called_once()
+        pi._enable_pairing_password.assert_not_called()
+        check.login_requested.is_set.return_value = True
+        pi.loop()
+        pi._enable_pairing_password.assert_called_once_with("001234", pi.pairing_session)
+        check.login_ready.set.assert_called_once()
+        self.press("back")
+        self.idle()
+        self.assertFalse(pi.pairing_automatic)
+        pi.manage._revoke_otp.assert_called_once()
 
     def test_stop_and_sleep_keep_failed_pairing_revocation_visible(self):
         for action in (lambda: self.press("stop"), pi._enter_sleep_mode):

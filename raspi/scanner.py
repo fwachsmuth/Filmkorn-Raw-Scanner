@@ -131,6 +131,8 @@ pairing_mode = False
 pairing_session = None
 pairing_deadline = None
 pairing_display = None
+pairing_requests = None
+pairing_automatic = False
 logs_mode = False
 logs_in_progress = False
 unpair_in_progress = False
@@ -1456,6 +1458,7 @@ def _enable_pairing_password(code, session):
 
 def _cancel_pairing_mode(redraw=True):
     global pairing_mode, pairing_session, pairing_deadline, pairing_display
+    global pairing_automatic, menu_mode
     if not pairing_mode:
         return
     if pairing_display is not None:
@@ -1471,6 +1474,9 @@ def _cancel_pairing_mode(redraw=True):
                 _show_access_screen([_("pairing.failed"), _("pairing.revoke-error")])
             return
     pairing_mode = False
+    if pairing_automatic:
+        pairing_automatic = menu_mode = False
+        pairing_requests.close()
     pairing_session = pairing_deadline = None
     _reset_sleep_button_state()
     if redraw:
@@ -1481,17 +1487,90 @@ def _cancel_pairing_mode(redraw=True):
 
 
 def _poll_access(now):
+    global pairing_session
     _poll_wifi(now)
     if pairing_mode and pairing_deadline is not None and now >= pairing_deadline:
         _cancel_pairing_mode()
+    elif (pairing_automatic and pairing_display and pairing_display.deferred_code
+          and pairing_display.login_requested.is_set()):
+        # A display request alone never starts a password login.
+        pairing_session = secrets.token_hex(16)
+        code = pairing_display.deferred_code
+        pairing_display.deferred_code = None
+        if (_can_offer_pairing() and _enable_pairing_password(code, pairing_session)
+                and time.monotonic() < pairing_deadline):
+            pairing_display.login_ready.set()
+        else:
+            _cancel_pairing_mode()
 
 
-def _start_pairing_check(unit, code, deadline):
+def _pairing_helper():
     helper = os.path.join(repo_root, "host-computer", "helper")
     if helper not in sys.path:
         sys.path.append(helper)
-    from pairing_code import DisplaySession
-    return DisplaySession(unit, manage._host_key(), code, deadline)
+    import pairing_code
+    return pairing_code
+
+
+def _start_pairing_check(unit, code, deadline):
+    return _pairing_helper().DisplaySession(unit, manage._host_key(), code, deadline,
+                                            defer_login=pairing_automatic)
+
+
+def _can_offer_pairing():
+    if (shutting_down or sleep_mode or no_camera or not overlay_supported or state.scanning
+            or state.calibration or state.roll.continuing or state.transfer.draining
+            or state.needs_setup or mcu_flash_in_progress or update_in_progress):
+        return False
+    try:
+        with manage.idle():
+            return manage.available() and not manage._pending(scanner_identity.scanner_id())
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def _refresh_pairing_requests(paired):
+    global pairing_requests
+    # Unpair restarts the service before its journal disappears. Check again
+    # after startup so a newly unpaired scanner can answer the first request.
+    if paired:
+        if pairing_requests and not pairing_automatic:
+            pairing_requests.close()
+            pairing_requests = None
+    elif pairing_requests is None and state.startup_confirmed:
+        try:
+            if manage.available():
+                pairing_requests = _pairing_helper().DisplayRequests(scanner_identity.scanner_id())
+        except (ImportError, OSError, ValueError):
+            logging.warning("Automatic pairing unavailable. Use SSH / Pairing on the scanner.")
+
+
+def _poll_pairing_request(now):
+    if pairing_requests is None:
+        return
+    panel = state.panel
+    if (pairing_automatic and pairing_display and panel and not panel.event
+            and panel.page == Page.PAIRING and state.displayed_panel == (Page.PAIRING, 0)):
+        pairing_requests.shown()
+    idle = (state.startup_confirmed and panel and not panel.event and panel.page == Page.IDLE
+            and not state.needs_setup and not state.scanning and not state.transfer.draining
+            and not _menu_active() and not state.calibration and not state.roll.continuing
+            and not sleep_mode and not shutting_down and not no_camera and overlay_supported
+            and current_screen in ("no-host-computer-paired-yet", "no-drive-connected",
+                                   "insert-film", "ready-to-scan-local", "no-usb3-drive"))
+    if not pairing_requests.poll(now, idle):
+        return
+    if not _can_offer_pairing():
+        pairing_requests.close()
+        return
+    # Ask the controller to enter Settings. It rejects the request during motion.
+    # Only its confirmed menu event can open the private page.
+    button = monitor.BUTTONS["settings"]
+    try:
+        arduino.write_i2c_block_data(arduino_i2c_address, Command.REMOTE_BUTTON.value,
+                                     [button, button ^ 0xff])
+    except OSError:
+        pairing_requests.close()
 
 
 def _enter_pairing_mode():
@@ -1499,6 +1578,7 @@ def _enter_pairing_mode():
     if pairing_mode or no_camera or not overlay_supported:
         return
     pairing_mode = True
+    pairing_deadline = time.monotonic() + 120
     try:
         unit = scanner_identity.scanner_id()
         label = manage.display_name()
@@ -1507,17 +1587,17 @@ def _enter_pairing_mode():
         _show_access_screen([_("pairing.failed"), _("pairing.ssh-error")])
         return
     code = f"{secrets.randbelow(1000000):06d}"
-    pairing_session = secrets.token_hex(16)
-    if not _enable_pairing_password(code, pairing_session):
+    pairing_session = None if pairing_automatic else secrets.token_hex(16)
+    if pairing_session and not _enable_pairing_password(code, pairing_session):
         _show_access_screen([_("pairing.failed"), _("pairing.ssh-error")])
         return
-    pairing_deadline = time.monotonic() + 120
     try:
         pairing_display = _start_pairing_check(unit, code, pairing_deadline)
     except (OSError, ValueError, ImportError, RuntimeError):
         logging.exception("Could not start the wired pairing check")
         try:
-            manage._revoke_otp(pairing_session)
+            if pairing_session:
+                manage._revoke_otp(pairing_session)
             pairing_session = None
         except (OSError, subprocess.SubprocessError):
             pairing_deadline = time.monotonic() + 2
@@ -1704,7 +1784,7 @@ def _show_menu_screen():
 
 
 def _enter_menu_mode(item_count):
-    global menu_mode, menu_selected, MENU_ITEMS, remote_panel
+    global menu_mode, menu_selected, MENU_ITEMS, remote_panel, pairing_automatic, idle_since
     # Older controllers still select the third slot. Keep subsequent actions aligned
     # until the firmware updates. The oldest controllers omit Remote and report zero.
     MENU_ITEMS = BASE_MENU_ITEMS.copy()
@@ -1716,6 +1796,12 @@ def _enter_menu_mode(item_count):
     logging.info("menu: entering menu mode")
     menu_mode = True
     menu_selected = 0
+    if (pairing_requests and pairing_requests.waiting and time.monotonic() < pairing_requests.deadline
+            and _can_offer_pairing()):
+        pairing_automatic = True
+        idle_since = None
+        _enter_pairing_mode()
+        return
     _show_menu_screen()
 
 def _menu_active():
@@ -2049,6 +2135,8 @@ def _show_tty_warning(text: str):
 
 def _reset_panel():
     global current_screen, menu_mode, target_mode, preview_zoom, raw_preview, pending_overlay
+    if pairing_requests is not None:
+        pairing_requests.close()
     if _menu_active():
         if not _discard_menu():
             return False
@@ -4120,6 +4208,8 @@ def loop():
     _poll_overlay()
     _poll_controller()
     _ack_panel()
+    if pairing_requests is not None:
+        _poll_pairing_request(time.monotonic())
     if (not state.startup_confirmed and not state.needs_setup and not shutting_down
             and state.panel and state.setup_request is None and (no_camera or not state.panel.event)):
         _notify_ready()
@@ -4451,7 +4541,9 @@ class ServiceCycle:
             _poll_target(now)
         if not state.scanning and not shutting_down and now - self.last_usb_check >= 2.0:
             self.last_usb_check = now
-            sync_usb_resources(_is_paired())
+            paired = _is_paired()
+            _refresh_pairing_requests(paired)
+            sync_usb_resources(paired)
         loop()
         if update_mode or update_dialog.mailbox is not None or update_process is not None:
             _poll_update()
@@ -4508,6 +4600,8 @@ if __name__ == '__main__':
         shutting_down = True
         _start_shutdown_timer()
         _cancel_pairing_mode(redraw=False)
+        if pairing_requests is not None:
+            pairing_requests.close()
         _wifi_cancel(redraw=False)
         if state.scanning:
             state.stop_scan()

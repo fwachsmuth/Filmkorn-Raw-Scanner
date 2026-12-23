@@ -5,8 +5,8 @@ also works for one scanner. If you use Internet Sharing, share to the wired
 adapter. Each scanner needs the 1.3 software to appear by ID.
 
 Open Filmkorn Tools → macOS → Pair Filmkorn-Scanner (Mac). The app opens
-Terminal. Choose a scanner by number. Check its ID under SSH / Pairing on
-the scanner if you have several connected.
+Terminal. Choose a scanner by number or use the arrow keys and press Return.
+If you see several unnamed scanners, check the ID under SSH / Pairing.
 
 Already receiving scans on this Mac?
 Choose Import existing pairing first. The app checks the previous SSH keys
@@ -22,12 +22,14 @@ Adding a scanner
    → General → Sharing → Remote Login.
 2. Give the scanner a name and drag an existing folder into Terminal.
    Give each scanner its own folder, even when both use the same drive.
-3. On the scanner, hold Stop for two seconds and open SSH / Pairing.
-   Enter the six digits on the Mac within two minutes. The code stays
-   hidden as you type. If it expires, reopen SSH / Pairing.
-4. Choose Test connection. The scanner sends a small file, checks it and
+3. Look for a code on the selected scanner. If it doesn't appear, hold Stop
+   for two seconds and open Settings → SSH / Pairing. Enter the six digits on
+   the Mac within two minutes. You can see them until you press Return.
+4. Move the Target Switch on the scanner to its upward position.
+   If you changed the scan target in Settings, choose Host Computer or
+   Target Switch there.
+5. Choose Test connection. The scanner sends a small file, checks it and
    removes it. This also copies the scanner name from this Mac to the display.
-   Select Host Computer as the scan destination on the scanner.
    You can close the app while scanning.
 
 If you need help, use Finder → Go → Go to Folder and enter

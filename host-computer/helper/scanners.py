@@ -13,6 +13,7 @@ import sys
 
 from registry import LegacyFolder, Registry
 from scanner_connection import Connection
+from terminal_input import number
 from wired_scanner import discover
 
 HERE = Path(__file__).resolve().parent
@@ -77,9 +78,26 @@ def failure(error):
         print("  Support log   ~/Library/Logs/Filmkorn Scanner/Pairing.log\n", file=sys.stderr)
 
 
-def code_instructions(unit):
-    heading("Connect the scanner")
-    print(f"  On {unit[-6:].upper()}, hold Stop for two seconds.")
+def scanner_name(unit, label, *, show_id=False, full_id=False):
+    code = unit.upper() if full_id else unit[-6:].upper()
+    if not label or label in ("Filmkorn", "Unnamed Scanner"):
+        return "Unnamed Scanner " + code
+    return f"{label}   ·   {code}" if show_id else label
+
+
+def code_instructions(device, label):
+    heading("Connect " + scanner_name(device.id, label, show_id=True))
+    name = scanner_name(device.id, label)
+    if getattr(device, "available", None) is True:
+        try:
+            from pairing_code import request_display
+            if request_display(device):
+                log.info("pairing page opened")
+                print("  Enter the six digits on the scanner display.\n")
+                return
+        except (ImportError, OSError, ValueError) as exc:
+            log.info("manual pairing page (%s, errno=%s)", type(exc).__name__, getattr(exc, "errno", None))
+    print(f"  On {name}, hold Stop for two seconds.")
     print("  Open Settings → SSH / Pairing.\n")
 
 
@@ -87,8 +105,8 @@ def paired(reg, unit):
     record = reg.records[unit]
     if record["pending"]:
         raise ValueError("Pairing is unfinished. Choose Continue pairing.")
-    success(f"{record['label']} is paired. Scans will arrive in", record["destination"])
-    print("  Select Host Computer on the scanner. You can close this window.\n")
+    success(f"{scanner_name(unit, record['label'])} is paired. Scans will arrive in", record["destination"])
+    print("  Move the Target Switch on the scanner to its upward position.\n")
 
 
 def mac_login():
@@ -126,8 +144,9 @@ def yes(prompt):
     return input("  " + prompt + " [y/N] ").strip().lower() in ("y", "yes")
 
 
-def folder(reg, identifier, supplied=None):
-    raw = supplied or input("  Drag the scan folder here and press Return   ").strip()
+def folder(reg, identifier, label, supplied=None):
+    name = scanner_name(identifier, label)
+    raw = supplied or input(f"  Drag a destination folder for scans from {name} here   ").strip()
     if not supplied and not Path(raw).is_dir():
         parts = shlex.split(raw)
         if len(parts) == 1:
@@ -152,10 +171,9 @@ def describe(reg, endpoints, *, detailed=False):
     for index, unit in enumerate(identifiers, 1):
         record = reg.records.get(unit)
         device = devices.get(unit)
-        code = unit[-6:].upper()
-        if sum(other.endswith(unit[-6:]) for other in identifiers) > 1:
-            code = unit.upper()
-        name = record["label"] if record else "Filmkorn"
+        collision = sum(other.endswith(unit[-6:]) for other in identifiers) > 1
+        name = record["label"] if record else None
+        title = scanner_name(unit, name, show_id=True, full_id=collision)
         state = "Offline"
         if device:
             state = ("Connected" if record else
@@ -164,7 +182,7 @@ def describe(reg, endpoints, *, detailed=False):
                 state += "  " + device.version
         if record and record["pending"]:
             state += "  ·  Finish pairing"
-        print(f"  {index:>2}   {name}   ·   {code}    {state}")
+        print(f"  {index:>2}   {title}    {state}")
         if record:
             if detailed:
                 print("       " + record["destination"])
@@ -194,7 +212,8 @@ def choose(reg, endpoints, args):
     elif len(identifiers) == 1 and (args.action != "manage" or not reg.records):
         unit = identifiers[0]
     else:
-        answer = input("\n  Scanner number, [R]efresh or [Q]uit   ").strip().lower()
+        print()
+        answer = number("  Scanner number or ↑↓, [R]efresh, [Q]uit   ", rows=identifiers).strip().lower()
         if answer == "r":
             return "refresh", None
         if answer in ("", "q"):
@@ -231,8 +250,8 @@ def menu(record, online):
 
 def perform(reg, unit, device, args):
     record = reg.records.get(unit)
-    label = record["label"] if record else "Filmkorn"
-    title = f"{label}  {unit[-6:].upper()}"
+    label = record["label"] if record else "Unnamed Scanner"
+    title = scanner_name(unit, label, show_id=True)
     heading(title)
     if record and args.action == "manage":
         print("  " + record["destination"] + "\n")
@@ -280,10 +299,10 @@ def perform(reg, unit, device, args):
         label = input("  Scanner name (optional)   ").strip() or label
         if not label.isprintable() or len(label) > 80:
             raise ValueError("Choose a scanner name up to 80 characters on one line.")
-        destination = folder(reg, unit, args.path)
+        destination = folder(reg, unit, label, args.path)
         if not destination:
             return
-        code_instructions(unit)
+        code_instructions(device, label)
         link.pair(mac_login(), destination, label, path, SERVER_KEY.read_text().removesuffix("\n"))
         paired(reg, unit)
     elif action == "unpair":
@@ -303,7 +322,7 @@ def perform(reg, unit, device, args):
         path = setup()
         if not path:
             return
-        destination = folder(reg, unit, args.path)
+        destination = folder(reg, unit, label, args.path)
         if not destination:
             return
         link.change_destination(destination, path)
