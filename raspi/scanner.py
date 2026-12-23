@@ -41,6 +41,8 @@ from datetime import datetime
 from raw_histogram import (CAMERA_BUFFERS, FULL_RESOLUTION, HALF_RESOLUTION, ExposureCalibration,
                            RawPreview, settled_exposure)
 from usb_resources import sync_host_resources, sync_usb_resources
+import controller_protocol as protocol
+from controller_protocol import Command, Page, PanelStatus, TransportStatus, crc8 as _crc8
 import monitor
 from remote_panel import RemotePanel, wifi_setup_overlay
 import ethernet
@@ -419,117 +421,6 @@ SCREEN_DEFINITIONS = {
         "title_key": "screen.calibrating-motor.title",
     },
 }
-
-class Command(enum.Enum):
-    # Arduino to Raspi. Note we are polling the Arduino though, since we are master.
-    # This is 
-    IDLE = 0
-    PING = 1
-
-    Z1_1 = 2
-    Z3_1 = 3
-    Z10_1 = 4
-    SHOOT_RAW = 5
-    LAMP_OFF = 6
-    LAMP_ON = 7
-    START_SCAN = 8
-    STOP_SCAN = 9
-    SET_EXP = 10
-    SHOW_INSERT_FILM = 11
-    SHOW_READY_TO_SCAN = 12
-    SET_INITVALUES = 13
-    UPDATE_ENTER = 14
-    UPDATE_PREV = 15
-    UPDATE_NEXT = 16
-    UPDATE_CONFIRM = 17
-    UPDATE_CANCEL = 18
-    PAIRING_ENTER = 19
-    PAIRING_EXIT = 20
-    PAIRING_CANCEL = 21
-    LOGS_ENTER = 22
-    LOGS_EXIT = 23
-    UNPAIR_ENTER = 24
-    UNPAIR_PREV = 25
-    UNPAIR_NEXT = 26
-    UNPAIR_CONFIRM = 27
-    UNPAIR_CANCEL = 28
-    AWB_ENTER = 30
-    AWB_PREV = 31
-    AWB_NEXT = 32
-    AWB_CONFIRM = 33
-    AWB_CANCEL = 34
-    TARGET_ENTER = 35
-    TARGET_PREV = 36
-    TARGET_NEXT = 37
-    TARGET_CONFIRM = 38
-    TARGET_CANCEL = 39
-    MENU_ENTER = 40
-    MENU_EXIT = 41
-    MENU_PREV = 42
-    MENU_NEXT = 43
-    MENU_SELECT = 44
-    WIFI_ENTER = 45
-    WIFI_PREV = 46
-    WIFI_NEXT = 47
-    WIFI_CONFIRM = 48
-    WIFI_CANCEL = 49
-    LEGACY_LATENCY_ENTER = 50
-
-    # EEPROM dotfile backup (bidirectional)
-    EEPROM_WRITE_CHUNK = 150  # Offset, data and CRC-8
-    EEPROM_WIPE = 57          # Pi → Arduino: wipe backup magic byte
-    EEPROM_READ_CHECKED = 80  # [offset_hi, offset_lo, length, tag]
-    EEPROM_REPLY = 81         # [tag, offset_hi, offset_lo, data..., CRC-8] or BUSY
-
-    # Motor calibration (bidirectional)
-    CALIB_MOTOR_START  = 61   # Arduino → Pi: calibration starting (Pi shows status screen, exits menu)
-    MOTOR_CALIB_RESULT = 60   # Arduino → Pi: [motorMinDuty] — calibration result to save as dotfile
-
-    WIFI_EXIT = 134
-
-    # Raspi to Arduino. These are handled by i2cReceive() on the Controller side.
-    TELL_INITVALUES = 129 # asks for film load state and exposure pot value (both only get send when they change)
-    ACK_STOP = 130
-    AWB_EXIT = 131
-    TARGET_EXIT = 132
-    TARGET_REENTER = 133  # Re-enter target mode (used when returning from validation error)
-    SCAN_REJECTED = 135   # Decline a pending START and restore the preview lamp.
-    LEGACY_LATENCY_EXIT = 136
-
-    LOCALE_ENTER   = 62   # Arduino → Pi: enter language selection submenu
-    LOCALE_PREV    = 63   # Arduino → Pi
-    LOCALE_NEXT    = 64   # Arduino → Pi
-    LOCALE_CONFIRM = 65   # Arduino → Pi
-    LOCALE_CANCEL  = 66   # Arduino → Pi
-    LOCALE_EXIT    = 137  # Pi → Arduino: exit locale submenu
-
-    # Film-end sensor mode (bidirectional)
-    FILMEND_ENTER    = 67   # Arduino → Pi: enter film-end sensor submenu
-    FILMEND_PREV     = 68   # Arduino → Pi
-    FILMEND_NEXT     = 69   # Arduino → Pi
-    FILMEND_CONFIRM  = 70   # Arduino → Pi
-    FILMEND_CANCEL   = 71   # Arduino → Pi
-    FILMEND_EXIT     = 138  # Pi → Arduino: exit film-end sensor submenu
-
-    # Board revision (bidirectional)
-    BOARD_REV      = 73   # Arduino → Pi: [letter] — board revision letter (ASCII)
-    TELL_BOARD_REV = 139  # Pi → Arduino: request board revision
-    REMOTE_BUTTON = 140
-    NEEDS_SETUP = 82
-    PANEL_EVENT = 83
-    PANEL_STATUS = 147
-    PANEL_ACK = 148
-    READY_FRAME = 141
-    TRANSPORT_STATUS = 142
-    CONFIGURE = 143
-    ARM = 144
-    ABORT_SCAN = 145
-    TOGGLE_EXPOSURE = 74  # Arduino → Pi: long LIGHT with current pot reading
-    REMOTE_ENTER = 75
-    REMOTE_PREV = 76
-    REMOTE_NEXT = 77
-    REMOTE_CONFIRM = 78
-    REMOTE_CANCEL = 79
 
 PID_FILE_PATH = "/tmp/scanner.pid"
 _instance = None
@@ -927,8 +818,8 @@ def _load_motor_calib() -> int:
 
 
 def _motor_calib_result(reply):
-    value = reply[1]
-    if reply[2] != (value ^ 255) or _crc8(reply[:3]) != reply[3]:
+    value = protocol.decode_motor_calibration(reply)
+    if value is None:
         logging.warning("Damaged motor calibration result")
     elif value == 255:
         _save_motor_calib(value)
@@ -3801,40 +3692,15 @@ def tell_arduino(command: Command) -> bool:
     logging.error("Failed to communicate with Arduino after several attempts.")
     return False
 
-def _crc8(data) -> int:
-    crc = 0
-    for value in data:
-        crc ^= value
-        for _ in range(8):
-            crc = ((crc << 1) ^ (0x07 if crc & 0x80 else 0)) & 0xFF
-    return crc
 
-
-class TransportStatus(NamedTuple):
-    flags: int
-    duty: int
-    mode: int
-    token: int
-    sequence: int
-    pot: int
-
-    armed = property(lambda self: bool(self.flags & 1))
-    scanning = property(lambda self: bool(self.flags & 2))
-    lit = property(lambda self: bool(self.flags & 4))
-    stopping = property(lambda self: bool(self.flags & 8))
-    fault = property(lambda self: bool(self.flags & 16))
-    starting = property(lambda self: bool(self.flags & 32))
-    shooting = property(lambda self: bool(self.flags & 64))
-    empty_gate = property(lambda self: bool(self.flags & 128))
-
-
-def _read_transport_status(*, attempts=3, quiet=False):
+def _read_transport_status(*, attempts=3, quiet=False) -> Optional[TransportStatus]:
     reg = Command.TRANSPORT_STATUS.value
     for _ in range(attempts):
         try:
-            data = arduino.read_i2c_block_data(arduino_i2c_address, reg, 13)
-            if len(data) == 13 and data[0] == reg and _crc8(data[:-1]) == data[-1]:
-                return TransportStatus(*struct.unpack("<BBBIHH", bytes(data[1:-1])))
+            data = arduino.read_i2c_block_data(arduino_i2c_address, reg, protocol.TRANSPORT_STATUS_SIZE)
+            status = protocol.decode_transport_status(data)
+            if status is not None:
+                return status
         except OSError:
             pass
     if not quiet:
@@ -3843,8 +3709,7 @@ def _read_transport_status(*, attempts=3, quiet=False):
 
 
 def _transport_write(command, token, extra=b""):
-    data = list(struct.pack("<I", token) + extra)
-    data.append(_crc8([command.value] + data))
+    data = protocol.encode_transport(command, token, extra)
     try:
         arduino.write_i2c_block_data(arduino_i2c_address, command.value, data)
         return True
@@ -3867,11 +3732,6 @@ def _end_transport(command, token):
     return False
 
 
-class Page(enum.IntEnum):
-    # MenuState on the controller
-    IDLE, MAIN, UPDATE, PAIRING, AWB, TARGET, WIFI, LOGS, UNPAIR, LOCALE, FILMEND, REMOTE = range(12)
-
-
 def _panel_page():
     if not menu_mode:
         return Page.IDLE
@@ -3886,28 +3746,13 @@ def _panel_page():
     return Page.MAIN
 
 
-class PanelStatus(NamedTuple):
-    session: int
-    revision: int
-    page: int
-    row: int
-    event: int
-    count: int
-    duty: int
-
-
-def _read_panel_status():
+def _read_panel_status() -> Optional[PanelStatus]:
     reg = Command.PANEL_STATUS.value
     try:
-        data = arduino.read_i2c_block_data(arduino_i2c_address, reg, 14)
+        data = arduino.read_i2c_block_data(arduino_i2c_address, reg, protocol.PANEL_STATUS_SIZE)
     except OSError:
         return None
-    if len(data) != 14 or data[:2] != [reg, 1] or data[-1] != _crc8(data[:-1]):
-        return None
-    panel = PanelStatus(*struct.unpack("<IHBBBBB", bytes(data[2:-1])))
-    if panel.count == len(BASE_MENU_ITEMS) + 1 and panel.row < panel.count and panel.page < len(Page):
-        return panel
-    return None
+    return protocol.decode_panel_status(data, len(BASE_MENU_ITEMS) + 1)
 
 
 def _panel_command():
@@ -3933,10 +3778,7 @@ def _panel_command():
         menu_selected = panel.row
         _show_menu_screen()
         return None
-    if panel.event == Command.MOTOR_CALIB_RESULT.value:
-        result = [panel.event, panel.duty, panel.duty ^ 255]
-        return result + [_crc8(result)]
-    return [panel.event, panel.count, 0, 0]
+    return protocol.panel_reply(panel)
 
 
 def _ack_panel():
@@ -4020,9 +3862,6 @@ def _configure_controller():
     show_screen("controller-error")
 
 
-_SCAN_COMMANDS = (Command.START_SCAN.value, Command.SHOOT_RAW.value, Command.STOP_SCAN.value)
-
-
 def ask_arduino() -> Optional["list[int]"]:
     global arduino, arduino_i2c_address
     # Check if arduino is initialized
@@ -4034,10 +3873,10 @@ def ask_arduino() -> Optional["list[int]"]:
     retry_delay = 0.01 if state.scanning else 0.07
     for attempt in range(max_retries):
         try:
-            response = arduino.read_i2c_block_data(arduino_i2c_address, 0, 5)
-            if (len(response) == 5 and (response[0] ^ response[4]) == 0xFF
-                    and (response[0] not in _SCAN_COMMANDS or _crc8(response[:3]) == response[3])):
-                return response[:4]
+            response = arduino.read_i2c_block_data(arduino_i2c_address, 0, protocol.POLL_SIZE)
+            reply = protocol.decode_poll(response)
+            if reply is not None:
+                return reply
             logging.warning("Discarded damaged I2C reply %s", response)
         except OSError as e:
             # Depending on kernel/driver, a NACK can surface as EREMOTEIO or EIO.
