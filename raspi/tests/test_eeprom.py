@@ -299,7 +299,8 @@ class EEPROM(unittest.TestCase):
         self.bus.read_i2c_block_data.side_effect = [[0xc7]] * 3
         with patch.multiple(scanner, create=True, unpair_mode=True, current_screen="unpair_confirm", unpair_confirmation_selected=1,
                             unpair_confirmation_mode=True, show_update_screen=MagicMock(), state=scanner.State(),
-                            _transfer_busy=lambda: False, sleep=MagicMock()), \
+                            sleep=MagicMock()), \
+                patch.object(scanner.state.transfer, "busy", return_value=False), \
                 patch.object(scanner.scanner_identity, "scanner_id", return_value="1"*16), \
                 patch.multiple(scanner.manage, SSH=self.path.parent / ".ssh", idle=lambda **kw: nullcontext()), \
                 patch.object(scanner.subprocess, "run") as run, patch.object(scanner.os, "remove") as remove, \

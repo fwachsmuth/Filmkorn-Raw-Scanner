@@ -34,7 +34,7 @@ class Maintenance(unittest.TestCase):
         self.release = scanner.releases.Release("v1.1.0", "1" * 40)
         self.screen = MagicMock()
         stack.enter_context(patch.multiple(
-            scanner, create=True, state=MagicMock(scanning=False, draining=False), logs_in_progress=False,
+            scanner, create=True, state=scanner.State(), logs_in_progress=False,
             menu_mode=False, update_mode=True, update_in_progress=False, update_process=None,
             update_dialog=scanner.UpdateDialog(tags=(self.release,), choice=self.release, confirmation=1),
             sleep_mode=False, unpair_in_progress=False, shutting_down=False, show_update_screen=self.screen,
@@ -131,7 +131,7 @@ class Maintenance(unittest.TestCase):
 
     def test_sleep_shutdown_and_scan_prevent_handoff(self):
         for owner, attr in ((scanner, "sleep_mode"), (scanner, "shutting_down"),
-                            (scanner.state, "scanning"), (scanner.state, "draining")):
+                            (scanner.state, "scanning"), (scanner.state.transfer, "draining")):
             self.clock.return_value = 1.0
             scanner.update_dialog.choice = self.release
             scanner.update_dialog.confirmation = 1

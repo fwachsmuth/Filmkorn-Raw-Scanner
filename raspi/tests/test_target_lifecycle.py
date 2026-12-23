@@ -60,6 +60,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_paired_host_check_blocks_start_without_a_false_stall(self):
         state = pi.State()
+        state.transfer.busy = MagicMock(return_value=False)
         state.target_failed = True
         probe = MagicMock(target=0, available=False)
         probe.is_alive.return_value = True
@@ -71,7 +72,7 @@ class Lifecycle(unittest.TestCase):
 
         with patch.multiple(pi, create=True, state=state, _selected_route=lambda: 0,
                             _is_paired=lambda: True, _menu_active=lambda: False, menu_mode=False,
-                            _transfer_busy=lambda: False, _roll_conflict=lambda: False,
+                            _roll_conflict=lambda: False,
                             sleep_mode=False, shutting_down=False, ethernet_sync_ready=False,
                             ready_to_scan=False, storage_location=None, current_screen=None,
                             _TargetProbe=MagicMock(return_value=probe), show_screen=display,
@@ -99,12 +100,13 @@ class Lifecycle(unittest.TestCase):
 
     def test_empty_gate_report_during_startup_survives_host_check(self):
         state = pi.State()
+        state.transfer.busy = MagicMock(return_value=False)
         state.target_failed = True
         state.target_probe = MagicMock(target=0, available=True)
         state.target_probe.is_alive.return_value = False
         with patch.multiple(pi, create=True, state=state, _selected_route=lambda: 0,
                             _is_paired=lambda: True, _menu_active=lambda: False, menu_mode=False,
-                            _transfer_busy=lambda: False, sleep_mode=False, shutting_down=False,
+                            sleep_mode=False, shutting_down=False,
                             ethernet_sync_ready=False, ready_to_scan=False, storage_location=None,
                             current_screen="checking-host", last_status_screen=None, filmend_stored_idx=0,
                             show_screen=MagicMock(), _atomic_symlink=MagicMock()), \
@@ -117,12 +119,13 @@ class Lifecycle(unittest.TestCase):
 
     def test_stale_result_cannot_restart_transfers(self):
         state = pi.State()
+        state.transfer.busy = MagicMock(return_value=False)
         state.target_failed = True
         state.target_probe = MagicMock(target=0, available=True)
         state.target_probe.is_alive.return_value = False
         with patch.multiple(pi, create=True, state=state, _selected_route=lambda: 1,
                             storage_location=0, sleep_mode=True, shutting_down=False,
-                            _transfer_busy=lambda: False, _menu_active=lambda: False,
+                            _menu_active=lambda: False,
                             switch_lsyncd_config=MagicMock(), show_screen=MagicMock(),
                             _TargetProbe=MagicMock(), ethernet_sync_ready=False):
             pi._poll_target(1)
@@ -134,6 +137,7 @@ class Lifecycle(unittest.TestCase):
     def test_failed_or_superseded_restart_never_admits_a_roll(self):
         for failure in ("restart", "switch", "shutdown", "unmount"):
             state = pi.State()
+            state.transfer.busy = MagicMock(return_value=False)
             mounted = True
             route = 1
 
@@ -153,7 +157,7 @@ class Lifecycle(unittest.TestCase):
             with self.subTest(failure=failure), patch.multiple(
                     pi, create=True, state=state, _selected_route=lambda: route, _usb_checked=lambda: mounted,
                     storage_location=0, ethernet_sync_ready=True, sleep_mode=False, shutting_down=False,
-                    _transfer_busy=lambda: False, _menu_active=lambda: False, _roll_conflict=lambda: False,
+                    _menu_active=lambda: False, _roll_conflict=lambda: False,
                     _is_paired=lambda: True, _end_transport=MagicMock(), _atomic_symlink=MagicMock(),
                     ready_to_scan=True, show_screen=MagicMock(), sync_usb_resources=MagicMock()), \
                     patch.object(pi.subprocess, "run", side_effect=restart):

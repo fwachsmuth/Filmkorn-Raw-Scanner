@@ -77,8 +77,9 @@ class Buttons(ControllerFixture):
                    target_mode=False, target_validation_error=False, usb3_warning_active=False,
                    power_warning_active=False, last_usb_speed_check=0, usb_speed_warning_logged=False,
                    last_usb_power_check=0, usb_power_warning_logged=False, pairing_exit_pending=False,
-                   default_scaler_crop=None, _transfer_busy=lambda: False, target_validation_failures=[],
+                   default_scaler_crop=None, target_validation_failures=[],
                    RemotePanel=MagicMock(), _enter_pairing_mode=self.pairing)
+        self.patch(pi.state.transfer, busy=lambda root: False)
         self.patch(pi.releases, current_tag=lambda repo: "v1",
                    list_tags=lambda repo, **kwargs: (pi.releases.Release("v2", "2" * 40),))
         self.patch(pi.subprocess, run=MagicMock(return_value=MagicMock(returncode=0)))
@@ -472,7 +473,7 @@ class Buttons(ControllerFixture):
         self.press("ok")
         self.press("down")
         with patch.object(pi, "_reset_settings") as reset:
-            with patch.object(pi, "_transfer_busy", return_value=True):
+            with patch.object(pi.state.transfer, "busy", return_value=True):
                 self.press("ok")
             self.assertNotEqual(pi.current_screen, "unpair_confirm")
             self.press("ok")
@@ -499,7 +500,7 @@ class Buttons(ControllerFixture):
 
     def test_confirmed_reset_restarts_before_any_other_press(self):
         self.settings(9)
-        with patch.object(pi, "_reset_settings") as reset, patch.object(pi, "_transfer_busy", return_value=False), \
+        with patch.object(pi, "_reset_settings") as reset, patch.object(pi.state.transfer, "busy", return_value=False), \
                 patch.object(pi, "unpair_in_progress", False):
             self.press("ok")
             self.press("down")

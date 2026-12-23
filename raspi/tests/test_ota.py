@@ -169,7 +169,7 @@ class Upgrade(unittest.TestCase):
                 patch.multiple(scanner, create=True, repo_root=self.repo,
                                update_process=None, update_in_progress=False, update_mode=True,
                                update_dialog=scanner.UpdateDialog(), shutting_down=False, sleep_mode=False,
-                               state=MagicMock(scanning=False, draining=False),
+                               state=scanner.State(),
                                _show_update_selection=MagicMock(), show_update_screen=MagicMock(),
                                _update_ready=lambda: True):
             scanner.update_dialog.set_tags(releases.list_tags(self.repo, remote=True))

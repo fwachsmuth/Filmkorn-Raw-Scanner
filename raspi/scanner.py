@@ -44,6 +44,7 @@ from update_dialog import UpdateDialog
 import scanner_overlays as overlays
 import scan_transfer
 from scan_roll import DiskWait, Roll
+from transfer_queue import DrainStatus, TransferQueue, has_pending_files
 from roll_receiver import usb_volume
 import storage_guard
 from pairing import manage
@@ -292,11 +293,7 @@ class State:
     def __init__(self):
         self.roll = Roll(FPS_AVG_WINDOW)
         self.scanning = False
-        self.scan_lock = None
-        self.draining = False
-        self.pending_count = 0
-        self.flush = None
-        self.recovering = False
+        self.transfer = TransferQueue()
         self.needs_setup = False
         self.startup_confirmed = False
         self.wake_deadline = None
@@ -383,7 +380,7 @@ class State:
                 self.stop_scan()
             else:
                 _end_transport(Command.SCAN_REJECTED, status.token)
-                self._release_scan_lock()
+                self.transfer.release_scan_lock()
             show_screen("dng-error")
         finally:
             _target_lock.release()
@@ -452,7 +449,7 @@ class State:
             _end_transport(reject, roll.token)
             show_screen("roll-conflict")
             return False
-        if not roll.continuing and _transfer_busy():
+        if not roll.continuing and self.transfer.busy(RAW_DIRS_PATH):
             _end_transport(reject, roll.token)
             show_screen("waiting-for-files-to-sync")
             return False
@@ -480,32 +477,10 @@ class State:
             _show_ethernet_warning()
             return False
 
-        if not self._hold_scan_lock():
+        if not self.transfer.begin_scan():
             _end_transport(reject, roll.token)
             return False
-        # A sync that started before this continuation cannot cover its new frames.
-        self.flush = None
-        self.pending_count = 0
-        self.draining = False
         return True
-
-    def _hold_scan_lock(self):
-        if self.scan_lock is not None:
-            return True
-        try:
-            self.scan_lock = open(manage.LOCK, "a", opener=lambda path, flags:
-                                  os.open(path, flags | os.O_NOFOLLOW, 0o600))
-            fcntl.flock(self.scan_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            return True
-        except OSError as exc:
-            self._release_scan_lock()
-            logging.warning("Could not lock the transfer queue: %s", exc)
-            return False
-
-    def _release_scan_lock(self):
-        if self.scan_lock is not None:
-            self.scan_lock.close()
-            self.scan_lock = None
 
     def stop_scan(self, arg_bytes=None):
         fault = False
@@ -533,12 +508,12 @@ class State:
         self.roll.last_progress = None
         self.reset_gate()
         with _target_lock:
-            self.draining = self.draining or (self.scanning and self.roll.continuing) or _ramdisk_has_files() or bool(
-                self.roll.path_pattern and (Path(self.roll.path_pattern).parent / scan_transfer.MARKER).exists())
+            self.transfer.check_after_stop(RAW_DIRS_PATH, self.roll.path_pattern,
+                                           continuing=self.scanning and self.roll.continuing)
             self.roll.continuing = False
             self.scanning = False
-            if not self.draining:
-                self._release_scan_lock()
+            if not self.transfer.draining:
+                self.transfer.release_scan_lock()
         self.roll.sequence = None
         self.roll.stop_requested = False
         self.roll.idle_since = None
@@ -550,7 +525,7 @@ class State:
         if fault:
             show_screen("transport-error")
             return
-        if self.draining:
+        if self.transfer.draining:
             show_screen("waiting-for-files-to-sync")
 
 
@@ -717,8 +692,8 @@ def show_screen(message):
 
     if message == "no-drive-connected" and Path("/run/filmkorn-usb.failed").exists():
         message = "usb-check-failed"
-    if state.draining and message in {"insert-film", "ready-to-scan", "ready-to-scan-local",
-                                      "ready-to-scan-net", "no-drive-connected"}:
+    if state.transfer.draining and message in {"insert-film", "ready-to-scan", "ready-to-scan-local",
+                                               "ready-to-scan-net", "no-drive-connected"}:
         last_status_screen = message
         message = "waiting-for-files-to-sync"
     overlay = overlay_cache.get(message)
@@ -907,7 +882,7 @@ def _update_next(_args=None):
 
 def _update_ready():
     try:
-        if (state.scanning or state.draining or logs_in_progress or unpair_in_progress
+        if (state.scanning or state.transfer.draining or logs_in_progress or unpair_in_progress
                 or shutting_down or sleep_mode or not update_mode or update_in_progress):
             raise ValueError("Scanner busy")
         storage_guard.require_tmpfs()
@@ -927,7 +902,7 @@ def _start_update(choice):
     logging.info("update: starting %s at %s", *choice)
     show_update_screen([_("update.updating", tag=choice.tag), _("update.please-wait")])
     update_script = os.path.join(os.path.dirname(__file__), "ota-updating", "update.sh")
-    if shutting_down or sleep_mode or state.scanning or state.draining or not update_mode:
+    if shutting_down or sleep_mode or state.scanning or state.transfer.draining or not update_mode:
         return
     try:
         update_process = subprocess.Popen(
@@ -1240,7 +1215,7 @@ def _target_confirm(_args=None):
         _show_target_selection()
         return
     
-    if state.scanning or _transfer_busy():
+    if state.scanning or state.transfer.busy(RAW_DIRS_PATH):
         show_update_screen([_("screen.waiting-for-files-to-sync.title")])
         return
     logging.info("target: confirmed %s", TARGET_OPTIONS[target_selected][0])
@@ -1711,7 +1686,7 @@ def _unpair_confirm(_args=None):
     if unpair_confirmation_selected == 0:
         _unpair_cancel()
         return
-    if state.scanning or _transfer_busy() or update_in_progress or update_dialog.deadline:
+    if state.scanning or state.transfer.busy(RAW_DIRS_PATH) or update_in_progress or update_dialog.deadline:
         show_update_screen([_("screen.waiting-for-files-to-sync.title")])
         return
     unpair_in_progress = True
@@ -1899,9 +1874,9 @@ def _set_overlay(overlay):
     if pairing_mode or wifi_mode:
         _set_private_overlay(overlay)
         return
-    if state.draining and preview_size:
+    if state.transfer.draining and preview_size:
         route = "USB" if storage_location == 1 else "Ethernet"
-        label = f"{route} · {state.pending_count or '…'}"
+        label = f"{route} · {state.transfer.pending_count or '…'}"
         try:
             pending = scan_transfer.ERROR.read_text().splitlines()
             if pending:
@@ -2145,7 +2120,7 @@ def _reset_panel():
 def _enter_sleep_mode():
     global sleep_mode, preview_started, camera_running
     global preview_zoom, raw_preview, shutter_speed
-    if (update_in_progress or state.scanning or logs_in_progress or _transfer_busy()
+    if (update_in_progress or state.scanning or logs_in_progress or state.transfer.busy(RAW_DIRS_PATH)
             or (state.target_probe and state.target_probe.is_alive())):
         logging.info("Sleep deferred until file transfer finishes")
         return
@@ -2458,8 +2433,8 @@ class _TargetProbe(threading.Thread):
 
 
 def _poll_target(now):
-    if (state.scanning or sleep_mode or shutting_down or (state.roll.continuing and state.recovering)
-            or _transfer_busy() or _menu_active()):
+    if (state.scanning or sleep_mode or shutting_down or (state.roll.continuing and state.transfer.recovering)
+            or state.transfer.busy(RAW_DIRS_PATH) or _menu_active()):
         return TargetOutcome.BUSY
     route = _selected_route()
     probe = state.target_probe
@@ -2518,7 +2493,7 @@ def _check_roll_conflict():
         if not _menu_active() and current_screen != "roll-conflict":
             show_screen("roll-conflict")
         return True
-    if not state.scanning and current_screen == "roll-conflict" and not _transfer_busy():
+    if not state.scanning and current_screen == "roll-conflict" and not state.transfer.busy(RAW_DIRS_PATH):
         show_ready_to_scan()
     return False
 
@@ -2528,84 +2503,35 @@ def _selected_route():
     return GPIO.input(5) if value == 2 else value
 
 
-def _pending_files():
-    def failed(exc):
-        raise exc
-
-    for folder, _, files in os.walk(RAW_DIRS_PATH, onerror=failed):
-        for name in files:
-            if name != scan_transfer.MARKER or not scan_transfer.ROLL.fullmatch(os.path.basename(folder)):
-                yield name
-
-
-def _ramdisk_has_files():
-    try:
-        return next(_pending_files(), None) is not None
-    except OSError:
-        return True
-
-
-def _transfer_busy():
-    return state.draining or _ramdisk_has_files()
-
-
-class _TransferSync(threading.Thread):
-    successful = False
-
-    def run(self):
-        try:
-            os.sync()
-        except OSError:
-            logging.exception("Final sync failed. Keeping the scan lock until the next attempt.")
-        else:
-            self.successful = True
-
-
 def _poll_transfer():
     if state.scanning or sleep_mode or shutting_down:
         return
-    count = 0
-    conflict = False
+    transfer = state.transfer
     try:
-        for name in _pending_files():
-            if name == scan_transfer.CONFLICT:
-                conflict = True
-            else:
-                count += 1
+        status = transfer.poll(RAW_DIRS_PATH)
     except OSError:
         show_screen("storage-error")
         return
-    if count or conflict:
-        state.draining = True
-        state._hold_scan_lock()
-        state.pending_count = count
-        state.flush = None
+    if status == DrainStatus.PENDING:
         if not _menu_active():
             show_screen(current_screen if current_screen in SCAN_BLOCKING_SCREENS else "waiting-for-files-to-sync")
         return
-    if not state.draining:
-        return
-    state.pending_count = 0
-    if state.flush is None:
+    if status == DrainStatus.NEEDS_SYNC:
         # Keep polling the controller while the kernel finishes writing.
         if current_screen == "waiting-for-files-to-sync" or current_screen in SCAN_BLOCKING_SCREENS:
             show_screen(current_screen)
-        state.flush = _TransferSync(daemon=True)
-        state.flush.start()
+        transfer.start_sync()
         return
-    if state.flush.is_alive():
-        return
-    if not state.flush.successful:
-        state.flush = None
+    if status == DrainStatus.SYNC_FAILED:
         show_screen("storage-error")
         return
+    if status != DrainStatus.SYNCED:
+        return
     with _target_lock:
-        state.flush = None
-        state.draining = False
-        state._release_scan_lock()
+        transfer.finish_drain()
         route = _selected_route()
-        if not state.roll.continuing and (state.recovering or route != storage_location):
-            state.recovering = False
+        if not state.roll.continuing and (transfer.recovering or route != storage_location):
+            transfer.recovering = False
             state.target_failed = True
             state.retry_target_at = 0
         elif not _menu_active() and current_screen in SCAN_BLOCKING_SCREENS:
@@ -2628,7 +2554,7 @@ def show_ready_to_scan():
         return
     if state.target_failed:
         ready_to_scan = False
-        if state.draining:
+        if state.transfer.draining:
             show_screen("waiting-for-files-to-sync")
         else:
             _await_target(_selected_route())
@@ -3353,7 +3279,7 @@ def _probe_remote_path(user_and_host: str, scan_destination: str):
 def switch_lsyncd_config(route: int) -> TargetOutcome:
     global ready_to_scan
     with _target_lock:
-        if state.scanning or sleep_mode or shutting_down or _transfer_busy():
+        if state.scanning or sleep_mode or shutting_down or state.transfer.busy(RAW_DIRS_PATH):
             return TargetOutcome.BUSY
         outcome = _switch_lsyncd_config(route)
     if outcome is TargetOutcome.FAILED:
@@ -3459,8 +3385,7 @@ def check_available_disk_space():
 
 def _recover_transfer():
     global storage_location, ethernet_sync_ready
-    state.draining = state.recovering = True
-    state._hold_scan_lock()
+    state.transfer.begin_recovery()
     active = os.path.realpath(LSYNCD_ACTIVE_CONF)
     if active not in (LSYNCD_CONF_LOCAL, LSYNCD_CONF_NET):
         logging.error("Cannot identify the target for pending frames")
@@ -4198,7 +4123,7 @@ def setup():
         _camera_offline()
 
     # A service restart can leave an earlier roll waiting in the same RAM disk.
-    if _ramdisk_has_files():
+    if has_pending_files(RAW_DIRS_PATH):
         _recover_transfer()
     else:
         state.target_failed = True
@@ -4216,7 +4141,7 @@ def setup():
     # Show a first screen to indicate we are running.
     # Only require host pairing when the active target is the host computer (storage_location == 0).
     # USB and GPIO5-pointing-to-USB targets don't need a paired host to be ready.
-    if state.draining:
+    if state.transfer.draining:
         show_screen("waiting-for-files-to-sync")
     elif state.requested_target != 0 or _is_paired():
         show_ready_to_scan()
@@ -4228,7 +4153,7 @@ def setup():
 def _check_pairing_file_mtimes() -> None:
     """Detect externally-written pairing files and trigger EEPROM backup when they change."""
     global _eeprom_pairing_mtimes, _eeprom_last_mtime_check
-    if state.scanning or state.draining or state.roll.continuing or _menu_active():
+    if state.scanning or state.transfer.draining or state.roll.continuing or _menu_active():
         return
     now = time.monotonic()
     if now - _eeprom_last_mtime_check < EEPROM_PAIRING_MTIME_INTERVAL:
