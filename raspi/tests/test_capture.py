@@ -1704,7 +1704,8 @@ class Capture(unittest.TestCase):
         self.assertNotEqual(self.controls["ExposureTime"], locked)
         badge = self.camera.set_overlay.call_args.args[0]
         self.assertTrue(badge[:40, :120, 3].any())
-        self.assertFalse((badge[:, :, :3] == [255, 206, 73]).all(axis=2).any())
+        # The transfer icon on the right can still show gold contacts.
+        self.assertFalse((badge[:40, :120, :3] == [255, 206, 73]).all(axis=2).any())
 
     def test_confirmed_exposure_survives_restart_until_manual_reset(self):
         cmd = scanner.Command

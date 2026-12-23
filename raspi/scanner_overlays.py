@@ -599,7 +599,7 @@ def _draw_ethernet(draw, x, y):
     draw.rectangle((x + 3, y + 3, x + 20, y + 11), fill="black")
     draw.rectangle((x + 8, y + 12, x + 15, y + 14), fill="black")
     for dx in (5, 9, 13, 17):
-        draw.rectangle((x + dx, y + 3, x + dx + 1, y + 7), fill="white")
+        draw.rectangle((x + dx, y + 3, x + dx + 1, y + 7), fill="#ffce49")
 
 
 def _draw_usb(draw, x, y):
