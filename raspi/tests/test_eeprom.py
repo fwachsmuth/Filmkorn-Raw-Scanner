@@ -298,7 +298,7 @@ class EEPROM(unittest.TestCase):
     def test_reset_stops_before_deleting_files_if_wipe_fails(self):
         self.bus.read_i2c_block_data.side_effect = [[0xc7]] * 3
         with patch.multiple(scanner, create=True, unpair_mode=True, current_screen="unpair_confirm", unpair_confirmation_selected=1,
-                            unpair_confirmation_mode=True, show_update_screen=MagicMock(), state=scanner.State(),
+                            show_update_screen=MagicMock(), state=scanner.State(),
                             sleep=MagicMock()), \
                 patch.object(scanner.state.transfer, "busy", return_value=False), \
                 patch.object(scanner.scanner_identity, "scanner_id", return_value="1"*16), \

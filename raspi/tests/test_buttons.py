@@ -60,10 +60,10 @@ class Buttons(ControllerFixture):
     def setUp(self):
         self.patch(pi, create=True, arduino_i2c_address=42, arduino=None, camera=MagicMock(),
                    controls=MagicMock(), Transform=MagicMock(), Preview=MagicMock(),
-                   no_camera=False, state=pi.State(), display=pi.monitor.Monitor(), ssh_subprocess=None,
+                   no_camera=False, state=pi.State(), display=pi.monitor.Monitor(),
                    _check_pairing_file_mtimes=MagicMock(), GPIO=MagicMock(),
                    current_screen="insert-film", idle_since=None, sleep_mode=False,
-                   last_status_screen=None, ready_screen_polling=True, ready_to_scan=False,
+                   last_status_screen=None, ready_to_scan=False,
                    overlay_cache={}, overlay_supported=True, pending_overlay=None, overlay_ready=True,
                    overlay_retry_count=0, preview_started=True, camera_running=True, storage_location=0,
                    preview_size=(640, 480), shutter_speed=None, last_shutter_value=None,
@@ -72,11 +72,11 @@ class Buttons(ControllerFixture):
                    preview_zoom=0, raw_preview=None,
                    filmend_stored_idx=0, awb_stored_idx=0, target_stored_idx=0, sleep=MagicMock(),
                    menu_selected=0, menu_scroll_offset=0, remote_panel=None, MENU_ITEMS=pi.BASE_MENU_ITEMS,
-                   menu_mode=False, unpair_mode=False, unpair_confirmation_mode=False, active_setting=None,
+                   menu_mode=False, unpair_mode=False, active_setting=None,
                    wifi_mode=False, update_mode=False, update_dialog=pi.UpdateDialog(), pairing_mode=False,
                    target_mode=False, target_validation_error=False, usb3_warning_active=False,
                    power_warning_active=False, last_usb_speed_check=0, usb_speed_warning_logged=False,
-                   last_usb_power_check=0, usb_power_warning_logged=False, pairing_exit_pending=False,
+                   last_usb_power_check=0, usb_power_warning_logged=False,
                    default_scaler_crop=None, target_validation_failures=[],
                    RemotePanel=MagicMock(), _enter_pairing_mode=self.pairing)
         self.patch(pi.state.transfer, busy=lambda root: False)

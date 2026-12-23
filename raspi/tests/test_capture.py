@@ -91,7 +91,7 @@ class Capture(unittest.TestCase):
             arduino=MagicMock(), arduino_i2c_address=42,
             current_resolution_switch=1, GPIO=self.gpio, last_resolution_label="2K Raw",
             camera_running=True, shutter_speed=None, display=scanner.monitor.Monitor(),
-            last_status_screen=None, ready_to_scan=False, ready_screen_polling=True,
+            last_status_screen=None, ready_to_scan=False,
             RAW_DIRS_PATH=str(queue) + "/", _selected_route=lambda: scanner.storage_location,
             last_shutter_value=None, last_fps_label=None,
             preview_zoom=0, raw_preview=None, current_screen=None,

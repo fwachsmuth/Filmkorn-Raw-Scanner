@@ -37,7 +37,6 @@ import controller_protocol as protocol
 from controller_protocol import Command, Page, PanelStatus, TransportStatus
 import monitor
 from remote_panel import RemotePanel, wifi_setup_overlay
-import ethernet
 import scanner_identity
 import scanner_releases as releases
 from update_dialog import UpdateDialog
@@ -116,7 +115,6 @@ preview_zoom = 0  # Lamp off
 raw_preview = None
 overlay_supported = True
 overlay_retry_count = 0
-last_usb_health_check = 0.0
 usb_speed_warning_logged = False
 usb_power_warning_logged = False
 last_usb_power_check = 0.0
@@ -136,7 +134,6 @@ logs_mode = False
 logs_in_progress = False
 unpair_in_progress = False
 unpair_mode = False
-unpair_confirmation_mode = False
 unpair_confirmation_selected = 0  # 0 = No, 1 = Yes
 AWB_ON, AWB_OFF = 0, 1
 awb_stored_idx = AWB_ON
@@ -1267,7 +1264,6 @@ def _load_wifi_networks() -> list:
     """Load the stored WiFi networks from file. Returns list of dicts with 'ssid' and 'timestamp'."""
     if os.path.exists(WIFI_NETWORKS_FILE):
         try:
-            import json
             with open(WIFI_NETWORKS_FILE, "r") as f:
                 data = json.load(f)
                 return data.get("networks", [])[:5]  # Limit to 5
@@ -1277,8 +1273,6 @@ def _load_wifi_networks() -> list:
 
 def _save_wifi_network(ssid: str):
     """Save a WiFi network to the networks file, keeping only the last 5."""
-    import json
-    import time
     networks = _load_wifi_networks()
     # Remove existing entry for this SSID if present
     networks = [n for n in networks if n.get("ssid") != ssid]
@@ -1549,10 +1543,9 @@ def _enter_logs_mode():
             show_ready_to_scan()
 
 def _enter_unpair_mode():
-    global unpair_mode, unpair_confirmation_mode, unpair_confirmation_selected
+    global unpair_mode, unpair_confirmation_selected
     logging.info("unpair: entering unpair confirmation mode")
     unpair_mode = True
-    unpair_confirmation_mode = True
     unpair_confirmation_selected = 0  # Default to "No"
     _show_unpair_confirmation()
 
@@ -1647,10 +1640,9 @@ def _unpair_confirm():
 
 
 def _unpair_cancel():
-    global unpair_mode, unpair_confirmation_mode
+    global unpair_mode
     logging.info("unpair: canceled by user")
     unpair_mode = False
-    unpair_confirmation_mode = False
     if menu_mode:
         _show_menu_screen()
     else:
@@ -1707,7 +1699,7 @@ def _menu_active():
 
 def _discard_menu():
     global menu_mode, remote_panel, update_mode, active_setting, pending_overlay
-    global target_mode, unpair_mode, unpair_confirmation_mode, logs_mode
+    global target_mode, unpair_mode, logs_mode
     _cancel_pairing_mode(redraw=False)
     if pairing_mode:
         # Keep the error visible until the loop can verify revocation.
@@ -1716,7 +1708,7 @@ def _discard_menu():
     menu_mode = False
     remote_panel = None
     update_mode = False
-    unpair_mode = unpair_confirmation_mode = False
+    unpair_mode = False
     active_setting = None
     target_mode = logs_mode = False
     if wifi_mode:
@@ -3265,22 +3257,6 @@ def _switch_lsyncd_config(route):
     state.host_check_failed = False
     ethernet_sync_ready = not route
     return TargetOutcome.ACTIVE
-
-
-def get_available_disk_space():
-    # Ensure RAW output directory exists
-    try:
-        os.makedirs(RAW_DIRS_PATH, exist_ok=True)
-    except Exception as e:
-        print(f"WARNING: could not create RAW_DIRS_PATH '{RAW_DIRS_PATH}': {e}")
-
-    try:
-        info = os.statvfs(RAW_DIRS_PATH)
-    except FileNotFoundError:
-        # Fallback to root filesystem so the service keeps running
-        info = os.statvfs("/")
-
-    return info.f_bavail * info.f_frsize
 
 
 def check_available_disk_space():
