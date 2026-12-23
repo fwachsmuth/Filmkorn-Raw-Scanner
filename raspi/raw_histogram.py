@@ -62,22 +62,42 @@ def _bayer_order(config):
     return fmt[1:5]
 
 
-def exposure_peak(buffer, config):
-    """Return the brightest local signal above black and any single-site clipping."""
+def _clipped_neighbours(strip):
+    # A 3x3 window includes adjacent colours and the nearest same-colour
+    # sites on the Bayer grid. A lone stuck pixel cannot trigger a retry.
+    hits = (strip == WHITE_LEVEL).view(np.uint8)
+    columns = hits[:-2] + hits[1:-1] + hits[2:]
+    return bool((columns[:, :-2] + columns[:, 1:-1] + columns[:, 2:]).max() >= 2)
+
+
+def exposure_peak(buffer, config, *, flat=False):
+    """Return the brightest local signal above black and whether it clips."""
     _bayer_order(config)
     left, top, right, bottom = calibration_bounds(*config["size"])
     raw = buffer[top:bottom, left * 2:right * 2].view("<u2")
     maximum = raw.max()
     if maximum > WHITE_LEVEL:
         raise ValueError("RAW samples exceed 12 bits")
-    # Average four sites of the same Bayer phase. Slide by one pixel to
-    # cover every colour and both edges. Process strips to bound peak memory.
+    # Slide four same-phase sites over every colour and both edges.
+    # The strips overlap by two rows so every 3x3 window is covered.
+    clipped = flat and maximum == WHITE_LEVEL
     peak = 0
-    for y in range(0, raw.shape[0] - 2, 128):
-        strip = raw[y:y+130]
-        pairs = strip[:-2] + strip[2:]
-        peak = max(peak, int((pairs[:, :-2] + pairs[:, 2:]).max()))
-    return max(0, peak / 4 - BLACK_LEVEL), bool(maximum == WHITE_LEVEL)
+    for y in range(0, raw.shape[0] - 2, 16):
+        strip = raw[y:y+18]
+        if flat:
+            # Keep the four-site mean and strict clipping for empty gates.
+            pairs = strip[:-2] + strip[2:]
+            signal = pairs[:, :-2] + pairs[:, 2:]
+        else:
+            if not clipped and maximum == WHITE_LEVEL and strip.max() == WHITE_LEVEL:
+                clipped = _clipped_neighbours(strip)
+            # The median of four discards one hot or dead site. Of the two
+            # vertical pairs, take the larger low and the smaller high.
+            low = np.minimum(strip[:-2], strip[2:])
+            high = np.maximum(strip[:-2], strip[2:])
+            signal = np.maximum(low[:, :-2], low[:, 2:]) + np.minimum(high[:, :-2], high[:, 2:])
+        peak = max(peak, int(signal.max()))
+    return max(0, peak / (4 if flat else 2) - BLACK_LEVEL), bool(clipped)
 
 
 class ExposureCalibration:
@@ -356,7 +376,7 @@ class RawPreview:
         self.last_exposure = exposure
         self.refresh_at = now + 0.33
         if check_flat:
-            peak, clipped = exposure_peak(buffer, config)
+            peak, clipped = exposure_peak(buffer, config, flat=True)
             return exposure, peak, clipped or any(highlights), any(shadows)
 
     def draw(self, request, mapped_array, *, show_histogram, adjust_wb=True, check_flat=False):

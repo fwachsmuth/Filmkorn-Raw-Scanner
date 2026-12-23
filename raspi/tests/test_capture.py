@@ -2404,7 +2404,7 @@ class Histogram(unittest.TestCase):
                 meta["ExposureTime"] = (lines - 1) * clocks // 840
                 self.assertIsNone(raw_histogram.settled_exposure(meta, size, requested, 0, queued=True))
 
-    def test_single_clipped_site_is_rechecked_before_accepting_a_dim_result(self):
+    def test_transient_clipping_is_rechecked_before_accepting_a_dim_result(self):
         for size in (scanner.HALF_RESOLUTION, scanner.FULL_RESOLUTION):
             meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, size)
             trial = 9998
@@ -2493,7 +2493,41 @@ class Histogram(unittest.TestCase):
                 film[y:y+4:2, x:x+4:2] = 3256
                 self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (3000, False))
         film[0, 0] = 4095
-        self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (3000, True))
+        self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (3000, False))
+        self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config, flat=True), (3000, True))
+
+    def test_isolated_faults_cannot_set_the_peak_or_block_a_lock(self):
+        config = {"size": (32, 260), "format": "SGRBG12"}
+        raw = np.full((260, 40), 4095, dtype="<u2")
+        film = raw[:, 6:30]
+        film[:] = 256
+        film[50, 8] = 4094
+        film[127, 9] = film[129, 18] = 4095
+        self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (0, False))
+        film[:4:2, :4:2] = 3865
+        for value in (0, 4094, 4095):
+            film[0, 0] = value
+            reading = raw_histogram.exposure_peak(raw.view("u1"), config)
+            self.assertEqual(reading, (3609, False))
+            meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, scanner.FULL_RESOLUTION)
+            self.assertEqual(meter.next_shutter(5824, 5800, *reading), 5824)
+            self.assertIsNone(meter.next_shutter(5824, 5800, *reading))
+        film[-1, -1] = 4096
+        with self.assertRaisesRegex(ValueError, "12 bits"):
+            raw_histogram.exposure_peak(raw.view("u1"), config)
+
+    def test_nearby_clipped_sites_still_trigger_backoff_across_strips_and_at_edges(self):
+        config = {"size": (32, 260), "format": "SGRBG12"}
+        raw = np.full((260, 40), 4095, dtype="<u2")
+        film = raw[:, 6:30]
+        for y, x in ((0, 0), (127, 10), (128, 18), (257, 21)):
+            for dy, dx in ((1, 0), (0, 1), (2, 0), (0, 2), (1, 1), (2, 2), (2, -2)):
+                film[:] = 3865
+                film[y, x + max(0, -dx)] = film[y + dy, x + max(0, dx)] = 4095
+                reading = raw_histogram.exposure_peak(raw.view("u1"), config)
+                self.assertTrue(reading[1])
+                meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, scanner.FULL_RESOLUTION)
+                self.assertEqual(meter.next_shutter(5824, 5800, *reading), 2900)
 
     def test_calibration_sees_sky_outside_the_live_histogram(self):
         for width, height, left, right in ((4056, 3040, 730, 3854), (2028, 1520, 366, 1926)):
@@ -2507,7 +2541,8 @@ class Histogram(unittest.TestCase):
                 raw[:4, left:left+4] = 3856
                 self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (3600, False))
                 raw[-1, right-1] = 4095
-                self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (3600, True))
+                self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config), (3600, False))
+                self.assertEqual(raw_histogram.exposure_peak(raw.view("u1"), config, flat=True), (3600, True))
                 after = raw_histogram.measure(raw.view("u1"), config)
                 for a, b in zip(before, after):
                     np.testing.assert_array_equal(a, b)
