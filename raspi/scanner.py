@@ -47,6 +47,7 @@ import scanner_releases as releases
 from update_dialog import UpdateDialog
 import scanner_overlays as overlays
 import scan_transfer
+from scan_roll import DiskWait, Roll
 from roll_receiver import usb_volume
 import storage_guard
 from pairing import manage
@@ -104,7 +105,6 @@ shutdown_timer = None
 shutdown_requested_at = None
 last_fps_label = None
 last_shutter_value = None
-_last_shoot_raw_end_time: Optional[float] = None
 current_resolution_switch = None
 last_resolution_label = None
 last_sleep_toggle = 0.0
@@ -113,7 +113,6 @@ last_sleep_button_state = 1
 last_sleep_button_change = 0.0
 sleep_button_armed = True
 idle_since = None
-_scan_idle_since = None  # monotonic timestamp of first consecutive IDLE during active scan
 SCAN_IDLE_TIMEOUT = 3.0  # seconds of continuous IDLE during scan before re-sending READY
 shutter_speed = None
 preview_zoom = 0  # Lamp off
@@ -296,16 +295,13 @@ class FlatCapture:
 
 class State:
     def __init__(self):
-        self.raws_path: Optional[str] = None
-        self.raw_count = 0
-        self.continue_dir = False
+        self.roll = Roll(FPS_AVG_WINDOW)
         self.scanning = False
         self.scan_lock = None
         self.draining = False
         self.pending_count = 0
         self.flush = None
         self.recovering = False
-        self.token = None
         self.needs_setup = False
         self.startup_confirmed = False
         self.wake_deadline = None
@@ -314,17 +310,13 @@ class State:
         self.setup_request = None
         self.overlay_retry = None
         self.manual_pot = None
-        self.disk_wait = None
-        self.last_progress = None
         self.requested_target = None
         self.target_failed = False
         self.host_check_failed = False
         self.target_probe = None
         self.retry_target_at = 0
         self.preferences_loaded = False
-        self.frame_sequence = None
         self.remote_step_until = 0
-        self.stop_requested = False
         self.calibration = None
         self.locked_pot = None
         self.pot_movement = 0
@@ -332,11 +324,6 @@ class State:
         # Only the film sensor can confirm an empty gate. A missing drive
         # also clears ready_to_scan, even with film in the scanner.
         self.reset_gate()
-        self.fps_history = deque(maxlen=FPS_AVG_WINDOW) if FPS_AVG_WINDOW > 0 else None
-        self.fps_sum = 0.0
-        self.fps_count = 0
-        self.warmup_needed = False
-        self.scan_exposure = None
 
     def reset_gate(self):
         self.gate_empty = False
@@ -344,23 +331,13 @@ class State:
         self.flat_capture = None
         self.flat_dng = None
 
-    def continue_on_start(self, next_frame):
-        self.raw_count = next_frame
-        self.continue_dir = True
-        self.warmup_needed = True
-
-    def frame_saved(self):
-        self.raw_count += 1
-        self.last_progress = time.monotonic()
-        self.frame_sequence = (self.frame_sequence + 1) & 0xffff
-
     def set_raws_path(self):
         queue = Path(RAW_DIRS_PATH)
-        self.raws_path = None
+        self.roll.path_pattern = None
         try:
             target = scan_transfer.Destination(storage_location == 1)
-            if self.continue_dir:
-                folder = target.resume(queue, _resolution_suffix(), self.raw_count)
+            if self.roll.continuing:
+                folder = target.resume(queue, _resolution_suffix(), self.roll.next_frame)
             else:
                 name = datetime.now().strftime("%Y-%m-%d at %H_%M_%S") + _resolution_suffix()
                 folder = target.reserve(queue, name)
@@ -370,8 +347,8 @@ class State:
             self.stop_scan()
             show_screen("roll-conflict" if isinstance(exc, scan_transfer.Conflict) else "storage-error")
             return
-        self.raws_path = os.path.join(folder, "{:08d}.dng")
-        logging.info("Set raws path to %s", self.raws_path)
+        self.roll.path_pattern = os.path.join(folder, "{:08d}.dng")
+        logging.info("Set raws path to %s", self.roll.path_pattern)
 
     def start_scan(self, arg_bytes):
         sequence = int.from_bytes(arg_bytes[:2], "little")
@@ -385,7 +362,7 @@ class State:
             # STOP can supersede START between the poll and the status read.
             return
         if self.scanning:
-            if status.token == self.token and sequence == self.frame_sequence:
+            if status.token == self.roll.token and sequence == self.roll.sequence:
                 say_ready()
             else:
                 logging.error("Controller started another roll during capture")
@@ -402,7 +379,7 @@ class State:
                 or not _target_lock.acquire(blocking=False)):
             _end_transport(Command.SCAN_REJECTED, status.token)
             return
-        self.token = status.token
+        self.roll.token = status.token
         try:
             self._start_checked(status)
         except Exception:
@@ -433,7 +410,7 @@ class State:
             logging.exception("Cannot verify the camera mode")
             show_screen("dng-error")
             return False
-        self.scan_exposure = None
+        self.roll.exposure = None
         return True
 
     def _start_checked(self, status):
@@ -443,35 +420,25 @@ class State:
             show_screen("transport-error")
             return
         if not self._prepare_roll_camera():
-            _end_transport(Command.SCAN_REJECTED, self.token)
+            _end_transport(Command.SCAN_REJECTED, self.roll.token)
             return
         if self.locked_pot is None:
             _exposure_sample([status.pot & 255, status.pot >> 8, 1], idle=True)
         if shutter_speed is None:
             logging.warning("Waiting for the exposure setting before scanning")
-            _end_transport(Command.SCAN_REJECTED, self.token)
+            _end_transport(Command.SCAN_REJECTED, self.roll.token)
             tell_arduino(Command.TELL_INITVALUES)
             return
         if not self._claim_storage(Command.SCAN_REJECTED):
             return
-        if not self.continue_dir:
-            self.raw_count = 1  # Reserve frame zero even when there is no reference.
         self.gate_empty = False
         self.flat_capture = None
         self.scanning = True
-        self.last_progress = time.monotonic()
-        self.frame_sequence = sequence
+        self.roll.begin(sequence)
         self.pot_movement = 0
-        if self.fps_history is not None:
-            self.fps_history.clear()
-        self.fps_sum = 0.0
-        self.fps_count = 0
-        global last_fps_label, _last_shoot_raw_end_time
+        global last_fps_label, sleep_mode
         last_fps_label = None
-        _last_shoot_raw_end_time = None
-        global sleep_mode
         sleep_mode = False
-        self.warmup_needed = True
         set_lamp_on()
         lamp_ready = time.monotonic() + 1.0
         self.set_raws_path()
@@ -485,40 +452,41 @@ class State:
         say_ready()
 
     def _claim_storage(self, reject):
+        roll = self.roll
         if _roll_conflict():
-            _end_transport(reject, self.token)
+            _end_transport(reject, roll.token)
             show_screen("roll-conflict")
             return False
-        if not self.continue_dir and _transfer_busy():
-            _end_transport(reject, self.token)
+        if not roll.continuing and _transfer_busy():
+            _end_transport(reject, roll.token)
             show_screen("waiting-for-files-to-sync")
             return False
-        if not self.continue_dir and storage_location != _selected_route():
+        if not roll.continuing and storage_location != _selected_route():
             logging.warning("The scan target changed. Wait for the new target.")
-            _end_transport(reject, self.token)
+            _end_transport(reject, roll.token)
             return False
         if self.target_failed:
-            _end_transport(reject, self.token)
+            _end_transport(reject, roll.token)
             show_screen("storage-error")
             return False
         if storage_location == 1 and not _usb_checked():
             show_screen("no-drive-connected")
             logging.warning("start_scan: blocked - no USB drive connected")
-            _end_transport(reject, self.token)
+            _end_transport(reject, roll.token)
             return False
         if storage_location == 0 and not _is_paired():
             logging.warning("start_scan: blocked - no host computer paired")
-            _end_transport(reject, self.token)
+            _end_transport(reject, roll.token)
             return False
 
         if storage_location == 0 and (not _is_ethernet_up() or not ethernet_sync_ready):
             logging.warning("start_scan: Ethernet sync is unavailable")
-            _end_transport(reject, self.token)
+            _end_transport(reject, roll.token)
             _show_ethernet_warning()
             return False
 
         if not self._hold_scan_lock():
-            _end_transport(reject, self.token)
+            _end_transport(reject, roll.token)
             return False
         # A sync that started before this continuation cannot cover its new frames.
         self.flush = None
@@ -545,7 +513,6 @@ class State:
             self.scan_lock = None
 
     def stop_scan(self, arg_bytes=None):
-        global _scan_idle_since
         fault = False
         if arg_bytes is not None:
             status = _read_transport_status()
@@ -558,28 +525,28 @@ class State:
                 return
             if not status.stopping or status.sequence != int.from_bytes(arg_bytes[:2], "little"):
                 return
-            fault = status.fault or (self.scanning and status.token != self.token)
+            fault = status.fault or (self.scanning and status.token != self.roll.token)
             fault = not _end_transport(Command.ACK_STOP, status.token) or fault
-            if not self.scanning and not self.continue_dir:
+            if not self.scanning and not self.roll.continuing:
                 if fault:
                     show_screen("transport-error")
                 return
         elif self.scanning:
-            fault = not _end_transport(Command.ABORT_SCAN, self.token)
-        self.token = None
-        self.disk_wait = None
-        self.last_progress = None
+            fault = not _end_transport(Command.ABORT_SCAN, self.roll.token)
+        self.roll.token = None
+        self.roll.disk_wait = None
+        self.roll.last_progress = None
         self.reset_gate()
         with _target_lock:
-            self.draining = self.draining or (self.scanning and self.continue_dir) or _ramdisk_has_files() or bool(
-                self.raws_path and (Path(self.raws_path).parent / scan_transfer.MARKER).exists())
-            self.continue_dir = False
+            self.draining = self.draining or (self.scanning and self.roll.continuing) or _ramdisk_has_files() or bool(
+                self.roll.path_pattern and (Path(self.roll.path_pattern).parent / scan_transfer.MARKER).exists())
+            self.roll.continuing = False
             self.scanning = False
             if not self.draining:
                 self._release_scan_lock()
-        self.frame_sequence = None
-        self.stop_requested = False
-        _scan_idle_since = None
+        self.roll.sequence = None
+        self.roll.stop_requested = False
+        self.roll.idle_since = None
         logging.info("Scanning stopped")
         try:
             set_lamp_off()
@@ -2496,7 +2463,7 @@ class _TargetProbe(threading.Thread):
 
 
 def _poll_target(now):
-    if (state.scanning or sleep_mode or shutting_down or (state.continue_dir and state.recovering)
+    if (state.scanning or sleep_mode or shutting_down or (state.roll.continuing and state.recovering)
             or _transfer_busy() or _menu_active()):
         return TargetOutcome.BUSY
     route = _selected_route()
@@ -2642,7 +2609,7 @@ def _poll_transfer():
         state.draining = False
         state._release_scan_lock()
         route = _selected_route()
-        if not state.continue_dir and (state.recovering or route != storage_location):
+        if not state.roll.continuing and (state.recovering or route != storage_location):
             state.recovering = False
             state.target_failed = True
             state.retry_target_at = 0
@@ -2717,7 +2684,7 @@ def _discard_flat():
 
 def _poll_flat():
     if (not state.gate_empty or preview_zoom != 1 or current_screen or state.scanning
-            or state.continue_dir or sleep_mode or state.calibration or raw_preview is None
+            or state.roll.continuing or sleep_mode or state.calibration or raw_preview is None
             or state.flat_dng is not None or state.flat_failed):
         _cancel_flat()
         return
@@ -3459,16 +3426,11 @@ def get_available_disk_space():
 
     return info.f_bavail * info.f_frsize
 
-class DiskWait:
-    def __init__(self, now):
-        self.started = now
-        self.next_check = now + 0.5
-
 
 def check_available_disk_space():
     """Hold READY while the RAM disk drains. Keep polling STOP in the main loop."""
     now = time.monotonic()
-    wait = state.disk_wait
+    wait = state.roll.disk_wait
     if wait and now < wait.next_check:
         return False
     try:
@@ -3488,12 +3450,12 @@ def check_available_disk_space():
         return False
     if available >= (high if wait else low):
         if wait:
-            state.last_progress = now
-            state.disk_wait = None
+            state.roll.last_progress = now
+            state.roll.disk_wait = None
             clear_overlay()
         return True
     if not wait:
-        state.disk_wait = DiskWait(now)
+        state.roll.disk_wait = DiskWait(now)
         show_screen("waiting-for-files-to-sync")
         return False
     wait.next_check = now + 0.5
@@ -3795,7 +3757,8 @@ def _capture_settled(stop_ns):
     # A queued image can arrive late enough to pass a wall-clock delay.
     cutoff_ns = stop_ns + FILM_SETTLE_NS
     minimum = 1 if current_resolution_switch == 0 else 0
-    if state.warmup_needed:
+    roll = state.roll
+    if roll.warmup_needed:
         minimum = 5
     for _ in range(minimum):
         _capture_before(deadline).release()
@@ -3807,16 +3770,16 @@ def _capture_settled(stop_ns):
         try:
             meta = candidate.get_metadata()
             exposure = settled_exposure(meta, _raw_size(), shutter_speed, cutoff_ns)
-            if exposure is not None and state.scan_exposure in (None, exposure):
-                state.scan_exposure = exposure
-                state.warmup_needed = False
+            if exposure is not None and roll.exposure in (None, exposure):
+                roll.exposure = exposure
+                roll.warmup_needed = False
                 accepted = True
                 return candidate
         finally:
             if not accepted:
                 candidate.release()
     raise RuntimeError(f"No settled exposure at {shutter_speed} µs "
-                       f"(roll={state.scan_exposure}, cutoff={cutoff_ns}, last metadata {meta})")
+                       f"(roll={roll.exposure}, cutoff={cutoff_ns}, last metadata {meta})")
 
 
 def shoot_raw(arg_bytes):
@@ -3829,66 +3792,57 @@ def shoot_raw(arg_bytes):
         _end_transport(Command.ABORT_SCAN, status.token)
         show_screen("transport-error")
         return
-    if sequence != state.frame_sequence:
-        if sequence == ((state.frame_sequence - 1) & 0xffff):
-            logging.debug("Repeated SHOOT %d, frame %d already saved", sequence, state.raw_count - 1)
+    roll = state.roll
+    if sequence != roll.sequence:
+        if sequence == ((roll.sequence - 1) & 0xffff):
+            logging.debug("Repeated SHOOT %d, frame %d already saved", sequence, roll.next_frame - 1)
             say_ready()
         else:
-            logging.warning("Ignoring shot %d, expected %d", sequence, state.frame_sequence)
+            logging.warning("Ignoring shot %d, expected %d", sequence, roll.sequence)
         return
-    global _last_shoot_raw_end_time
     if no_camera or shutter_speed is None or shutting_down or power_warning_active:
         state.stop_scan()
         return
     stop_ns = time.monotonic_ns()
     request = None
     try:
-        if state.continue_dir and not preview_zoom:
+        if roll.continuing and not preview_zoom:
             set_lamp_on()
-        if state.raws_path is None or not os.path.isdir(os.path.dirname(state.raws_path)):
+        if roll.path_pattern is None or not os.path.isdir(os.path.dirname(roll.path_pattern)):
             raise OSError("RAWs path inaccessible")
         camera_start()
         camera.set_controls(_exposure_controls())
         request = _capture_settled(stop_ns)
         status = _read_transport_status()
         if (not status or not status.armed or not status.lit or status.fault
-                or status.token != state.token or status.sequence != sequence
+                or status.token != roll.token or status.sequence != sequence
                 or not (status.shooting or status.stopping)):
-            logging.error("Cannot confirm illumination for frame %d", state.raw_count)
+            logging.error("Cannot confirm illumination for frame %d", roll.next_frame)
             state.stop_scan()
             show_screen("transport-error")
             return
-        save_scan_dng(request, state.raws_path.format(state.raw_count))
+        save_scan_dng(request, roll.path_pattern.format(roll.next_frame))
         display.capture(request)
     except Exception:
-        logging.exception("Could not capture or save frame %d", state.raw_count)
+        logging.exception("Could not capture or save frame %d", roll.next_frame)
         state.stop_scan()
         show_screen("dng-error")
         return
     finally:
         if request is not None:
             request.release()
-    state.frame_saved()
+    roll.frame_saved()
     display.advances += 1
     now = time.time()
-    if _last_shoot_raw_end_time is not None:
-        elapsed_time = now - _last_shoot_raw_end_time
-        fps = 1 / elapsed_time if elapsed_time > 0 else 0.0
-        if state.fps_history is not None:
-            state.fps_history.append(fps)
-            avg_fps = sum(state.fps_history) / len(state.fps_history)
-            avg_count = len(state.fps_history)
-        else:
-            state.fps_sum += fps
-            state.fps_count += 1
-            avg_fps = state.fps_sum / state.fps_count
-            avg_count = state.fps_count
+    if roll.last_frame_time is not None:
+        elapsed_time = now - roll.last_frame_time
+        avg_fps = roll.average_fps(elapsed_time)
         logging.info(
             "One raw with shutter speed %s taken in %.2fs, avg %.1ffps (count %d)",
             _format_shutter_speed(shutter_speed),
             elapsed_time,
             avg_fps,
-            avg_count,
+            roll.fps_count,
         )
         update_fps_overlay(avg_fps)
     else:
@@ -3896,7 +3850,7 @@ def shoot_raw(arg_bytes):
             "One raw with shutter speed %s taken (first frame, fps not yet measured)",
             _format_shutter_speed(shutter_speed),
         )
-    _last_shoot_raw_end_time = now
+    roll.last_frame_time = now
     if status.stopping:
         state.stop_scan(arg_bytes)
     else:
@@ -4071,8 +4025,8 @@ def _send_remote_button(stop_only=False):
     button = display.controls.take(display.context, stop_only)
     if state.scanning and button in monitor.STOP_CODES:
         button = monitor.BUTTONS["stop"]
-        state.stop_requested = True
-    if stop_only and state.stop_requested:
+        state.roll.stop_requested = True
+    if stop_only and state.roll.stop_requested:
         button = monitor.BUTTONS["stop"]
     if button is None or sleep_mode or shutting_down or mcu_flash_in_progress or state.needs_setup:
         return False
@@ -4094,13 +4048,13 @@ def say_ready():
         if state.scanning:
             state.stop_scan()
         return False
-    if _send_remote_button(stop_only=True) or state.stop_requested:
+    if _send_remote_button(stop_only=True) or state.roll.stop_requested:
         return False
     if not state.scanning or not check_available_disk_space():
         return False
-    if not state.continue_dir and state.flat_dng is not None:
+    if not state.roll.continuing and state.flat_dng is not None:
         try:
-            scan_dng.write(state.raws_path.format(0), state.flat_dng)
+            scan_dng.write(state.roll.path_pattern.format(0), state.flat_dng)
         except OSError:
             logging.exception("Could not save the empty gate. Continuing with frame 1.")
         state.flat_dng = None
@@ -4110,9 +4064,9 @@ def say_ready():
         state.stop_scan()
         return False
     # A conflict or Stop can arrive while we write frame zero or resume after a pause.
-    if _check_roll_conflict() or _send_remote_button(stop_only=True) or state.stop_requested:
+    if _check_roll_conflict() or _send_remote_button(stop_only=True) or state.roll.stop_requested:
         return False
-    return _transport_write(Command.READY_FRAME, state.token, struct.pack("<H", state.frame_sequence))
+    return _transport_write(Command.READY_FRAME, state.roll.token, struct.pack("<H", state.roll.sequence))
 
 
 def _apply_preferences():
@@ -4268,7 +4222,7 @@ def setup():
 def _check_pairing_file_mtimes() -> None:
     """Detect externally-written pairing files and trigger EEPROM backup when they change."""
     global _eeprom_pairing_mtimes, _eeprom_last_mtime_check
-    if state.scanning or state.draining or state.continue_dir or _menu_active():
+    if state.scanning or state.draining or state.roll.continuing or _menu_active():
         return
     now = time.monotonic()
     if now - _eeprom_last_mtime_check < EEPROM_PAIRING_MTIME_INTERVAL:
@@ -4298,7 +4252,6 @@ def loop():
 
 
 def _poll_controller():
-    global target_mode, target_validation_error, target_validation_failures, _scan_idle_since
     if mcu_flash_in_progress:
         time.sleep(0.05)
         return
@@ -4336,14 +4289,14 @@ def _poll_controller():
     if received is not None and received[0] == Command.STOP_SCAN.value:
         state.stop_scan(received[1:])
         return
-    if state.scanning and state.disk_wait:
-        if time.monotonic() - state.disk_wait.started >= 60:
+    if state.scanning and state.roll.disk_wait:
+        if time.monotonic() - state.roll.disk_wait.started >= 60:
             state.stop_scan()
             logging.error("Storage pause exceeded one minute")
             show_screen("storage-error")
             return
-    elif state.scanning and state.last_progress is not None:
-        if time.monotonic() - state.last_progress >= 15:
+    elif state.scanning and state.roll.last_progress is not None:
+        if time.monotonic() - state.roll.last_progress >= 15:
             logging.error("No scan progress for 15 seconds")
             state.stop_scan()
             show_screen("transport-error")
@@ -4359,21 +4312,21 @@ def _poll_controller():
     # Log all non-IDLE commands for diagnostics
     if received[0] != Command.IDLE.value:
         logging.debug(f"ask_arduino raw: {received}")
-        _scan_idle_since = None  # got a real command, reset watchdog
+        state.roll.idle_since = None  # got a real command, reset watchdog
     elif state.scanning:
         # Watchdog: if we keep getting IDLE during an active scan, the Arduino
         # may have missed our READY.  Re-send it after SCAN_IDLE_TIMEOUT.
         now = time.monotonic()
-        if _scan_idle_since is None:
-            _scan_idle_since = now
-        elif now - _scan_idle_since >= SCAN_IDLE_TIMEOUT:
+        if state.roll.idle_since is None:
+            state.roll.idle_since = now
+        elif now - state.roll.idle_since >= SCAN_IDLE_TIMEOUT:
             logging.warning("Scan idle watchdog: %.1fs of IDLE during active scan — re-sending READY",
-                            now - _scan_idle_since)
+                            now - state.roll.idle_since)
             if say_ready():
                 logging.info("Scan idle watchdog: READY re-sent successfully")
             else:
                 logging.warning("Scan idle watchdog: failed to re-send READY")
-            _scan_idle_since = now  # reset to avoid spamming, will retry after another timeout
+            state.roll.idle_since = now  # reset to avoid spamming, will retry after another timeout
     try:
         command = Command(received[0])
     except ValueError:
@@ -4672,7 +4625,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     if args.continue_at != -1:
-        state.continue_on_start(args.continue_at)
+        state.roll.continue_on_start(args.continue_at)
 
     try:
         service = ServiceCycle()

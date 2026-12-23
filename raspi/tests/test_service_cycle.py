@@ -57,7 +57,7 @@ class ServiceCycle(unittest.TestCase):
         state.locked_pot = 502
         cmd = pi.Command
         with patch.multiple(pi, shutter_speed=10000, save_scan_dng=MagicMock(),
-                            update_fps_overlay=MagicMock(), _last_shoot_raw_end_time=None), \
+                            update_fps_overlay=MagicMock()), \
                 patch.object(state, "set_raws_path"), patch.object(pi.time, "sleep"), \
                 patch.object(pi.time, "time", return_value=10) as clock:
             capture.send(cmd.START_SCAN, 1)
@@ -65,8 +65,8 @@ class ServiceCycle(unittest.TestCase):
             clock.return_value = 10.25
             capture.send(cmd.SHOOT_RAW, 2)
             pi.update_fps_overlay.assert_called_once_with(4)
-            self.assertEqual(state.scan_exposure, 10000)
-            self.assertFalse(state.warmup_needed)
+            self.assertEqual(state.roll.exposure, 10000)
+            self.assertFalse(state.roll.warmup_needed)
             capture.send(cmd.STOP_SCAN, 3)
 
             capture.token = 0x78563412
@@ -74,9 +74,9 @@ class ServiceCycle(unittest.TestCase):
             pi.arduino.write_i2c_block_data.assert_called_with(
                 42, 141, [0x12, 0x34, 0x56, 0x78, 2, 1, 0x4c])
             self.assertEqual((state.locked_pot, pi.shutter_speed), (502, 10000))
-            self.assertEqual(state.raw_count, 1)
-            self.assertTrue(state.warmup_needed)
-            self.assertIsNone(state.scan_exposure)
+            self.assertEqual(state.roll.next_frame, 1)
+            self.assertTrue(state.roll.warmup_needed)
+            self.assertIsNone(state.roll.exposure)
             clock.return_value = 20
             capture.send(cmd.SHOOT_RAW, 0x102)
             pi.update_fps_overlay.assert_called_once_with(4)

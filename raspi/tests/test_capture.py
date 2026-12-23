@@ -64,7 +64,7 @@ class Capture(unittest.TestCase):
         self.controls = {}
         self.camera.set_controls.side_effect = self.controls.update
         state = scanner.State()
-        self.token = state.token = 0x12345678
+        self.token = state.roll.token = 0x12345678
         self.sequence = 1
         self.flags = 39
         self.addCleanup(state._release_scan_lock)
@@ -73,12 +73,12 @@ class Capture(unittest.TestCase):
         lock = patch.object(scanner.manage, "LOCK", Path(lock_dir.name) / "scan.lock")
         lock.start()
         self.addCleanup(lock.stop)
-        state.raws_path = str(self.path)
+        state.roll.path_pattern = str(self.path)
         queue = Path(lock_dir.name) / "ramdisk"
         queue.mkdir()
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
-            arduino=MagicMock(), arduino_i2c_address=42, _scan_idle_since=None,
+            arduino=MagicMock(), arduino_i2c_address=42,
             current_resolution_switch=1, GPIO=self.gpio, last_resolution_label="2K Raw",
             camera_running=True, shutter_speed=None, display=scanner.monitor.Monitor(),
             last_status_screen=None, ready_to_scan=False, ready_screen_polling=True,
@@ -569,13 +569,12 @@ class Capture(unittest.TestCase):
         request.save_dng.side_effect = lambda out, name: out.write(film)
         self.settled_camera(request)
         scanner.display.snapshot({})
-        with patch.object(scanner, "_last_shoot_raw_end_time", None):
-            for number in (1, 2):
-                self.send(cmd.SHOOT_RAW, number - 1)
-                self.assertEqual(self.path.with_name(f"{number:08d}.dng").read_bytes()[-1], 0)
+        for number in (1, 2):
+            self.send(cmd.SHOOT_RAW, number - 1)
+            self.assertEqual(self.path.with_name(f"{number:08d}.dng").read_bytes()[-1], 0)
         self.assertIs(scanner.display.frame, request.make_array.return_value)
         self.assertEqual(self.path.read_bytes(), flat)
-        self.assertEqual(scanner.state.raw_count, 3)
+        self.assertEqual(scanner.state.roll.next_frame, 3)
 
     def settled_camera(self, request):
         clock = patch.object(scanner.time, "monotonic_ns")
@@ -591,7 +590,7 @@ class Capture(unittest.TestCase):
         scanner.current_resolution_switch = 1
         for speed in (300, 10_000, 10_001, 44_416, 500_000):
             scanner.shutter_speed = speed
-            scanner.state.scan_exposure = None
+            scanner.state.roll.exposure = None
             stop = 5_000_000_000
             stamp = stop + scanner.FILM_SETTLE_NS + speed * 1000
             requests = [MagicMock() for _ in range(5)]
@@ -610,7 +609,7 @@ class Capture(unittest.TestCase):
                                              (1, 500000, 499998, 480000), (0, 500000, 499991, 480000)):
             scanner.current_resolution_switch = mode
             scanner.shutter_speed = speed
-            scanner.state.scan_exposure = None
+            scanner.state.roll.exposure = None
             requests = []
             for actual, gain in ((stale, 1), (measured, 4), (measured, None), (measured, 1),
                                  (measured - 1, 1), (measured, 1)):
@@ -632,7 +631,7 @@ class Capture(unittest.TestCase):
     def test_persistent_gain_error_stops_before_save_or_advance(self):
         scanner.shutter_speed = 300
         scanner.state.scanning = True
-        scanner.state.frame_sequence = 1
+        scanner.state.roll.sequence = 1
         req = self.camera.capture_request.return_value
         req.get_metadata.side_effect = lambda: self._bad_gain_frame()
         with self.assertLogs(level="ERROR"), patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
@@ -640,7 +639,7 @@ class Capture(unittest.TestCase):
         req.save_dng.assert_not_called()
         self.assertEqual(req.release.call_count, 12)
         self.assertFalse(scanner.state.scanning)
-        self.assertEqual(scanner.state.raw_count, 0)
+        self.assertEqual(scanner.state.roll.next_frame, 0)
         scanner._end_transport.assert_any_call(scanner.Command.ABORT_SCAN, self.token)
         scanner.arduino.write_i2c_block_data.assert_not_called()
 
@@ -653,20 +652,20 @@ class Capture(unittest.TestCase):
         for mode, warmup, minimum in ((0, False, 1), (1, False, 0),
                                       (0, True, 5), (1, True, 5)):
             scanner.current_resolution_switch = mode
-            scanner.state.warmup_needed = warmup
+            scanner.state.roll.warmup_needed = warmup
             req = MagicMock()
             req.get_metadata.return_value = {"SensorTimestamp": 100_000_000, "ExposureTime": 5000, "AnalogueGain": 1}
             self.camera.capture_request.return_value = req
             self.assertIs(scanner._capture_settled(0), req)
             self.assertEqual(req.release.call_count, minimum)
-            self.assertFalse(scanner.state.warmup_needed)
+            self.assertFalse(scanner.state.roll.warmup_needed)
 
     def test_missing_or_future_timestamps_stop_without_advancing(self):
         scanner.current_resolution_switch = 0
         state = scanner.state
         scanner.shutter_speed = 44_416
         state.scanning = True
-        state.frame_sequence = 1
+        state.roll.sequence = 1
         req = self.camera.capture_request.return_value
         req.get_metadata.side_effect = [{}, {"ExposureTime": 44_416, "SensorTimestamp": 10**22}] * 6
         with self.assertLogs(level="ERROR"), patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
@@ -700,8 +699,8 @@ class Capture(unittest.TestCase):
             self.send(cmd.SHOOT_RAW, 65534)  # Stale shot.
         save.assert_called_once()
         self.assertEqual(scanner.display.advances, 1)
-        self.assertEqual(state.raw_count, 2)
-        self.assertEqual(state.frame_sequence, 0)
+        self.assertEqual(state.roll.next_frame, 2)
+        self.assertEqual(state.roll.sequence, 0)
         scanner.sleep.assert_not_called()
         token = [0x78, 0x56, 0x34, 0x12]
         first = call(42, 141, token + [255, 255, scanner.protocol.crc8([141] + token + [255, 255])])
@@ -727,7 +726,7 @@ class Capture(unittest.TestCase):
         self.send(cmd.START_SCAN, 4711)
         write = scanner.arduino.write_i2c_block_data
         ready = write.call_args
-        with patch.object(scanner, "_scan_idle_since", scanner.time.monotonic() - 4), self.assertLogs(level="WARNING"):
+        with patch.object(scanner.state.roll, "idle_since", scanner.time.monotonic() - 4), self.assertLogs(level="WARNING"):
             self.send(cmd.IDLE)
         self.assertEqual(write.call_args_list, [ready, ready])
         controls = scanner.display.controls
@@ -747,7 +746,7 @@ class Capture(unittest.TestCase):
         self.send(cmd.SHOOT_RAW, 4711)
         self.camera.capture_request.assert_not_called()
         self.assertFalse(scanner.state.scanning)
-        self.assertFalse(scanner.state.stop_requested)
+        self.assertFalse(scanner.state.roll.stop_requested)
 
     def complete_setup(self):
         self.assertTrue(scanner.state.needs_setup)
@@ -839,7 +838,7 @@ class Capture(unittest.TestCase):
         with patch.object(scanner.scan_dng, "write", write_flat):
             self.send(scanner.Command.START_SCAN, 3)
         scanner.arduino.write_i2c_block_data.assert_called_once_with(42, 140, [5, 250])
-        self.assertTrue(scanner.state.stop_requested)
+        self.assertTrue(scanner.state.roll.stop_requested)
         self.send(scanner.Command.STOP_SCAN, 3)
         self.assertFalse(scanner.state.scanning)
 
@@ -847,7 +846,7 @@ class Capture(unittest.TestCase):
         cmd = scanner.Command
         queue = Path(scanner.RAW_DIRS_PATH)
         scanner.state.set_raws_path = MagicMock()
-        scanner.state.raws_path = str(queue / "{:08d}.dng")
+        scanner.state.roll.path_pattern = str(queue / "{:08d}.dng")
         self.send(cmd.START_SCAN, 3)
         request = self.camera.capture_request.return_value
         self.settled_camera(request)
@@ -917,7 +916,7 @@ class Capture(unittest.TestCase):
             write.assert_not_called()
             self.assertTrue(scanner.state.scanning)
             info.f_bavail = 230_000_000
-            scanner.state.disk_wait.next_check = 0
+            scanner.state.roll.disk_wait.next_check = 0
             self.send(scanner.Command.START_SCAN, 1)
             write.assert_called_once()
             info.f_bavail = 90_000_000
@@ -941,8 +940,8 @@ class Capture(unittest.TestCase):
                 info.f_bavail = free
                 self.send(scanner.Command.START_SCAN, 1)
                 if free > 30_000_000:
-                    scanner.state.disk_wait.started -= 61
-                    scanner.state.disk_wait.next_check = 0
+                    scanner.state.roll.disk_wait.started -= 61
+                    scanner.state.roll.disk_wait.next_check = 0
                     self.send(scanner.Command.START_SCAN, 1)
                 self.assertFalse(scanner.state.scanning)
                 scanner.show_screen.assert_called_with("storage-error")
@@ -954,7 +953,7 @@ class Capture(unittest.TestCase):
         with patch.object(scanner, "check_available_disk_space", disk_space), \
                 patch.object(scanner.os, "statvfs", return_value=info):
             self.send(scanner.Command.START_SCAN, 1)
-        scanner.state.disk_wait.started -= 61
+        scanner.state.roll.disk_wait.started -= 61
         with patch.object(scanner, "ask_arduino", return_value=None), self.assertLogs(level="ERROR"):
             scanner.loop()
         self.assertIsNone(scanner.state.scan_lock)
@@ -1028,7 +1027,7 @@ class Capture(unittest.TestCase):
                 patch.object(scanner.scan_transfer.Destination, "_query", side_effect=OSError), \
                 self.assertLogs(level="ERROR"):
             self.send(scanner.Command.START_SCAN, 1)
-        self.assertIsNone(scanner.state.raws_path)
+        self.assertIsNone(scanner.state.roll.path_pattern)
         self.assertIsNone(scanner.state.scan_lock)
         self.assertFalse(scanner.state.scanning)
         scanner.show_screen.assert_called_with("storage-error")
@@ -1041,8 +1040,8 @@ class Capture(unittest.TestCase):
         roll = Path(scanner.RAW_DIRS_PATH) / "2026-12-22 at 14_32_05 @2K"
         roll.mkdir()
         (roll / scanner.scan_transfer.MARKER).write_text(json.dumps(dict(id="a" * 32, target="usb:1234")))
-        state.continue_dir = state.draining = True
-        state.raw_count = 2
+        state.roll.continuing = state.draining = True
+        state.roll.next_frame = 2
         self.assertTrue(state._hold_scan_lock())
         with patch.multiple(scanner, storage_location=1, _usb_checked=lambda: True), \
                 patch.object(scanner.scan_transfer.Destination, "_query",
@@ -1070,7 +1069,7 @@ class Capture(unittest.TestCase):
         service = scanner.ServiceCycle()
         state = scanner.state
         frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
-        state.raws_path = str(frame.parent / "{:08d}.dng")
+        state.roll.path_pattern = str(frame.parent / "{:08d}.dng")
         self.settled_camera(self.camera.capture_request.return_value)
         events = []
         def poll(now, command, seq, delay):
@@ -1101,7 +1100,7 @@ class Capture(unittest.TestCase):
             poll(4, cmd.START_SCAN, 1, .01)
             poll(4.1, cmd.SHOOT_RAW, 1, .01)
             self.assertTrue(frame.exists())
-            self.assertEqual(state.raw_count, 2)
+            self.assertEqual(state.roll.next_frame, 2)
             poll(4.2, cmd.STOP_SCAN, 1, .1)
             self.assertTrue(state.draining)
             poll(5, cmd.START_SCAN, 2, .1)
@@ -1113,7 +1112,7 @@ class Capture(unittest.TestCase):
             poll(7, cmd.IDLE, 0, .1)
             self.assertIsNone(state.scan_lock)
             poll(8, cmd.START_SCAN, 2, .01)
-            self.assertEqual(state.raw_count, 1)
+            self.assertEqual(state.roll.next_frame, 1)
 
     def test_service_missing_camera_sleep_wake_and_shutdown(self):
         service = scanner.ServiceCycle()
@@ -1210,7 +1209,7 @@ class Capture(unittest.TestCase):
             self.assertTrue(state.draining)
             self.assertEqual(scanner.storage_location, 0)
             self.assertFalse(state._claim_storage(scanner.Command.SCAN_REJECTED))
-            state.continue_dir = True
+            state.roll.continuing = True
             self.assertTrue(state._claim_storage(scanner.Command.ABORT_SCAN))
             self.assertFalse(state.draining)
             self.assertIsNotNone(state.scan_lock)
@@ -1293,7 +1292,7 @@ class Capture(unittest.TestCase):
         self.assertIsNone(scanner.state.flat_capture)
         scanner.state.set_raws_path = MagicMock()
         self.send(cmd.START_SCAN)
-        self.assertEqual(scanner.state.raw_count, 1)
+        self.assertEqual(scanner.state.roll.next_frame, 1)
         self.assertFalse(self.path.exists())
 
     def test_flat_requires_continuous_checked_empty_gate(self):
@@ -1509,14 +1508,14 @@ class Capture(unittest.TestCase):
             self.send(cmd.SET_INITVALUES, 450)
             self.send(cmd.IDLE)
             self.assertIsNone(scanner.state.flat_capture)
-        scanner.state.continue_dir = True
-        scanner.state.raw_count = 73
+        scanner.state.roll.continuing = True
+        scanner.state.roll.next_frame = 73
         self.send(cmd.SHOW_INSERT_FILM)
         self.send(cmd.IDLE)
         self.assertIsNone(scanner.state.flat_capture)
         with patch.object(scanner.state, "set_raws_path"):
             self.send(cmd.START_SCAN)
-        self.assertEqual(scanner.state.raw_count, 73)
+        self.assertEqual(scanner.state.roll.next_frame, 73)
 
     def test_flat_cannot_overwrite_an_existing_file(self):
         cmd = scanner.Command
@@ -1529,7 +1528,7 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b"existing")
         self.assertIsNone(scanner.state.flat_dng)
         self.assertTrue(scanner.state.scanning)
-        self.assertEqual(scanner.state.raw_count, 1)
+        self.assertEqual(scanner.state.roll.next_frame, 1)
 
     def test_failed_roll_directory_never_writes_flat_to_previous_roll(self):
         cmd = scanner.Command
@@ -1938,13 +1937,13 @@ class Capture(unittest.TestCase):
         for selected, size, suffix in ((0, scanner.FULL_RESOLUTION, " @4K"),
                                         (1, scanner.HALF_RESOLUTION, " @2K")):
             scanner.state.flat_dng = b"previous resolution"
-            scanner.state.scan_exposure = 1234
+            scanner.state.roll.exposure = 1234
             self.gpio.input.side_effect = [selected, selected]
             at_reservation = []
 
             def reserve():
                 at_reservation.append((scanner._resolution_suffix(), scanner.state.flat_dng,
-                                       scanner.state.scan_exposure))
+                                       scanner.state.roll.exposure))
 
             with patch.object(scanner.state, "set_raws_path", reserve):
                 self.send(cmd.START_SCAN, 1)
@@ -1970,7 +1969,7 @@ class Capture(unittest.TestCase):
         scanner.arduino.write_i2c_block_data.assert_not_called()
 
     def test_pending_shot_without_start_cannot_adopt_a_roll(self):
-        scanner.state.continue_dir = True
+        scanner.state.roll.continuing = True
         scanner.shutter_speed = 10000
         scanner.state.set_raws_path = MagicMock()
         with self.assertLogs(level="ERROR"):
@@ -2270,15 +2269,15 @@ class Capture(unittest.TestCase):
 
     def test_bad_frame_stops_transport(self):
         self.send(scanner.Command.SET_EXP, 500)
-        scanner.state.scanning = scanner.state.warmup_needed = True
-        scanner.state.frame_sequence = 1
+        scanner.state.scanning = scanner.state.roll.warmup_needed = True
+        scanner.state.roll.sequence = 1
         request = self.camera.capture_request.return_value
         self.settled_camera(request)
         request.save_dng.side_effect = lambda out, name: out.write(b"broken")
         with self.assertLogs(level="ERROR"), patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
             self.send(scanner.Command.SHOOT_RAW, 1)
         self.assertFalse(self.path.exists())
-        self.assertEqual(scanner.state.raw_count, 0)
+        self.assertEqual(scanner.state.roll.next_frame, 0)
         self.assertFalse(scanner.state.scanning)
         scanner._end_transport.assert_any_call(scanner.Command.ABORT_SCAN, self.token)
         scanner.arduino.write_i2c_block_data.assert_not_called()

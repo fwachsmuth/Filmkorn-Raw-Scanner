@@ -60,7 +60,7 @@ class Buttons(ControllerFixture):
     def setUp(self):
         self.patch(pi, create=True, arduino_i2c_address=42, arduino=None, camera=MagicMock(),
                    no_camera=False, state=pi.State(), display=pi.monitor.Monitor(), ssh_subprocess=None,
-                   _check_pairing_file_mtimes=MagicMock(), GPIO=MagicMock(), _scan_idle_since=None,
+                   _check_pairing_file_mtimes=MagicMock(), GPIO=MagicMock(),
                    current_screen="insert-film", idle_since=None, sleep_mode=False,
                    last_status_screen=None, ready_screen_polling=True, ready_to_scan=False,
                    overlay_cache={}, overlay_supported=True, pending_overlay=None, overlay_ready=True,
