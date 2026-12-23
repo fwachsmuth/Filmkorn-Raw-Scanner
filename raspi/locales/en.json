@@ -136,6 +136,8 @@
   "update.warning2": "Please wait and do not remove power.",
 
   "pairing.code-title": "Pairing code",
+  "pairing.connecting": "Connecting to your Mac…",
+  "pairing.restarting": "The scanner is restarting.",
   "pairing.code-hint": "Enter on your Mac within 2 minutes",
   "pairing.failed": "Pairing failed",
   "pairing.revoke-error": "Could not end pairing. Retrying\u2026",

@@ -136,6 +136,8 @@
   "update.warning2": "minuti. Non togliere corrente.",
 
   "pairing.code-title": "Codice di abbinamento",
+  "pairing.connecting": "Connessione al Mac…",
+  "pairing.restarting": "Lo scanner si sta riavviando.",
   "pairing.code-hint": "Inserisci il codice sul Mac entro 2 minuti",
   "pairing.failed": "Abbinamento fallito",
   "pairing.revoke-error": "Abbinamento ancora attivo. Nuovo tentativo\u2026",

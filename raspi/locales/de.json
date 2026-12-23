@@ -136,6 +136,8 @@
   "update.warning2": "Bitte warten, Strom nicht trennen.",
 
   "pairing.code-title": "Pairing-Code",
+  "pairing.connecting": "Verbindung zum Mac…",
+  "pairing.restarting": "Der Scanner startet neu.",
   "pairing.code-hint": "Innerhalb von 2 Minuten am Mac eingeben",
   "pairing.failed": "Pairing fehlgeschlagen",
   "pairing.revoke-error": "Pairing noch aktiv. Neuer Versuch…",

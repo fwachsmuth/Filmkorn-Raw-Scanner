@@ -9,6 +9,11 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 SCREEN_DEFINITIONS = {
+    "connecting-mac": {
+        "icon_name": "hourglass.png",
+        "title_key": "pairing.connecting",
+        "description_key": "pairing.restarting",
+    },
     "checking-host": {
         "icon_name": "hourglass.png",
         "title_key": "target.checking",
@@ -322,6 +327,13 @@ def status(message, translate, *, size):
     rgba = np.array(base, dtype=np.uint8)
     rgba[..., 3] = 255
     return rgba
+
+
+def rgb565(rgba):
+    """Pack an overlay for the Pi's 16-bit console before the camera takes over."""
+    red, green, blue = rgba[:, :, :3].astype(np.uint16).transpose(2, 0, 1)
+    pixels = ((red >> 3) << 11) | ((green >> 2) << 5) | (blue >> 3)
+    return pixels.astype("<u2", copy=False).tobytes()
 
 
 def pairing(label, identifier, code, translate, *, size):

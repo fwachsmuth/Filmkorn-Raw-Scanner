@@ -136,6 +136,8 @@
   "update.warning2": "Espera. No desconectes la alim.",
 
   "pairing.code-title": "C\u00f3digo de emparejamiento",
+  "pairing.connecting": "Conectando con el Mac…",
+  "pairing.restarting": "El escáner se está reiniciando.",
   "pairing.code-hint": "Escribe el código en el Mac en 2 minutos",
   "pairing.failed": "Emparejamiento fallido",
   "pairing.revoke-error": "El emparejamiento sigue activo. Reintentando\u2026",

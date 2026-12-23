@@ -178,6 +178,42 @@ class Capture(unittest.TestCase):
             self.assertRegex(screen.call_args.args[2], "^[0-9]{6}$")
             private.assert_called_once_with(screen.return_value)
 
+    def test_pairing_restart_draws_only_for_active_mac_setup(self):
+        layout = struct.pack("=21I", 800, 480, 800, 480, 0, 0, 16, 0,
+                             11, 5, 0, 5, 6, 0, 0, 5, 0, 0, 0, 0, 0)
+        with tempfile.TemporaryDirectory() as temp, patch.object(scanner.manage, "SSH", Path(temp)), \
+                patch.object(scanner, "_load_locale_setting", return_value="de"), \
+                patch.object(scanner, "_load_locale") as load, patch.object(scanner, "open", create=True) as opened, \
+                patch.object(fcntl, "ioctl", return_value=layout), patch.object(Path, "read_text", return_value="1600"), \
+                patch.object(scanner.overlays, "status", return_value=np.zeros((480, 800, 4), dtype=np.uint8)) as status:
+            self.assertFalse(scanner._show_pairing_restart())
+            (Path(temp) / scanner.manage.JOURNAL).touch()
+            self.assertFalse(scanner._show_pairing_restart())
+            opened.assert_not_called()
+            (Path(temp) / scanner.manage.OWNER).touch()
+            fb = opened.return_value.__enter__.return_value
+            fb.write.return_value = 800 * 480 * 2
+            self.assertTrue(scanner._show_pairing_restart())
+            load.assert_called_once_with("de")
+            status.assert_called_once_with("connecting-mac", scanner._, size=(800, 480))
+            opened.assert_called_once_with("/dev/fb0", "r+b", buffering=0)
+            self.assertEqual(len(fb.write.call_args.args[0]), 800 * 480 * 2)
+
+    def test_pairing_restart_handles_other_displays_and_missing_console(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(scanner.manage, "SSH", Path(temp)), \
+                patch.object(scanner, "_load_locale"), patch.object(scanner, "open", create=True) as opened, \
+                patch.object(fcntl, "ioctl", return_value=bytes(160)), patch.object(Path, "read_text", return_value="0"):
+            for name in (scanner.manage.JOURNAL, scanner.manage.OWNER):
+                (Path(temp) / name).touch()
+            self.assertTrue(scanner._show_pairing_restart())
+            opened.assert_called_with("/dev/tty1", "w")
+            text = opened.return_value.__enter__.return_value.write.call_args.args[0]
+            self.assertIn(scanner._("pairing.connecting"), text)
+            opened.side_effect = OSError
+            self.assertFalse(scanner._show_pairing_restart())
+        colors = np.array([[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]], dtype=np.uint8)
+        self.assertEqual(scanner.overlays.rgb565(colors), struct.pack("<3H", 0xf800, 0x07e0, 0x001f))
+
     def test_host_scan_requires_wired_sync_and_leaves_wifi_alone(self):
         state = scanner.state
         with patch.multiple(scanner, storage_location=0, shutter_speed=10000,

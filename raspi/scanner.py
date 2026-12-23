@@ -2121,6 +2121,37 @@ def clear_tty1():
     except Exception:
         pass
 
+def _show_pairing_restart():
+    """Keep the local display useful until the DRM preview can show the host check."""
+    try:
+        # A pairing or folder change keeps its journal until the service is ready.
+        # Unpair removes the owner before restarting.
+        if not (manage.SSH / manage.JOURNAL).is_file() or not (manage.SSH / manage.OWNER).is_file():
+            return False
+        _load_locale(_load_locale_setting())
+        with open("/dev/fb0", "r+b", buffering=0) as fb:
+            # FBIOGET_VSCREENINFO. Only draw on a packed, unpanned RGB565 console.
+            info = struct.unpack_from("=21I", fcntl.ioctl(fb, 0x4600, bytes(160)))
+            width, height = info[:2]
+            stride = int(Path("/sys/class/graphics/fb0/stride").read_text())
+            if ((width, height) not in ((800, 480), (640, 480)) or stride != width * 2
+                    or info[2:] != (width, height, 0, 0, 16, 0, 11, 5, 0, 5, 6, 0, 0, 5, 0, 0, 0, 0, 0)):
+                raise ValueError("Unsupported console layout")
+            image = overlays.status("connecting-mac", _, size=(width, height))
+            if fb.write(overlays.rgb565(image)) != stride * height:
+                raise OSError("Incomplete console write")
+        logging.info("Displayed Mac connection screen during startup")
+    except Exception as exc:
+        # A missing framebuffer or a different console format must never stop startup.
+        logging.info("Using text for the Mac connection screen (%s)", type(exc).__name__)
+        try:
+            with open("/dev/tty1", "w") as tty:
+                tty.write("\n\n  " + _("pairing.connecting") + "\n  " + _("pairing.restarting") + "\n")
+        except OSError:
+            return False
+    return True
+
+
 def _show_tty_warning(text: str):
     """Print a warning message to tty1 (used when camera is unavailable)."""
     try:
@@ -4069,6 +4100,7 @@ def setup():
     current_version_label = releases.version_label(repo_root)
     if current_version_label:
         logging.info("Version: %s", current_version_label)
+    pairing_screen = _show_pairing_restart()
 
     # Ensure WiFi radio is on at scanner start (user may use captive portal, etc.)
     _wifi_radio_on()
@@ -4147,6 +4179,8 @@ def setup():
 
         preview_size = camera.camera_configuration().get("main", {}).get("size", preview_size)
         _apply_camera_controls()
+        if pairing_screen:
+            clear_tty1()
         camera_start()
         overlay_ready = True
         _apply_overlay_if_ready()

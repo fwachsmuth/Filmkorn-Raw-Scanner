@@ -136,6 +136,8 @@
   "update.warning2": "quelques minutes. Ne pas couper.",
 
   "pairing.code-title": "Code d\u2019appairage",
+  "pairing.connecting": "Connexion au Mac…",
+  "pairing.restarting": "Le scanner redémarre.",
   "pairing.code-hint": "Saisissez ce code sur le Mac sous 2 minutes",
   "pairing.failed": "Appairage \u00e9chou\u00e9",
   "pairing.revoke-error": "Appairage toujours actif. Nouvel essai\u2026",
