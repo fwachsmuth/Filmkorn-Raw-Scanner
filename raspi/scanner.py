@@ -4207,7 +4207,8 @@ def _poll_controller():
     if state.calibration and (time.monotonic() >= state.calibration.deadline or raw_preview is None):
         logging.warning("No usable preview for exposure calibration")
         _end_calibration(failed=True)
-    command = None
+
+    # A reset or STOP takes precedence over timeouts, dialogs and preview work.
     if received is not None and received[0] == Command.NEEDS_SETUP.value:
         if state.scanning:
             state.stop_scan()
@@ -4220,18 +4221,8 @@ def _poll_controller():
     if received is not None and received[0] == Command.STOP_SCAN.value:
         state.stop_scan(received[1:])
         return
-    if state.scanning and state.roll.disk_wait:
-        if time.monotonic() - state.roll.disk_wait.started >= 60:
-            state.stop_scan()
-            logging.error("Storage pause exceeded one minute")
-            show_screen("storage-error")
-            return
-    elif state.scanning and state.roll.last_progress is not None:
-        if time.monotonic() - state.roll.last_progress >= 15:
-            logging.error("No scan progress for 15 seconds")
-            state.stop_scan()
-            show_screen("transport-error")
-            return
+    if state.scanning and _stop_stalled_scan(state.roll):
+        return
     if received is None:
         _cancel_flat()
         return
@@ -4240,24 +4231,13 @@ def _poll_controller():
         received = _panel_command()
         if received is None:
             return
-    # Log all non-IDLE commands for diagnostics
+
     if received[0] != Command.IDLE.value:
         logging.debug(f"ask_arduino raw: {received}")
-        state.roll.idle_since = None  # got a real command, reset watchdog
+        state.roll.idle_since = None
     elif state.scanning:
-        # Watchdog: if we keep getting IDLE during an active scan, the Arduino
-        # may have missed our READY.  Re-send it after SCAN_IDLE_TIMEOUT.
-        now = time.monotonic()
-        if state.roll.idle_since is None:
-            state.roll.idle_since = now
-        elif now - state.roll.idle_since >= SCAN_IDLE_TIMEOUT:
-            logging.warning("Scan idle watchdog: %.1fs of IDLE during active scan — re-sending READY",
-                            now - state.roll.idle_since)
-            if say_ready():
-                logging.info("Scan idle watchdog: READY re-sent successfully")
-            else:
-                logging.warning("Scan idle watchdog: failed to re-send READY")
-            state.roll.idle_since = now  # reset to avoid spamming, will retry after another timeout
+        _retry_idle_scan(state.roll)
+
     try:
         command = Command(received[0])
     except ValueError:
@@ -4265,200 +4245,212 @@ def _poll_controller():
         logging.error(f"Received unknown command byte: {received[0]} (raw: {received})")
         return
 
-    if command is not None:
-        if not state.scanning:
-            _poll_download(command == Command.IDLE and received[3] != 2)
-        if not state.scanning and command in (Command.IDLE, Command.SET_EXP) and received[3] == 2:
-            if time.monotonic() < state.remote_step_until:
-                display.advances += 1
-            state.remote_step_until = 0
-        if command != Command.IDLE or received[3] == 2:
-            _cancel_flat()
-            state.flat_failed = False
-        if state.calibration and command not in (
-            Command.IDLE, Command.SET_EXP, Command.TOGGLE_EXPOSURE
-        ):
-            _end_calibration()
-        if command == Command.IDLE:
-            if received[3] in (1, 2):
-                _exposure_sample(received[1:], idle=True)
-            if received[3] != 2:
-                _poll_flat()
-            return
-        if command == Command.START_SCAN:
-            state.start_scan(received[1:])
-            return
-        if command == Command.SET_INITVALUES:
-            set_init_values(received[1:])
-            return
-        if command == Command.BOARD_REV:
-            if state.setup_request == Command.TELL_BOARD_REV:
-                state.setup_request = None
-            signature = Command.REMOTE_BUTTON.value
-            display.controls.ready = display.controls.enabled and received[2:4] == [signature, signature ^ 255]
-            letter_byte = received[1] if len(received) > 1 else 0
-            if letter_byte:
-                letter = chr(letter_byte)
-                logging.info("board_rev: received '%s' from Arduino", letter)
-                # The remote capability check also returns an ADC reading.
-                # Only first-time board detection should change the EEPROM backup.
-                if _load_board_rev() is None:
-                    _save_board_rev(letter)
-            else:
-                logging.warning("board_rev: received empty revision from Arduino")
-            return
-        # Menu system commands
-        if command == Command.MENU_ENTER:
-            _enter_menu_mode(received[1])
-            return
-        if command in (Command.REMOTE_ENTER, Command.REMOTE_PREV, Command.REMOTE_NEXT,
-                       Command.REMOTE_CONFIRM, Command.REMOTE_CANCEL):
-            _remote_menu(command)
-            return
-        if command == Command.LEGACY_LATENCY_ENTER:
-            _legacy_exit(Command.LEGACY_LATENCY_EXIT)
-            return
-        if command == Command.MENU_EXIT:
-            _exit_menu_mode()
-            return
-        if command == Command.MENU_PREV:
-            _menu_prev()
-            return
-        if command == Command.MENU_NEXT:
-            _menu_next()
-            return
-        if command == Command.MENU_SELECT:
-            _menu_select()
-            return
-        
-        if command == Command.PAIRING_ENTER:
-            logging.info("pairing: received pairing enter command")
-            _enter_pairing_mode()
-            return
-        if command == Command.PAIRING_CANCEL:
-            _cancel_pairing_mode()
-            return
-        if command == Command.LOGS_ENTER:
-            _enter_logs_mode()
-            return
-        if command == Command.UNPAIR_ENTER:
-            _enter_unpair_mode()
-            return
-        if unpair_mode:
-            if command == Command.UNPAIR_CANCEL:
-                _unpair_cancel(received[1:])
-                return
-            func = {
-                Command.UNPAIR_PREV: _unpair_prev,
-                Command.UNPAIR_NEXT: _unpair_next,
-                Command.UNPAIR_CONFIRM: _unpair_confirm,
-            }.get(command, None)
-            if func is not None:
-                func(received[1:])
-            return
-        if command == Command.UPDATE_ENTER:
-            _enter_update_mode()
-            return
-        if update_mode:
-            if command == Command.UPDATE_CANCEL:
-                _update_cancel(received[1:])
-                return
-            if update_dialog.deadline or update_in_progress:
-                return
-            func = {
-                Command.UPDATE_PREV: _update_prev,
-                Command.UPDATE_NEXT: _update_next,
-                Command.UPDATE_CONFIRM: _update_confirm,
-            }.get(command, None)
-            if func is not None:
-                func(received[1:])
-            return
-        if active_setting is not None:
-            _setting_command(command)
-            return
-        if command == Command.AWB_ENTER:
-            _enter_awb_mode()
-            return
-        if command == Command.LOCALE_ENTER:
-            _enter_locale_mode()
-            return
-        if command == Command.FILMEND_ENTER:
-            _enter_filmend_mode()
-            return
-        if command == Command.TARGET_ENTER:
-            _enter_target_mode()
-            return
-        if target_mode:
-            global last_target_unknown_command
-            func = {
-                Command.TARGET_PREV: _target_prev,
-                Command.TARGET_NEXT: _target_next,
-                Command.TARGET_CONFIRM: _target_confirm,
-                Command.TARGET_CANCEL: _target_cancel,
-            }.get(command, None)
-            if func is not None:
-                # Reset tracking when we handle a known command
-                last_target_unknown_command = None
-                func(received[1:])
-            elif command != Command.IDLE:
-                # Only log unknown commands (not IDLE) and only when they change
-                if last_target_unknown_command != command:
-                    logging.warning("target: received unknown command %s (value %d) while in target_mode", command, command.value)
-                    last_target_unknown_command = command
-            return
-        else:
-            # If we receive target commands but target_mode is False, log it
-            if command in (Command.TARGET_PREV, Command.TARGET_NEXT, Command.TARGET_CONFIRM, Command.TARGET_CANCEL):
-                logging.warning("target: received %s but target_mode is False - state mismatch!", command)
-        if command == Command.WIFI_ENTER:
-            _enter_wifi_mode()
-            return
-        if command in (Command.WIFI_PREV, Command.WIFI_NEXT, Command.WIFI_CONFIRM, Command.WIFI_CANCEL):
-            logging.info("wifi: received %s, wifi_mode=%s", command, wifi_mode)
-            if wifi_mode:
-                func = {
-                    Command.WIFI_PREV: _wifi_prev,
-                    Command.WIFI_NEXT: _wifi_next,
-                    Command.WIFI_CONFIRM: _wifi_confirm,
-                    Command.WIFI_CANCEL: _wifi_cancel,
-                }.get(command, None)
-                if func is not None:
-                    func(received[1:])
-            else:
-                logging.warning("wifi: received %s but wifi_mode is False - state mismatch!", command)
-            return
-        if command == Command.CALIB_MOTOR_START:
-            logging.info("motor calib: calibration starting — showing calibrating screen")
-            global menu_mode
-            menu_mode = False
-            show_screen("calibrating-motor")
-            return
-        if command == Command.MOTOR_CALIB_RESULT:
-            menu_mode = False
-            _motor_calib_result(received)
-            return
-        # Using a dict instead of a switch/case, mapping I2C commands to functions
-        func = {
-            Command.Z1_1: set_lamp_on,
-            Command.Z3_1: lambda _: _show_preview(3),
-            Command.Z10_1: lambda _: _show_preview(6),
-            Command.SHOOT_RAW: shoot_raw,
-            Command.LAMP_ON: set_lamp_on,
-            Command.LAMP_OFF: set_lamp_off,
-            Command.SET_EXP: _exposure_sample,
-            Command.TOGGLE_EXPOSURE: toggle_exposure,
-            Command.SHOW_INSERT_FILM: showInsertFilm,
-            Command.SHOW_READY_TO_SCAN: showReadyToScan,
-        }.get(command, None)
+    if not state.scanning:
+        _poll_download(command == Command.IDLE and received[3] != 2)
+    if not state.scanning and command in (Command.IDLE, Command.SET_EXP) and received[3] == 2:
+        if time.monotonic() < state.remote_step_until:
+            display.advances += 1
+        state.remote_step_until = 0
+    if command != Command.IDLE or received[3] == 2:
+        _cancel_flat()
+        state.flat_failed = False
+    if state.calibration and command not in (
+        Command.IDLE, Command.SET_EXP, Command.TOGGLE_EXPOSURE
+    ):
+        _end_calibration()
+    if command == Command.IDLE:
+        if received[3] in (1, 2):
+            _exposure_sample(received[1:], idle=True)
+        if received[3] != 2:
+            _poll_flat()
+        return
+    if command == Command.START_SCAN:
+        state.start_scan(received[1:])
+    elif command == Command.SET_INITVALUES:
+        set_init_values(received[1:])
+    elif command == Command.BOARD_REV:
+        _board_revision(received)
+    elif not _dispatch_settings(command, received):
+        _dispatch_camera(command, received)
 
-        if func is not None:
-            # When any menu/submenu is active, ignore scan-time commands that
-            # would overwrite the menu screen.
-            if _menu_active():
-                logging.debug("Ignoring %s while in menu/submenu mode", command)
-                return
-            func(received[1:])
-# end main control loop
+
+def _stop_stalled_scan(roll):
+    if roll.disk_wait:
+        if time.monotonic() - roll.disk_wait.started >= 60:
+            state.stop_scan()
+            logging.error("Storage pause exceeded one minute")
+            show_screen("storage-error")
+            return True
+    elif roll.last_progress is not None:
+        if time.monotonic() - roll.last_progress >= 15:
+            logging.error("No scan progress for 15 seconds")
+            state.stop_scan()
+            show_screen("transport-error")
+            return True
+    return False
+
+
+def _retry_idle_scan(roll):
+    # Watchdog: if we keep getting IDLE during an active scan, the Arduino
+    # may have missed our READY.  Re-send it after SCAN_IDLE_TIMEOUT.
+    now = time.monotonic()
+    if roll.idle_since is None:
+        roll.idle_since = now
+    elif now - roll.idle_since >= SCAN_IDLE_TIMEOUT:
+        logging.warning("Scan idle watchdog: %.1fs of IDLE during active scan — re-sending READY",
+                        now - roll.idle_since)
+        if say_ready():
+            logging.info("Scan idle watchdog: READY re-sent successfully")
+        else:
+            logging.warning("Scan idle watchdog: failed to re-send READY")
+        roll.idle_since = now  # reset to avoid spamming, will retry after another timeout
+
+
+def _board_revision(received):
+    if state.setup_request == Command.TELL_BOARD_REV:
+        state.setup_request = None
+    signature = Command.REMOTE_BUTTON.value
+    display.controls.ready = display.controls.enabled and received[2:4] == [signature, signature ^ 255]
+    letter_byte = received[1] if len(received) > 1 else 0
+    if letter_byte:
+        letter = chr(letter_byte)
+        logging.info("board_rev: received '%s' from Arduino", letter)
+        # The remote capability check also returns an ADC reading.
+        # Only first-time board detection should change the EEPROM backup.
+        if _load_board_rev() is None:
+            _save_board_rev(letter)
+    else:
+        logging.warning("board_rev: received empty revision from Arduino")
+
+
+def _dispatch_settings(command, received):
+    """Return whether the panel consumed this command, including ignored submenu input."""
+    global menu_mode
+    if command == Command.MENU_ENTER:
+        _enter_menu_mode(received[1])
+    elif command in (Command.REMOTE_ENTER, Command.REMOTE_PREV, Command.REMOTE_NEXT,
+                     Command.REMOTE_CONFIRM, Command.REMOTE_CANCEL):
+        _remote_menu(command)
+    elif command == Command.LEGACY_LATENCY_ENTER:
+        _legacy_exit(Command.LEGACY_LATENCY_EXIT)
+    elif command == Command.MENU_EXIT:
+        _exit_menu_mode()
+    elif command == Command.MENU_PREV:
+        _menu_prev()
+    elif command == Command.MENU_NEXT:
+        _menu_next()
+    elif command == Command.MENU_SELECT:
+        _menu_select()
+    elif command == Command.PAIRING_ENTER:
+        logging.info("pairing: received pairing enter command")
+        _enter_pairing_mode()
+    elif command == Command.PAIRING_CANCEL:
+        _cancel_pairing_mode()
+    elif command == Command.LOGS_ENTER:
+        _enter_logs_mode()
+    elif command == Command.UNPAIR_ENTER:
+        _enter_unpair_mode()
+    elif unpair_mode:
+        if command == Command.UNPAIR_CANCEL:
+            _unpair_cancel(received[1:])
+        elif command == Command.UNPAIR_PREV:
+            _unpair_prev(received[1:])
+        elif command == Command.UNPAIR_NEXT:
+            _unpair_next(received[1:])
+        elif command == Command.UNPAIR_CONFIRM:
+            _unpair_confirm(received[1:])
+    elif command == Command.UPDATE_ENTER:
+        _enter_update_mode()
+    elif update_mode:
+        if command == Command.UPDATE_CANCEL:
+            _update_cancel(received[1:])
+        elif not update_dialog.deadline and not update_in_progress:
+            if command == Command.UPDATE_PREV:
+                _update_prev(received[1:])
+            elif command == Command.UPDATE_NEXT:
+                _update_next(received[1:])
+            elif command == Command.UPDATE_CONFIRM:
+                _update_confirm(received[1:])
+    elif active_setting is not None:
+        _setting_command(command)
+    elif command == Command.AWB_ENTER:
+        _enter_awb_mode()
+    elif command == Command.LOCALE_ENTER:
+        _enter_locale_mode()
+    elif command == Command.FILMEND_ENTER:
+        _enter_filmend_mode()
+    elif command == Command.TARGET_ENTER:
+        _enter_target_mode()
+    elif target_mode:
+        _target_command(command, received)
+    elif command in (Command.TARGET_PREV, Command.TARGET_NEXT, Command.TARGET_CONFIRM, Command.TARGET_CANCEL):
+        logging.warning("target: received %s but target_mode is False - state mismatch!", command)
+    elif command == Command.WIFI_ENTER:
+        _enter_wifi_mode()
+    elif command in (Command.WIFI_PREV, Command.WIFI_NEXT, Command.WIFI_CONFIRM, Command.WIFI_CANCEL):
+        _wifi_command(command, received)
+    elif command == Command.CALIB_MOTOR_START:
+        logging.info("motor calib: calibration starting — showing calibrating screen")
+        menu_mode = False
+        show_screen("calibrating-motor")
+    elif command == Command.MOTOR_CALIB_RESULT:
+        menu_mode = False
+        _motor_calib_result(received)
+    else:
+        return False
+    return True
+
+
+def _target_command(command, received):
+    global last_target_unknown_command
+    action = {
+        Command.TARGET_PREV: _target_prev,
+        Command.TARGET_NEXT: _target_next,
+        Command.TARGET_CONFIRM: _target_confirm,
+        Command.TARGET_CANCEL: _target_cancel,
+    }.get(command)
+    if action is not None:
+        last_target_unknown_command = None
+        action(received[1:])
+    elif last_target_unknown_command != command:
+        logging.warning("target: received unknown command %s (value %d) while in target_mode", command, command.value)
+        last_target_unknown_command = command
+
+
+def _wifi_command(command, received):
+    logging.info("wifi: received %s, wifi_mode=%s", command, wifi_mode)
+    if not wifi_mode:
+        logging.warning("wifi: received %s but wifi_mode is False - state mismatch!", command)
+        return
+    action = {
+        Command.WIFI_PREV: _wifi_prev,
+        Command.WIFI_NEXT: _wifi_next,
+        Command.WIFI_CONFIRM: _wifi_confirm,
+        Command.WIFI_CANCEL: _wifi_cancel,
+    }[command]
+    action(received[1:])
+
+
+def _dispatch_camera(command, received):
+    action = {
+        Command.Z1_1: set_lamp_on,
+        Command.Z3_1: lambda _: _show_preview(3),
+        Command.Z10_1: lambda _: _show_preview(6),
+        Command.SHOOT_RAW: shoot_raw,
+        Command.LAMP_ON: set_lamp_on,
+        Command.LAMP_OFF: set_lamp_off,
+        Command.SET_EXP: _exposure_sample,
+        Command.TOGGLE_EXPOSURE: toggle_exposure,
+        Command.SHOW_INSERT_FILM: showInsertFilm,
+        Command.SHOW_READY_TO_SCAN: showReadyToScan,
+    }.get(command)
+    if action is None:
+        return
+    if _menu_active():
+        logging.debug("Ignoring %s while in menu/submenu mode", command)
+        return
+    action(received[1:])
+
 
 class ServiceCycle:
     """Run one pass of the scanner service on the controller thread."""
