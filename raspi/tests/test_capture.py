@@ -2436,6 +2436,20 @@ class Histogram(unittest.TestCase):
                 self.assertEqual(meter.next_shutter(trial, expected, final_peak, False), trial)
                 self.assertIsNone(meter.next_shutter(trial, expected, final_peak, False))
 
+    def test_meter_can_lock_between_a_dim_trial_and_a_clipped_highlight(self):
+        # A single site clips at 6028 µs and the 94% backoff is too dim.
+        # Even a request of 6028 µs can still land one line below clipping.
+        for clipped, half, dim, trial, actual, peak in (
+                (3748.5, 1843, 3525.25, 5791, 5771, 3590),
+                (3608.75, 1796, 3386.5, 6028, 6000, 3592)):
+            with self.subTest(trial=trial):
+                meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, scanner.FULL_RESOLUTION, 114)
+                self.assertEqual(meter.next_shutter(6050, 6028, clipped, True), 3014)
+                self.assertEqual(meter.next_shutter(3014, 3000, half, False), 5666)
+                self.assertEqual(meter.next_shutter(5666, 5657, dim, False), trial)
+                self.assertEqual(meter.next_shutter(trial, actual, peak, False), trial)
+                self.assertIsNone(meter.next_shutter(trial, actual, 3600, False))
+
     def test_rounded_ceiling_cannot_keep_retrying_a_clipped_line(self):
         meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, scanner.FULL_RESOLUTION, 114)
         self.assertEqual(meter.next_shutter(386, 371, 3839, True), 300)

@@ -158,14 +158,17 @@ class ExposureCalibration:
             trial = self._trial(ideal)
             if self.clipped_at:
                 suspect, measured = self.clipped_at
-                ceiling = self._trial(.94 * measured)
-                if trial > ceiling and (requested == ceiling or trial > 1.02 * suspect):
+                backoff = self._trial(.94 * measured)
+                if trial > 1.02 * suspect:
+                    # The clipped site may have been transient.
                     trial = suspect
-                else:
-                    trial = min(trial, ceiling)
-                # The rounded ceiling can land on the same clipped sensor line.
-                # Recheck that exposure only once, even under a different request.
-                if trial == suspect or (self.line_ns and self._exposure_us(trial) == measured):
+                elif requested < backoff:
+                    # First probe below clipping. If that is too dim, allow
+                    # a new measurement between it and the clipped exposure.
+                    trial = min(trial, backoff)
+                predicted = self._exposure_us(trial) if self.line_ns else trial
+                if trial == suspect or predicted >= measured:
+                    # Recheck the suspect exposure only once.
                     self.rechecking = True
                     trial = suspect
             if trial == requested:
