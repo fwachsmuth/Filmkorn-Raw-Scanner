@@ -22,7 +22,6 @@ import shlex
 import secrets
 import select
 import struct
-import tempfile
 import atexit
 import threading
 from collections import deque
@@ -50,17 +49,16 @@ from roll_receiver import usb_volume
 import storage_guard
 from pairing import manage
 import dng_packing
+import scan_dng
+from scan_dng import SENSOR_BIT_DEPTH
 
 display = monitor.Monitor()
 
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.append(os.path.join(repo_root, "host-computer", "dng-tool", "tools"))
-import filmkorn_dng_profile as dng
 
 # basic configuration variables
 RAW_DIRS_PATH = "/mnt/ramdisk/" # This is where the camera saves to. Has to end with a slash
 
-SENSOR_BIT_DEPTH = 12
 # Allow the film to settle before the first row starts exposing.
 FILM_SETTLE_NS = 20_000_000
 
@@ -361,7 +359,7 @@ class FlatCapture:
                 raise ValueError("Clipped shadows in the empty gate")
             else:
                 # Encode the verified request itself, before the camera reuses it.
-                self.dng = _encode_scan_dng(request)
+                self.dng = scan_dng.encode(request, _raw_size())
         except Exception:
             logging.exception("Could not capture the empty gate")
             self.failed = True
@@ -501,7 +499,7 @@ class State:
                 logging.warning("Resolution switch changed during START")
                 return False
             _select_resolution(selected)
-            _check_raw_config(camera.camera_configuration(), _raw_size())
+            scan_dng.check_raw_config(camera.camera_configuration(), _raw_size())
         except Exception:
             logging.exception("Cannot verify the camera mode")
             show_screen("dng-error")
@@ -2567,18 +2565,6 @@ def _select_resolution(selected):
         _reconfigure_camera(_raw_size())
 
 
-def _check_raw_config(config, expected):
-    sensor = config.get("sensor") or {}
-    raw = config.get("raw") or {}
-    stride = raw.get("stride", 0)
-    # After the scanner transform, the Technical RGB profile expects GRBG.
-    if (sensor.get("output_size") != expected or sensor.get("bit_depth") != SENSOR_BIT_DEPTH
-            or raw.get("size") != expected or raw.get("format") != "SGRBG12"
-            or stride < 2 * expected[0] or stride % 4
-            or raw.get("framesize", stride * expected[1]) < stride * expected[1]):
-        raise ValueError(f"Expected {expected} unpacked GRBG12, got sensor={sensor}, raw={raw}")
-
-
 def _create_camera_config(raw_size):
     for mode in camera.sensor_modes:
         if (mode.get("size") == raw_size and mode.get("bit_depth") == SENSOR_BIT_DEPTH
@@ -2617,7 +2603,7 @@ def _reconfigure_camera(raw_size, *, temporary=False):
     preview_started = False
     camera_running = False
     camera.configure(_create_camera_config(raw_size))
-    _check_raw_config(camera.camera_configuration(), raw_size)
+    scan_dng.check_raw_config(camera.camera_configuration(), raw_size)
     preview_size = camera.camera_configuration().get("main", {}).get("size", preview_size)
     _apply_camera_controls()
     default_scaler_crop = None
@@ -2980,7 +2966,7 @@ def _preview_frame(request):
                   and capture.next_shutter is None)
     try:
         if preview.metering or check_flat:
-            _check_raw_config(request.config, _raw_size())
+            scan_dng.check_raw_config(request.config, _raw_size())
         reading = preview.draw(request, show_histogram=not state.scanning,
                                adjust_wb=awb_stored_idx == AWB_ON, check_flat=check_flat)
     except Exception:
@@ -4061,51 +4047,8 @@ def set_lamp_off(arg_bytes=None):
     logging.info("Lamp turned off while keeping preview active")
 
 
-def _encode_scan_dng(request, expected=None):
-    expected = expected or _raw_size()
-    _check_raw_config(request.config, expected)
-    # Finish the header before lsyncd sees the file. Keep PiDNG's packed strip.
-    with io.BytesIO() as frame:
-        request.save_dng(frame, name="raw")
-        size = frame.seek(0, os.SEEK_END)
-        frame.seek(0)
-        shape, _, offsets = dng.inspect(frame.read(4096), size)
-        if shape != expected:
-            raise ValueError(f"Expected {expected} DNG, got {shape}")
-        for tag, payload in dng.EDITS.items():
-            frame.seek(offsets[tag])
-            frame.write(payload)
-        return frame.getvalue()
-
-
-def _write_dng(path, data):
-    directory, name = os.path.split(path)
-    directory = directory or "."
-    if not hasattr(os, "O_TMPFILE"):
-        # macOS development builds lack Linux's unnamed files.
-        with tempfile.NamedTemporaryFile(dir=directory, suffix=".part") as output:
-            output.write(data)
-            output.flush()
-            os.link(output.name, path)
-        return
-
-    # The Pi's tmpfs discards an unnamed file if the writer dies. Only the
-    # final link is visible to lsyncd, and it cannot overwrite another frame.
-    folder = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
-    try:
-        fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o666, dir_fd=folder)
-        try:
-            with open(fd, "wb", closefd=False) as output:
-                output.write(data)
-            os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=folder, follow_symlinks=True)
-        finally:
-            os.close(fd)
-    finally:
-        os.close(folder)
-
-
 def save_scan_dng(request, path):
-    _write_dng(path, _encode_scan_dng(request))
+    scan_dng.write(path, scan_dng.encode(request, _raw_size()))
 
 
 def _camera_offline():
@@ -4213,7 +4156,7 @@ def _download_frame(kind, download=None):
                         or settled_exposure(meta, size, shutter_speed, after_ns,
                                             queued=index < CAMERA_BUFFERS) is None):
                     continue
-                return _encode_scan_dng(request, size)
+                return scan_dng.encode(request, size)
             finally:
                 request.release()
         raise RuntimeError(f"No settled download at {shutter_speed} µs, last metadata {meta}")
@@ -4587,7 +4530,7 @@ def say_ready():
         return False
     if not state.continue_dir and state.flat_dng is not None:
         try:
-            _write_dng(state.raws_path.format(0), state.flat_dng)
+            scan_dng.write(state.raws_path.format(0), state.flat_dng)
         except OSError:
             logging.exception("Could not save the empty gate. Continuing with frame 1.")
         state.flat_dng = None
@@ -4714,7 +4657,7 @@ def setup():
         raw_size = _raw_size()
         camera_config = _create_camera_config(raw_size)
         camera.configure(camera_config)
-        _check_raw_config(camera.camera_configuration(), raw_size)
+        scan_dng.check_raw_config(camera.camera_configuration(), raw_size)
 
         preview_size = camera.camera_configuration().get("main", {}).get("size", preview_size)
         _apply_camera_controls()

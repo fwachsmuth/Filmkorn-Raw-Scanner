@@ -361,7 +361,7 @@ class Capture(unittest.TestCase):
         req.get_metadata.side_effect = metadata
         for error in (None, ValueError("encoder failed")):
             job = display.controls.request_frame("2k", display.controls.ticket(display.context), display.context)
-            with patch.object(scanner, "_encode_scan_dng", return_value=b"dng", side_effect=error), \
+            with patch.object(scanner.scan_dng, "encode", return_value=b"dng", side_effect=error), \
                     patch.object(scanner.logging, "exception") as log:
                 self.send(scanner.Command.IDLE)
                 self.assertEqual(log.called, error is not None)
@@ -395,7 +395,7 @@ class Capture(unittest.TestCase):
 
                 req.get_metadata.side_effect = metadata
             self.camera.capture_request.side_effect = requests
-            with patch.object(scanner, "_encode_scan_dng", return_value=b"dng") as encode:
+            with patch.object(scanner.scan_dng, "encode", return_value=b"dng") as encode:
                 self.assertEqual(scanner._download_frame(kind), b"dng")
                 encode.assert_called_once_with(requests[-1], size)
             self.assertEqual(scanner.preview_zoom, 6)
@@ -836,7 +836,7 @@ class Capture(unittest.TestCase):
         def write_flat(path, data):
             self.assertTrue(controls.press("stop", None, scanner.display.context))
 
-        with patch.object(scanner, "_write_dng", write_flat):
+        with patch.object(scanner.scan_dng, "write", write_flat):
             self.send(scanner.Command.START_SCAN, 3)
         scanner.arduino.write_i2c_block_data.assert_called_once_with(42, 140, [5, 250])
         self.assertTrue(scanner.state.stop_requested)
@@ -2180,11 +2180,11 @@ class Capture(unittest.TestCase):
             raise OSError("publication interrupted")
 
         with patch.object(scanner.os, "link", side_effect=interrupt), self.assertRaises(OSError):
-            scanner._write_dng(self.path, b"complete")
+            scanner.scan_dng.write(self.path, b"complete")
         self.assertEqual(list(self.path.parent.iterdir()), [])
-        scanner._write_dng(self.path, b"retry")
+        scanner.scan_dng.write(self.path, b"retry")
         with self.assertRaises(FileExistsError):
-            scanner._write_dng(self.path, b"duplicate")
+            scanner.scan_dng.write(self.path, b"duplicate")
         self.assertEqual(self.path.read_bytes(), b"retry")
 
     def test_motor_result_requires_checksum_and_readback(self):
