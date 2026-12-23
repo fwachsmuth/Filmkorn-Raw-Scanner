@@ -2610,6 +2610,18 @@ def _preview_frame(request):
         capture.observe(request, reading)
 
 
+def _new_preview(shutter, *, metering=False):
+    preview = RawPreview(shutter, metering=metering)
+    previous = raw_preview
+    if previous is not None:
+        # Carry only the plot across trials. The callback publishes its new
+        # image before clearing the fallback, so read them in reverse order.
+        fallback = previous.previous_histogram
+        image = previous.image
+        preview.previous_histogram = image if image is not None else fallback
+    return preview
+
+
 def _apply_exposure():
     global raw_preview
     if no_camera:
@@ -2618,8 +2630,8 @@ def _apply_exposure():
     camera.set_controls(_exposure_controls())
     if preview_zoom == 1 and shutter_speed is not None:
         preview = raw_preview
-        if preview is None:
-            raw_preview = RawPreview(shutter_speed)
+        if preview is None or preview.metering:
+            raw_preview = _new_preview(shutter_speed)
         else:
             preview.shutter = shutter_speed
 
@@ -3696,14 +3708,12 @@ def _trial_exposure(shutter):
     global raw_preview
     # Keep the committed shutter separate. Only the preview sees trial values.
     camera.set_controls({**_exposure_controls(), "ExposureTime": shutter})
-    raw_preview = RawPreview(shutter, metering=True)
+    raw_preview = _new_preview(shutter, metering=True)
     _show_preview_badge(_format_shutter_speed(shutter), hint=_("exposure.measuring"))
 
 
 def _end_calibration(*, failed=False):
-    global raw_preview
     state.calibration = None
-    raw_preview = None
     _apply_exposure()
     if current_screen is None and preview_zoom == 1 and not state.scanning:
         if failed:
@@ -3744,7 +3754,6 @@ def _save_exposure_lock(speed, pot):
 
 
 def _return_to_manual(arg_bytes):
-    global raw_preview
     if state.locked_pot is not None:
         try:
             os.remove(EXPOSURE_LOCK_FILE)
@@ -3756,7 +3765,6 @@ def _return_to_manual(arg_bytes):
     state.pot_movement = 0
     state.calibration = None
     state.exposure_notice_until = 0
-    raw_preview = None
     set_exposure(arg_bytes)
 
 

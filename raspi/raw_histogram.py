@@ -349,8 +349,9 @@ class RawPreview:
     def _refresh_histogram(self, request, buffer, meta, *, check_flat=False):
         exposure = meta.get("ExposureTime")
         if not exposure or meta.get("AnalogueGain") != 1.0:
-            self.image = None
-            self.last_exposure = None
+            if not self.metering:
+                self.image = None
+                self.last_exposure = None
             return
         # Wait for manual exposure after focus zoom. Once live, follow the
         # frames the sensor delivers even while the knob is still moving.
@@ -363,8 +364,6 @@ class RawPreview:
             if settled_exposure(meta, config["size"], target, self.after_ns,
                                 queued=self.trial_frames <= CAMERA_BUFFERS) is None:
                 return
-            if self.metering and self.reading is None:
-                self.reading = (exposure, *exposure_peak(buffer, config))
         if self.image is None and abs(exposure - target) > max(200, target * 0.05):
             return
         now = time.monotonic()
@@ -375,6 +374,10 @@ class RawPreview:
         self.previous_histogram = None
         self.last_exposure = exposure
         self.refresh_at = now + 0.33
+        if self.metering and self.reading is None:
+            # The controller can replace this trial as soon as it sees the
+            # reading. Publish the plot first so it survives the handoff.
+            self.reading = (exposure, *exposure_peak(buffer, config))
         if check_flat:
             peak, clipped = exposure_peak(buffer, config, flat=True)
             return exposure, peak, clipped or any(highlights), any(shadows)

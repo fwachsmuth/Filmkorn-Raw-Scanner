@@ -1793,6 +1793,47 @@ class Capture(unittest.TestCase):
                     self.assertTrue((overlay[:, 120:, :3] == [255, 206, 73]).all(axis=2).any())
                     self.assertFalse(overlay[:, -1, 3].any())
 
+    def test_auto_exposure_keeps_the_last_plot_until_each_fresh_frame(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_EXP, 500)
+        self.send(cmd.LAMP_ON)
+        self.gate_frame(level=4095)
+        plot = scanner.raw_preview.image
+        self.send(cmd.TOGGLE_EXPOSURE, 500)
+        for level in (2060, 3865, 3865):
+            preview = scanner.raw_preview
+            self.gate_frame(gain=2)
+            h, w = plot.shape[:2]
+            np.testing.assert_array_equal(self.gate_display[-h-3:-3, -w-8:-8, :3], plot)
+            self.assertIsNone(preview.reading)
+            self.assertIsNone(preview.image)
+            self.gate_frame(level=level)
+            self.assertIsNone(preview.previous_histogram)
+            plot = preview.image
+            self.gate_frame(gain=2)
+            self.assertIs(preview.image, plot)
+            self.send(cmd.IDLE, 500, 1)
+        self.assertEqual(scanner.state.locked_pot, 500)
+        self.assertIs(scanner.raw_preview.previous_histogram, plot)
+        self.assertIsNone(scanner.raw_preview.reading)
+        self.gate_frame()
+        self.assertIsNone(scanner.raw_preview.previous_histogram)
+
+    def test_auto_exposure_publishes_the_reading_after_the_plot(self):
+        cmd = scanner.Command
+        self.send(cmd.SET_EXP, 500)
+        self.send(cmd.LAMP_ON)
+        self.send(cmd.TOGGLE_EXPOSURE, 500)
+        draw = raw_histogram.draw_histogram
+
+        def during_draw(*args):
+            self.assertIsNone(scanner.raw_preview.reading)
+            return draw(*args)
+
+        with patch.object(raw_histogram, "draw_histogram", during_draw):
+            self.meter_frame(3609)
+        self.assertIsNotNone(scanner.raw_preview.reading)
+
     def test_second_hold_cancels_pending_measurement(self):
         cmd = scanner.Command
         self.send(cmd.SET_EXP, 500)
@@ -1800,9 +1841,11 @@ class Capture(unittest.TestCase):
         manual = scanner.shutter_speed
         self.send(cmd.TOGGLE_EXPOSURE, 500)
         self.meter_frame(1804)
+        plot = scanner.raw_preview.image
         self.send(cmd.IDLE, 500, 1)
         self.send(cmd.TOGGLE_EXPOSURE, 500)
         self.assertEqual(self.controls["ExposureTime"], manual)
+        self.assertIs(scanner.raw_preview.previous_histogram, plot)
         self.assertFalse(scanner.raw_preview.metering)
         self.assertIsNone(scanner.state.calibration)
         self.assertFalse(Path(scanner.EXPOSURE_LOCK_FILE).exists())
@@ -1907,6 +1950,7 @@ class Capture(unittest.TestCase):
         for interruption in ("timeout", "motion", "dark", "scan"):
             self.send(cmd.TOGGLE_EXPOSURE, 500)
             self.meter_frame(3839)
+            plot = scanner.raw_preview.image
             self.send(cmd.IDLE, 500, 1)
             self.assertLess(self.controls["ExposureTime"], manual)
             if interruption == "scan":
@@ -1918,10 +1962,13 @@ class Capture(unittest.TestCase):
             else:
                 if interruption == "dark":
                     self.meter_frame(0)
+                    plot = scanner.raw_preview.image
                 else:
                     scanner.state.calibration.deadline = 0
                 with self.assertLogs(level="WARNING"):
                     self.send(cmd.IDLE, 500, 1)
+            if interruption != "scan":
+                self.assertIs(scanner.raw_preview.previous_histogram, plot)
             self.assertEqual(self.controls["ExposureTime"], manual)
             self.assertIsNone(scanner.state.calibration)
             self.assertIsNone(scanner.state.locked_pot)
