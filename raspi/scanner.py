@@ -66,6 +66,7 @@ FILM_SETTLE_NS = 20_000_000
 # --- Controller MCU (ATmega328P) Power Switch ---
 UC_POWER_GPIO = 16  # GPIO16 (physical pin 36) enables µC power switch on the controller PCB
 UC_POWER_BOOT_DELAY_S = 0.5  # allow the ATmega328P to boot before first I2C transaction
+UC_STATUS_TIMEOUT_S = 2.0  # Allow for the bootloader after cycling controller power.
 
 # lsyncd config switching
 ethernet_sync_ready = False
@@ -303,6 +304,7 @@ class State:
         self.needs_setup = False
         self.startup_confirmed = False
         self.wake_deadline = None
+        self.standby_deadline = None
         self.panel = None
         self.displayed_panel = None
         self.setup_request = None
@@ -2191,12 +2193,24 @@ def _reset_panel():
 def _enter_sleep_mode():
     global sleep_mode, preview_started, camera_running
     global preview_zoom, raw_preview, shutter_speed
-    if (update_in_progress or state.scanning or logs_in_progress or state.transfer.busy(RAW_DIRS_PATH)
+    if (shutting_down or mcu_flash_in_progress or update_in_progress or state.scanning
+            or logs_in_progress or state.transfer.busy(RAW_DIRS_PATH)
             or (state.target_probe and state.target_probe.is_alive())):
         logging.info("Sleep deferred until file transfer finishes")
         return
     if not _reset_panel():
         return
+    state.needs_setup = True
+    # The Power button grounds SCL. Reset the controller without needing
+    # an I²C transaction, then let it boot without sending CONFIGURE or ARM.
+    try:
+        GPIO.output(UC_POWER_GPIO, GPIO.LOW)
+    except Exception:
+        logging.exception("Cannot switch off the controller for sleep")
+        show_screen("controller-error")
+        return
+    restart_at = time.monotonic() + 0.1
+    logging.info("Entering sleep mode")
     state.displayed_panel = None
     state.target_probe = None
     state.target_failed = True
@@ -2204,7 +2218,6 @@ def _enter_sleep_mode():
     state.retry_target_at = 0
     shutter_speed = None
     state.manual_pot = None
-    state.needs_setup = True
     state.reset_gate()
     state.calibration = None
     state.locked_pot = None
@@ -2212,11 +2225,6 @@ def _enter_sleep_mode():
     state.exposure_notice_until = 0
     preview_zoom = 0
     raw_preview = None
-    logging.info("Entering sleep mode")
-    try:
-        GPIO.output(UC_POWER_GPIO, GPIO.LOW)
-    except Exception:
-        pass
     if not no_camera and camera is not None:
         try:
             camera.stop_preview()
@@ -2233,11 +2241,38 @@ def _enter_sleep_mode():
     display.controls.ready = False
     display.controls.reset()
     display.screen(mode="Going to sleep…")
+    sleep(max(0, restart_at - time.monotonic()))
+    try:
+        GPIO.output(UC_POWER_GPIO, GPIO.HIGH)
+        state.standby_deadline = time.monotonic() + UC_STATUS_TIMEOUT_S
+    except Exception:
+        state.standby_deadline = None
+        logging.exception("Panel wake unavailable")
     subprocess.run(
         ["sudo", "systemctl", "start", "filmkorn-sleep.service"],
         check=False,
     )
     display.screen(mode="Asleep")
+
+
+def _panel_wake_requested(now):
+    if state.standby_deadline is None:
+        return False
+    panel = _read_panel_status()
+    if panel and panel.session == 0 and panel.event in (Command.STANDBY.value, Command.WAKE.value):
+        state.standby_deadline = now + UC_STATUS_TIMEOUT_S
+        return panel.event == Command.WAKE.value
+    # A configured controller must never stay powered behind a blank display.
+    # Allow for boot and occasional missed reads before reverting to power-off.
+    if panel is not None or now >= state.standby_deadline:
+        logging.warning("No confirmed standby. Only Power and remote wake remain available")
+        try:
+            GPIO.output(UC_POWER_GPIO, GPIO.LOW)
+            state.standby_deadline = None
+        except Exception:
+            logging.exception("Cannot switch off the controller")
+    return False
+
 
 def _exit_sleep_mode():
     global overlay_ready, overlay_supported, overlay_retry_count, sleep_mode
@@ -2260,8 +2295,8 @@ def _exit_sleep_mode():
         logging.exception("Cannot power the controller")
         display.screen(mode="Asleep")
         return
-    # Give the AVR bootloader the same startup window as after programming.
-    state.wake_deadline = time.monotonic() + 2.0
+    state.standby_deadline = None
+    state.wake_deadline = time.monotonic() + UC_STATUS_TIMEOUT_S
     if not no_camera and camera is not None:
         if preview_started:
             try:
@@ -2299,12 +2334,13 @@ def _poll_sleep_button(now: float) -> bool:
         last_sleep_button_change = now
     if last_sleep_button_state == 1:
         sleep_button_armed = True
-        if (sleep_mode and not shutting_down and not mcu_flash_in_progress
-                and display.controls.take_wake(display.context)):
-            last_sleep_toggle = now
-            logging.info("Wake requested from the remote")
-            _exit_sleep_mode()
-            return True
+        if sleep_mode and not shutting_down and not mcu_flash_in_progress:
+            remote = display.controls.take_wake(display.context)
+            if remote or _panel_wake_requested(now):
+                last_sleep_toggle = now
+                logging.info("Wake requested from the %s", "remote" if remote else "panel")
+                _exit_sleep_mode()
+                return True
     if (
         sleep_button_armed
         and last_sleep_button_state == 0

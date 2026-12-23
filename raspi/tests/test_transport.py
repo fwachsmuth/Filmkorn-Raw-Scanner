@@ -37,7 +37,7 @@ class ControllerFixture(unittest.TestCase):
 
 class Transport(ControllerFixture):
     def test_transport(self):
-        for case in ("eeprom-bounds", "empty-gate", "wind-light", "wind-remote", "wind-scan",
+        for case in ("standby", "eeprom-bounds", "empty-gate", "wind-light", "wind-remote", "wind-scan",
                      "threshold", "first-edge", "partial-abort", "partial-timeout",
                      "direction-change", "held-stop", "ramp", "reverse", "calibration", "menu-reject",
                      "threading", "inverted", "disabled", "film-wrap", "short-roll", "scan-bounce", "scan-return",

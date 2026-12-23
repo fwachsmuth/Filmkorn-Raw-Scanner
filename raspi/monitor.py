@@ -144,7 +144,7 @@ class Controls:
             now = time.monotonic()
             mode = context[0]
             if mode == "Asleep":
-                # The controller is powered off. Only the Pi can wake it.
+                # The Pi handles wake separately from ordinary remote buttons.
                 if name != "wake" or not self.enabled or not self._redeem(ticket, context, now):
                     return False
                 self._wake = (now, context)

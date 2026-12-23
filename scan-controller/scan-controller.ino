@@ -172,6 +172,8 @@ enum Command : uint8_t
   CMD_STEP_TIMING      = 146,
   CMD_NEEDS_SETUP      = 82,
   CMD_PANEL_EVENT      = 83,
+  CMD_STANDBY          = 84,
+  CMD_WAKE             = 85,
   CMD_PANEL_STATUS     = 147,
   CMD_PANEL_ACK        = 148
 };
@@ -266,7 +268,9 @@ volatile MenuState menuState = MENU_IDLE;
 volatile uint8_t menuSelected = 0;
 volatile uint32_t panelSession = 0;
 volatile uint16_t panelRevision = 0;
-volatile Command panelEvent = CMD_NONE;
+// After a power cycle the Pi can leave us disarmed to listen for a wake key.
+volatile Command panelEvent = CMD_STANDBY;
+volatile bool waitingForRelease = true;
 volatile bool calibrating = false;
 bool stopButtonPressed = false;
 uint32_t stopButtonPressedAt = 0;
@@ -557,8 +561,7 @@ void loop() {
     stopMotor();
   if (bootIgnoreUntil) {
     if (scaledMillis() < bootIgnoreUntil) {
-      currentButton = pollButtons();
-      prevButton = currentButton;
+      scaledDelay(10);
       return;
     }
     bootIgnoreUntil = 0;  // Timer 0 wraps during long sessions.
@@ -582,6 +585,12 @@ void loop() {
   // Finish a queued write before preparing its readback.
   if (eepromReadPending && !eepromWritePending)
     prepareEEPROMReply();
+
+  // Keep held keys out of both the normal handler and the STOP hold timer.
+  if (waitingForRelease) {
+    pollWakeButtons();
+    return;
+  }
 
   // No button or sensor notification may replace a terminal request.
   if (!armed || nextPiCmd == CMD_STOP_SCAN) {
@@ -1267,13 +1276,53 @@ ControlButton remoteButton(bool panelFree) {
   return key;
 }
 
+void readButtonBanks(int &a, int &b) {
+  // Discard the first conversion after switching ADC channels.
+  analogRead(BUTTONS_A_PIN);
+  a = analogRead(BUTTONS_A_PIN);
+  analogRead(BUTTONS_B_PIN);
+  b = analogRead(BUTTONS_B_PIN);
+}
+
+ControlButton physicalButton(int a, int b) {
+  if (a > 30 && a < 70) return REV1;
+  if (a > 120 && a < 160) return RUNREV;
+  if (a > 290 && a < 330) return ZOOM;
+  if (a > 990) return LIGHT;
+  if (b > 30 && b < 70) return SCAN;
+  if (b > 120 && b < 160) return RUNFWD;
+  if (b > 290 && b < 330) return FWD1;
+  if (b > 990) return STOP;
+  return NONE;
+}
+
+void pollWakeButtons() {
+  static bool wakeArmed = false;
+  int a, b;
+  readButtonBanks(a, b);
+  bool released = a < 2 && b < 2;
+  ControlButton key = physicalButton(a, b);
+  scaledDelay(15);
+  readButtonBanks(a, b);
+  if (released && a < 2 && b < 2) {
+    wakeArmed = true;
+    // CONFIGURE replaces the standby event. Wait for release even if
+    // the Pi woke by Power or the remote while a panel key was down.
+    if (panelEvent != CMD_STANDBY && panelEvent != CMD_WAKE)
+      waitingForRelease = false;
+  } else if (wakeArmed && key != NONE && key == physicalButton(a, b)) {
+    // Latch short taps across missed polls. Never overwrite a new setup.
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+      if (panelEvent == CMD_STANDBY) panelEvent = CMD_WAKE;
+    }
+    wakeArmed = false;
+  }
+}
+
 ControlButton pollButtons() {
-  static bool noButtonPressed = false;
-  dummyread = analogRead(BUTTONS_A_PIN); // avoid spill-over from multiplexed ADC (discharge S&H cap)
-  int buttonBankA = analogRead(BUTTONS_A_PIN); // Substract 5 since A0 tends to get noisy when other A-ins are used!?
-  dummyread = analogRead(BUTTONS_B_PIN);   // avoid spill-over from multiplexed ADC (discharge S&H cap)
-  int buttonBankB = analogRead(BUTTONS_B_PIN) ;
-  ControlButton buttonChoice = NONE;
+  static bool noButtonPressed = true;  // pollWakeButtons verified the first release.
+  int buttonBankA, buttonBankB;
+  readButtonBanks(buttonBankA, buttonBankB);
 
   // Brake immediately on STOP and check again before acting on a debounced key.
   if (buttonBankB <= 990 || menuState != MENU_IDLE || !transportActive())
@@ -1285,32 +1334,7 @@ ControlButton pollButtons() {
     return STOP;
   }
 
-  if (noButtonPressed)
-  {
-    if (buttonBankA < 2 && buttonBankB < 2) {
-      buttonChoice = NONE;
-
-    // Button bank A
-    } else if (buttonBankA > 30 && buttonBankA < 70) {
-      buttonChoice = REV1;    // on Vero Board: ZOOM
-    } else if (buttonBankA > 120 && buttonBankA < 160) {
-      buttonChoice = RUNREV;  // on Vero Board: LIGHT
-    } else if (buttonBankA > 290 && buttonBankA < 330) {
-      buttonChoice = ZOOM;    // on Vero Board: RUNREV
-    } else if (buttonBankA > 990) {
-      buttonChoice = LIGHT;   // on Vero Board: REV1
-
-    // Button bank B
-    } else if (buttonBankB > 30 && buttonBankB < 70) {
-      buttonChoice = SCAN;     // on Vero Board: STOP
-    } else if (buttonBankB > 120 && buttonBankB < 160) {
-      buttonChoice = RUNFWD;  // on Vero Board: FWD1
-    } else if (buttonBankB > 290 && buttonBankB < 330) {
-      buttonChoice = FWD1;    // on Vero Board: RUNFWD
-    } else if (buttonBankB > 990) {
-      buttonChoice = STOP;    // on Vero Board: SCAN
-    }
-  }
+  ControlButton buttonChoice = noButtonPressed ? physicalButton(buttonBankA, buttonBankB) : NONE;
 
   // Defer LIGHT until release only when a long press can measure exposure.
   if (buttonChoice == LIGHT && menuState == MENU_IDLE && !isScanning &&
@@ -1505,7 +1529,7 @@ void i2cReceive(int howMany) {
     eepromWritePending = true;
   }
 
-  if (armed && i2cCommand == CMD_REMOTE_BUTTON && payloadLen == 2 &&
+  if (armed && !waitingForRelease && i2cCommand == CMD_REMOTE_BUTTON && payloadLen == 2 &&
       (payload[0] ^ payload[1]) == 0xff) {
     // A mirrored Stop may arrive after leaving Settings, even during a ramp.
     if (payload[0] == (REMOTE_MENU | STOP) && (menuState == MENU_IDLE || calibrating))

@@ -77,6 +77,10 @@ The PCB is built around an **ATmega328P** (Pretty much an Arduino Pro Mini at 3.
 
 The Pi polls the controller over I2C. A `CMD_PANEL_EVENT` (83) tells the Pi to read `CMD_PANEL_STATUS` (147), which includes the session, revision, page, row and pending event. The controller retains the event until the Pi confirms the displayed page and row with `CMD_PANEL_ACK` (148). A new selection changes the revision, so a delayed acknowledgement cannot confirm it. Stop can interrupt a pending selection. The camera must be available to display controls and enable motion.
 
+**Sleep and wake.** Press Power to put the scanner to sleep. Any panel button can wake it. Release the button and press again to use it. Holding Scan or Stop through wake cannot start a scan or open Settings.
+
+Power grounds the I²C clock, so the Pi cycles controller power on GPIO16 to enter standby. The controller boots with the motor braked and the lamp and fan off. It waits for all buttons to come up, then remembers a press until the Pi configures it again. The Pi checks panel status every 100 ms while Power is released. Session zero reports `CMD_STANDBY` (84) or `CMD_WAKE` (85). If the controller still has an active session or stops responding for two seconds, the Pi cuts controller power. Power and the private remote can still wake the scanner.
+
 For an empty-gate reference, the Pi also reads `CMD_TRANSPORT_STATUS` (142). Bit 7 of the flags confirms the gate stayed empty with the lamp on and the transport stopped since the previous status read. The controller remembers interruptions even if another command replaces the film notification. A missing or invalid reply cancels the measurement. Older firmware leaves this bit clear, so scans proceed without an automatic reference.
 
 `CMD_TOGGLE_EXPOSURE` (74) carries the current pot reading in bytes 1 and 2, low byte first. During preview, `SET_EXP` and `IDLE` can carry a fresh reading in the same bytes. Byte 3 is 1 for a fresh reading, 2 if the transport also moved, or 0 for an empty `IDLE`. This lets the Pi distinguish a steady turn from noise without changing manual hysteresis or sending extra polls.

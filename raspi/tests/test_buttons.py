@@ -3,7 +3,7 @@
 import errno
 import json
 import subprocess
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 
@@ -28,7 +28,7 @@ class Board:
 
     def transfer(self, *args):
         print(*args, file=self.process.stdin, flush=True)
-        self.mode, self.row, self.motor, self.command, self.ticks, *data = map(
+        self.mode, self.row, self.motor, self.command, self.ticks, self.steps, *data = map(
             int, self.process.stdout.readline().split())
         return data
 
@@ -52,10 +52,13 @@ class Board:
         for _ in range(samples):
             self.transfer(0, -1, int(present))
 
-    def key(self, name):
+    def key(self, name, *, hold=False):
         a, b = {"up": (50, 0), "back": (140, 0), "down": (0, 310), "ok": (0, 140),
+                "scan": (0, 50), "zoom": (310, 0),
                 "stop": (0, 1023), "lamp": (1023, 0), "release": (0, 0)}[name]
         self.transfer(0, a, b)
+        if not hold:
+            self.transfer(0, 0, 0)
 
 
 class Buttons(ControllerFixture):
@@ -65,6 +68,8 @@ class Buttons(ControllerFixture):
                    no_camera=False, state=pi.State(), display=pi.monitor.Monitor(),
                    _check_pairing_file_mtimes=MagicMock(), GPIO=MagicMock(),
                    current_screen="insert-film", idle_since=None, sleep_mode=False,
+                   last_sleep_button_state=1, last_sleep_button_change=0,
+                   sleep_button_armed=True, last_sleep_toggle=0,
                    last_status_screen=None, ready_to_scan=False,
                    overlay_cache={}, overlay_supported=True, pending_overlay=None, overlay_ready=True,
                    overlay_retry_count=0, preview_started=True, camera_running=True, storage_location=0,
@@ -104,9 +109,12 @@ class Buttons(ControllerFixture):
         p.start()
         self.addCleanup(p.stop)
 
-    def boot(self):
+    def reset_board(self):
         self.board = pi.arduino = Board(self.binary)
         self.addCleanup(self.board.close)
+
+    def boot(self):
+        self.reset_board()
         for _ in range(5):
             self.board.key("release")
             pi.loop()
@@ -588,6 +596,103 @@ class Buttons(ControllerFixture):
         for _ in range(3):
             pi.loop()
         self.assertTrue(pi.display.controls.ready)
+
+    def test_every_panel_key_only_wakes_until_released(self):
+        pi.GPIO.input.return_value = 1
+        for key in ("up", "back", "zoom", "lamp", "scan", "ok", "down", "stop"):
+            with self.subTest(key=key):
+                pi.GPIO.output.reset_mock()
+                pi._enter_sleep_mode()
+                self.assertEqual(pi.GPIO.output.call_args_list, [
+                    call(pi.UC_POWER_GPIO, pi.GPIO.LOW), call(pi.UC_POWER_GPIO, pi.GPIO.HIGH)])
+                self.reset_board()
+                self.assertFalse(pi._poll_sleep_button(10))
+                self.board.key(key, hold=True)
+                self.assertTrue(pi._poll_sleep_button(10.1))
+                self.assertFalse(pi.sleep_mode)
+                self.assertFalse(pi._read_transport_status().armed)
+                self.assertFalse(pi.display.controls.ready)
+                for _ in range(5):
+                    self.board.key(key, hold=True)
+                    pi.loop()
+                self.assertTrue(pi.display.controls.ready)
+                for _ in range(210 if key in ("lamp", "stop") else 2):
+                    self.board.key(key, hold=True)
+                # Ignore a remote step received before the wake key comes up.
+                self.board.write_i2c_block_data(42, pi.Command.REMOTE_BUTTON.value, [6, 249])
+                self.press("release")
+                self.idle()
+                status = pi._read_transport_status()
+                self.assertTrue(status.armed)
+                self.assertFalse(status.scanning or status.lit or self.board.steps)
+                self.press("lamp")
+                self.assertTrue(pi._read_transport_status().lit)
+
+    def test_power_shares_clock_and_short_panel_tap_survives_bad_read(self):
+        pi.GPIO.input.return_value = 0
+        with patch.object(pi, "_read_panel_status") as read:
+            for now in (10, 10.1, 11.5):
+                self.assertTrue(pi._poll_sleep_button(now))
+            self.assertTrue(pi.sleep_mode)
+            read.assert_not_called()
+        self.reset_board()
+        pi.GPIO.input.return_value = 1
+        self.board.key("scan")
+        self.board.bad_status = True
+        self.assertFalse(pi._poll_sleep_button(11.6))
+        self.board.bad_status = False
+        self.assertTrue(pi._poll_sleep_button(11.7))
+        self.assertFalse(pi.sleep_mode)
+        for _ in range(5):
+            self.press("release")
+        self.idle()
+        self.assertFalse(pi.state.scanning or self.board.steps)
+
+    def test_idle_timeout_and_missing_standby_keep_power_wake(self):
+        pi.GPIO.input.return_value = 1
+        pi.idle_since = 1
+        with patch.object(pi.time, "monotonic", return_value=901):
+            self.assertTrue(pi.ServiceCycle().step(901))
+        self.assertTrue(pi.sleep_mode)
+        self.reset_board()
+        with patch.object(self.board, "read_i2c_block_data", side_effect=OSError()):
+            self.assertFalse(pi._poll_sleep_button(901.5))
+            self.assertIsNotNone(pi.state.standby_deadline)
+            self.assertFalse(pi._poll_sleep_button(903.1))
+        self.assertIsNone(pi.state.standby_deadline)
+        pi.GPIO.output.assert_called_with(pi.UC_POWER_GPIO, pi.GPIO.LOW)
+        pi.GPIO.input.return_value = 0
+        self.assertTrue(pi._poll_sleep_button(904))
+        self.assertTrue(pi._poll_sleep_button(904.1))
+        self.assertFalse(pi.sleep_mode)
+        pi.GPIO.output.assert_called_with(pi.UC_POWER_GPIO, pi.GPIO.HIGH)
+
+    def test_still_configured_controller_is_powered_off(self):
+        pi.GPIO.input.return_value = 1
+        pi._enter_sleep_mode()
+        # Simulate a controller that did not actually reset.
+        self.assertFalse(pi._poll_sleep_button(10))
+        pi.GPIO.output.assert_called_with(pi.UC_POWER_GPIO, pi.GPIO.LOW)
+        self.assertIsNone(pi.state.standby_deadline)
+        self.assertTrue(pi.sleep_mode)
+
+    def test_sleep_requires_controller_reset_and_remote_can_wake_if_restart_fails(self):
+        pi.GPIO.input.return_value = 1
+        pi.GPIO.output.side_effect = [OSError(), None, OSError(), None]
+        with self.assertLogs(level="ERROR"):
+            pi._enter_sleep_mode()
+        self.assertFalse(pi.sleep_mode)
+        pi.camera.stop.assert_not_called()
+        with self.assertLogs(level="ERROR"):
+            pi._enter_sleep_mode()
+        self.assertTrue(pi.sleep_mode)
+        self.assertIsNone(pi.state.standby_deadline)
+        controls = pi.display.controls
+        self.assertTrue(controls.press("wake", controls.ticket(pi.display.context), pi.display.context))
+        with patch.object(pi, "_read_panel_status") as read:
+            self.assertTrue(pi._poll_sleep_button(10))
+            read.assert_not_called()
+        self.assertFalse(pi.sleep_mode)
 
     def test_wake_waits_for_controller_without_showing_an_error(self):
         pi._enter_sleep_mode()

@@ -101,6 +101,8 @@ class Command(enum.Enum):
     REMOTE_BUTTON = 140
     NEEDS_SETUP = 82
     PANEL_EVENT = 83
+    STANDBY = 84
+    WAKE = 85
     PANEL_STATUS = 147
     PANEL_ACK = 148
     READY_FRAME = 141

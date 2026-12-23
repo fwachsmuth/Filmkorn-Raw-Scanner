@@ -156,9 +156,10 @@ void paired() {
   while (std::scanf("%d", &n) == 1) {
     if (n == 0) {
       CHECK(std::scanf("%d%d", &a, &b) == 2);
-      if (a == -1) pins[FILM_END_PIN] = b;
-      else panel(a,b);
-      panel();
+      if (a == -1) {
+        pins[FILM_END_PIN] = b;
+        panel();
+      } else panel(a,b);
     } else {
       Wire.index = 0;
       Wire.size = n < 0 ? 1 : n;
@@ -169,7 +170,7 @@ void paired() {
       i2cReceive(Wire.size);
       if (n < 0) i2cRequest();
     }
-    std::printf("%d %d %d %d %u", menuState, menuSelected, motorState, nextPiCmd, ticks);
+    std::printf("%d %d %d %d %u %d", menuState, menuSelected, motorState, nextPiCmd, ticks, steps);
     for (int i = 0; i < -n; ++i) std::printf(" %d", Wire.data[i]);
     std::puts("");
     std::fflush(stdout);
@@ -186,6 +187,30 @@ int main(int argc, char **argv) {
   if (!std::strcmp(argv[1], "paired")) {
     panel();
     paired();
+    return 0;
+  }
+  if (!std::strcmp(argv[1], "standby")) {
+    // A key held through power cycling, even STOP, needs a release first.
+    for (int i = 0; i < 200; ++i) panel(0, 1023);
+    CHECK(panelEvent == CMD_STANDBY);
+    panel();
+    send({CMD_REMOTE_BUTTON, SCAN, uint8_t(~SCAN)});
+    packet(CMD_ARM, 1000);
+    packet(CMD_READY_FRAME, 1000);
+    panel(19, 27);
+    panel(400, 900);
+    panel();
+    stopAt = ticks + 5 * 64;  // Only the second ADC sample sees STOP.
+    panel();
+    stopAt = 0;
+    CHECK(panelEvent == CMD_STANDBY && !armed && !remotePending);
+    panel(0, 50);
+    CHECK(panelEvent == CMD_WAKE);
+    for (int i = 0; i < 200; ++i) panel(1023);
+    panel();
+    CHECK(panelEvent == CMD_WAKE && !isScanning && !steps && !lightHeld);
+    CHECK(!pins[LAMP_PIN] && !pins[FAN_PIN] && menuState == MENU_IDLE);
+    braked();
     return 0;
   }
   panel(0, 50);
