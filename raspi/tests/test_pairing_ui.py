@@ -279,6 +279,49 @@ print('finished')
                 scanners.folder(None, UNIT, "8 mm")
             self.assertIn("Drag a destination folder for scans from 8 mm here", prompt.call_args.args[0])
 
+    def test_return_only_accepts_a_checked_destination(self):
+        reg = MagicMock()
+        reg.check_destination.return_value = "/Volumes/Film"
+        with patch("builtins.input", side_effect=["", "n", "oops", ""]) as prompt, redirect_stdout(io.StringIO()):
+            self.assertEqual(scanners.folder(reg, UNIT, "8 mm", "/Volumes/Film"), "/Volumes/Film")
+            reg.check_destination.assert_called_once_with(UNIT, "/Volumes/Film")
+            self.assertIn("[Y/n]", prompt.call_args.args[0])
+            self.assertIsNone(scanners.folder(reg, UNIT, "8 mm", "/Volumes/Film"))
+            self.assertIsNone(scanners.folder(reg, UNIT, "8 mm", "/Volumes/Film"))
+            self.assertFalse(scanners.yes("Unpair?"))
+            self.assertIn("[y/N]", prompt.call_args.args[0])
+
+    def test_import_only_offered_for_possible_existing_pairings(self):
+        for available in (True, False, None):
+            output = io.StringIO()
+            device = Endpoint(UNIT, alias(UNIT), DEVICE.address, DEVICE.port, available=available)
+            with patch("builtins.input", return_value="p"), redirect_stdout(output):
+                self.assertEqual(scanners.menu(None, device), "pair")
+            self.assertEqual("Import" in output.getvalue(), available is not True)
+
+    def test_offer_another_scanner_only_if_one_is_unfinished(self):
+        other = "10000000abcd3456"
+        second = Endpoint(other, alias(other), DEVICE.address, DEVICE.port)
+        reg = MagicMock()
+        reg.__enter__.return_value = reg
+        for action in ("pair", "import", "resume"):
+            for pending in (False, True, None):
+                reg.records = {UNIT: {"pending": False}}
+                if pending is not None:
+                    reg.records[other] = {"pending": pending}
+                with patch.object(scanners.sys, "platform", "darwin"), patch.object(sys, "argv", ["scanners.py"]), \
+                        patch.object(scanners, "Registry", return_value=reg), patch.object(scanners, "start_log"), \
+                        patch.object(scanners, "discover", return_value=[DEVICE, second]) as discover, \
+                        patch.object(scanners, "choose", return_value=(UNIT, DEVICE)), \
+                        patch.object(scanners, "perform", return_value=action), redirect_stdout(io.StringIO()), \
+                        patch.object(scanners, "yes", return_value=False) as prompt:
+                    scanners.main()
+                discover.assert_called_once()
+                if pending is False:
+                    prompt.assert_not_called()
+                else:
+                    prompt.assert_called_once_with("Manage another scanner?")
+
     def test_log_never_copies_exceptions_or_ssh_arguments(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(scanners, "LOG_PATH", Path(temp)/"pair.log"), \
                 patch.object(scanners, "log", logging.Logger("test")), \

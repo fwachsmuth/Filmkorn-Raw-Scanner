@@ -8,10 +8,10 @@ Open Filmkorn Tools → macOS → Pair Filmkorn-Scanner (Mac). The app opens
 Terminal. Choose a scanner by number or use the arrow keys and press Return.
 If you see several unnamed scanners, check the ID under SSH / Pairing.
 
-Already receiving scans on this Mac?
-Choose Import existing pairing first. The app checks the previous SSH keys
-and keeps the folder configured on that scanner. If the keys differ, check
-the scanner and SD card before setting up a new pairing.
+Paired this scanner with this Mac before 1.3?
+Choose Import a pairing from before 1.3. The app checks the previous SSH
+keys and keeps the scanner's folder. If the keys differ, check the scanner
+and SD card before setting up a new pairing.
 
 Adding a scanner
 1. Choose Pair and follow the prompts for Remote Login and Homebrew rsync.
@@ -22,15 +22,20 @@ Adding a scanner
    → General → Sharing → Remote Login.
 2. Give the scanner a name and drag an existing folder into Terminal.
    Give each scanner its own folder, even when both use the same drive.
+   Check the path and press Return to accept it.
 3. Look for a code on the selected scanner. If it doesn't appear, hold Stop
    for two seconds and open Settings → SSH / Pairing. Enter the six digits on
    the Mac within two minutes. You can see them until you press Return.
-4. Move the Target Switch on the scanner to its upward position.
+4. Wait for the scanner to restart and the Mac to confirm pairing.
+   Move the Target Switch on the scanner to its upward position.
    If you changed the scan target in Settings, choose Host Computer or
    Target Switch there.
-5. Choose Test connection. The scanner sends a small file, checks it and
-   removes it. This also copies the scanner name from this Mac to the display.
-   You can close the app while scanning.
+5. If another scanner needs pairing, choose Y to continue. The app exits
+   after the last scanner.
+
+To check a connection later, reopen the app, select the scanner and choose
+Test connection. The scanner sends a small file, checks it and removes it.
+This also copies the scanner name from this Mac to the display.
 
 If you need help, use Finder → Go → Go to Folder and enter
 ~/Library/Logs/Filmkorn Scanner

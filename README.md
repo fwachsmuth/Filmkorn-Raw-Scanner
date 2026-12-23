@@ -17,7 +17,7 @@ Open **Filmkorn Tools → Read Me.html** for the guide in English or German. Cho
 
 ## Scan straight to a Mac
 
-Connect the Mac and scanners by Ethernet. For more than one scanner, use a switch. Open **Filmkorn Tools → macOS → Pair Filmkorn-Scanner (Mac)** and choose a different folder for each scanner. If you already receive scans on this Mac, choose **Import existing pairing** for that scanner first. [Pairing and troubleshooting](host-computer/helper/OVERVIEW.txt)
+Connect the Mac and scanners by Ethernet. For more than one scanner, use a switch. Open **Filmkorn Tools → macOS → Pair Filmkorn-Scanner (Mac)** and choose a different folder for each scanner. If this Mac still receives scans through a pairing you set up before 1.3, choose **Import a pairing from before 1.3** for that scanner. [Pairing and troubleshooting](host-computer/helper/OVERVIEW.txt)
 
 ## Filmkorn DNG Tool
 

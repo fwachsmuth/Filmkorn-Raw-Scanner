@@ -140,8 +140,10 @@ def setup():
     return path
 
 
-def yes(prompt):
-    return input("  " + prompt + " [y/N] ").strip().lower() in ("y", "yes")
+def yes(prompt, *, default=False):
+    hint = " [Y/n] " if default else " [y/N] "
+    answer = input("  " + prompt + hint).strip().lower()
+    return default if not answer else answer in ("y", "yes")
 
 
 def folder(reg, identifier, label, supplied=None):
@@ -162,7 +164,7 @@ def folder(reg, identifier, label, supplied=None):
         reg.retire_folder(str(old))
         path = reg.check_destination(identifier, raw)
     print("\n  " + path)
-    return path if yes("Use this folder?") else None
+    return path if yes("Use this folder?", default=True) else None
 
 
 def describe(reg, endpoints, *, detailed=False):
@@ -226,12 +228,14 @@ def choose(reg, endpoints, args):
     return unit, devices.get(unit)
 
 
-def menu(record, online):
+def menu(record, device):
     if not record:
-        choices = {"p": "Pair", "i": "Import existing pairing"}
+        choices = {"p": "Pair"}
+        if getattr(device, "available", None) is not True:
+            choices["i"] = "Import a pairing from before 1.3"
     else:
         choices = {}
-        if online:
+        if device:
             if record["pending"]:
                 choices.update(c="Continue pairing", u="Cancel or unpair")
             else:
@@ -257,7 +261,7 @@ def perform(reg, unit, device, args):
     heading(title)
     if record and args.action == "manage":
         print("  " + record["destination"] + "\n")
-    action = menu(record, bool(device)) if args.action == "manage" else args.action
+    action = menu(record, device) if args.action == "manage" else args.action
     log.info("%s %s", unit[-6:].upper(), action)
     if action == "back":
         return
@@ -353,7 +357,8 @@ def main():
         while True:
             heading("Filmkorn Scanner")
             try:
-                unit, device = choose(reg, discover(), args)
+                endpoints = discover()
+                unit, device = choose(reg, endpoints, args)
                 if not unit:
                     return
                 if unit == "refresh":
@@ -363,8 +368,11 @@ def main():
                     log.info("%s %s complete", unit[-6:].upper(), action)
                 if args.action != "manage":
                     return
-                if action in ("pair", "import", "resume") and not yes("Manage another scanner?"):
-                    return
+                if action in ("pair", "import", "resume"):
+                    unfinished = any(d.id and (d.id not in reg.records or reg.records[d.id]["pending"])
+                                     for d in endpoints)
+                    if not unfinished or not yes("Manage another scanner?"):
+                        return
                 if not reg.records and not yes("Return to the scanner list?"):
                     return
             except ERRORS as error:
