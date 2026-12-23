@@ -594,9 +594,43 @@ def menu(lines, *, size, button_labels=None, scroll_offset=0, highlighted_line=N
     return rgba
 
 
-def transfer(overlay, label, *, size):
+def _draw_ethernet(draw, x, y):
+    draw.rounded_rectangle((x, y, x + 23, y + 17), radius=3, fill="#c8c8c8")
+    draw.rectangle((x + 3, y + 3, x + 20, y + 11), fill="black")
+    draw.rectangle((x + 8, y + 12, x + 15, y + 14), fill="black")
+    for dx in (5, 9, 13, 17):
+        draw.rectangle((x + dx, y + 3, x + dx + 1, y + 7), fill="white")
+
+
+def _draw_usb(draw, x, y):
+    ink = "#c8c8c8"
+    draw.line((x, y - 4, x, y + 8), fill=ink, width=2)
+    draw.polygon([(x, y - 11), (x - 4, y - 4), (x + 4, y - 4)], fill=ink)
+    draw.line([(x, y + 5), (x - 7, y), (x - 7, y - 2)], fill=ink, width=2)
+    draw.ellipse((x - 9, y - 6, x - 5, y - 2), fill=ink)
+    draw.line([(x, y + 2), (x + 7, y - 3), (x + 7, y - 5)], fill=ink, width=2)
+    draw.rectangle((x + 5, y - 8, x + 9, y - 4), fill=ink)
+    draw.ellipse((x - 3, y + 5, x + 3, y + 11), fill=ink)
+
+
+def transfer(overlay, label, *, size, usb):
     image = Image.fromarray(overlay.copy(), "RGBA") if overlay is not None else Image.new("RGBA", size)
-    _draw_text_badge(image, label, "top-right", size=size)
+    draw = ImageDraw.Draw(image)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 20)
+    except OSError:
+        font = ImageFont.load_default()
+    left, top, right, bottom = draw.textbbox((0, 0), label, font=font)
+    # Keep the icon still when the ellipsis changes to a single digit.
+    width = max(20, right - left)
+    x = max(8, size[0] - 12 - width - 32)
+    draw.rounded_rectangle((x - 7, 0, size[0] - 6, 27), radius=5, fill=(0, 0, 0, 175))
+    if usb:
+        _draw_usb(draw, x + 12, 13)
+    else:
+        _draw_ethernet(draw, x, 5)
+    text_x = x + 32 + (width - right - left) // 2
+    draw.text((text_x, 14 - (top + bottom) // 2), label, font=font, fill="#c8c8c8")
     return np.asarray(image)
 
 

@@ -1807,15 +1807,14 @@ def _set_overlay(overlay):
         _set_private_overlay(overlay)
         return
     if state.transfer.draining and preview_size:
-        route = "USB" if storage_location == 1 else "Ethernet"
-        label = f"{route} · {state.transfer.pending_count or '…'}"
+        label = str(state.transfer.pending_count or "…")
         try:
             pending = scan_transfer.ERROR.read_text().splitlines()
             if pending:
                 label += f" · {Path(pending[0]).name} · " + _("screen.storage-error.title")
         except OSError:
             pass
-        overlay = overlays.transfer(overlay, label, size=preview_size)
+        overlay = overlays.transfer(overlay, label, size=preview_size, usb=storage_location == 1)
     display.controls.local_only = (
         current_screen in ("update", "update_confirm", "unpair_confirm") or
         (current_screen == "menu" and MENU_ITEMS[menu_selected] in (

@@ -1280,6 +1280,21 @@ class Capture(unittest.TestCase):
         self.assertIsNotNone(transfer.scan_lock)
         self.assertIsNone(transfer.flush)
 
+    def test_transfer_icon_stays_put_as_the_queue_count_appears(self):
+        overlay = np.zeros((480, 640, 4), dtype=np.uint8)
+        icons = []
+        for usb in (False, True):
+            waiting = scanner.overlays.transfer(overlay, "…", size=(640, 480), usb=usb)
+            pending = scanner.overlays.transfer(overlay, "3", size=(640, 480), usb=usb)
+            self.assertFalse(pending[:, :560].any())
+            self.assertFalse(pending[32:].any())
+            np.testing.assert_array_equal(waiting[:, :608], pending[:, :608])
+            self.assertFalse(np.array_equal(waiting[:, 608:], pending[:, 608:]))
+            icons.append(pending[:32, 560:608, :3])
+        self.assertTrue(all(icon.any() for icon in icons))
+        self.assertFalse(np.array_equal(*icons))
+        self.assertFalse(overlay.any())
+
     def test_camera_error_keeps_pending_count_visible_until_sync_finishes(self):
         state = scanner.state
         frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
@@ -1292,9 +1307,10 @@ class Capture(unittest.TestCase):
             frame.write_bytes(b"pending")
             state.stop_scan()
             scanner.show_screen("dng-error")
-            self.assertNotEqual(badge.call_args.args[1], "USB · 0")
+            self.assertEqual(badge.call_args.args[1], "…")
+            self.assertTrue(badge.call_args.kwargs["usb"])
             scanner._poll_transfer()
-            self.assertEqual(badge.call_args.args[1], "USB · 1")
+            self.assertEqual(badge.call_args.args[1], "1")
             frame.unlink()
             scanner._poll_transfer()
             state.transfer.flush.join(timeout=2)
