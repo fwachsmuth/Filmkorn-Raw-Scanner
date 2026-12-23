@@ -1502,6 +1502,22 @@ class Capture(unittest.TestCase):
         self.assertEqual(scanner.state.locked_pot, 502)
         self.assertEqual(Path(scanner.EXPOSURE_LOCK_FILE).read_bytes(), saved)
 
+    def test_flat_verifies_the_adjusted_trial_before_encoding(self):
+        cmd = scanner.Command
+        self.camera.camera_controls = {"ExposureTime": (60, 500000, None)}
+        self.send(cmd.SET_INITVALUES, 400)
+        self.send(cmd.LAMP_ON)
+        self.arm_gate()
+        self.gate_frame(level=256 + 1903, exposure=9994).save_dng.assert_not_called()
+        self.send(cmd.IDLE)
+        self.assertEqual(self.controls["ExposureTime"], 18935)
+        self.gate_frame(exposure=18928).save_dng.assert_not_called()
+        self.send(cmd.IDLE)
+        self.gate_frame(exposure=18928).save_dng.assert_called_once()
+        self.send(cmd.IDLE)
+        self.assertIsNotNone(scanner.state.flat_dng)
+        self.assertEqual(self.controls["ExposureTime"], scanner.shutter_speed)
+
     def test_flat_timeout_and_bad_shadows_restore_film_exposure(self):
         cmd = scanner.Command
         self.send(cmd.SET_INITVALUES, 400)
@@ -1815,6 +1831,41 @@ class Capture(unittest.TestCase):
             self.send(cmd.IDLE, pot, 1)
             self.assertEqual(scanner._load_exposure_lock(), (scanner.shutter_speed, pot))
             self.send(cmd.TOGGLE_EXPOSURE, pot)
+
+    def test_auto_exposure_locks_after_sensor_line_rounding(self):
+        cmd = scanner.Command
+        # E98E34 can lose another line converting the duration back to lines.
+        # In 4K, halving 37914 µs requests 18957 µs but delivers 18914 µs.
+        # Replay the request and measured exposure pairs from the sensor.
+        for mode, minimum, pot, clipped, trial, actual in (
+                (0, 114, 668, (37914,), 18928, 18914),
+                (0, 114, 679, (41057, 20514), 10242, 10228),
+                (1, 60, 668, (37916,), 18935, 18928),
+                (1, 60, 0, (), 304, 303)):
+            with self.subTest(mode=mode, pot=pot):
+                scanner.current_resolution_switch = mode
+                self.camera.camera_controls = {"ExposureTime": (minimum, 500000, None)}
+                self.send(cmd.SET_EXP, pot)
+                self.send(cmd.LAMP_ON)
+                manual = scanner.shutter_speed
+                self.send(cmd.TOGGLE_EXPOSURE, pot)
+                for exposure in clipped:
+                    self.meter_frame(3839, exposure=exposure)
+                    self.send(cmd.IDLE, pot, 1)
+                self.assertEqual(self.controls["ExposureTime"], trial)
+                line = 15 if mode else 28
+                self.meter_frame(3609, exposure=actual - line)
+                self.assertIsNone(scanner.raw_preview.reading)
+                self.meter_frame(3609, exposure=actual)
+                self.send(cmd.IDLE, pot, 1)
+                self.assertIsNone(scanner._load_exposure_lock())
+                self.assertEqual(scanner.shutter_speed, manual)
+                self.assertEqual(self.controls["ExposureTime"], trial)
+                self.meter_frame(3609, exposure=actual)
+                self.send(cmd.IDLE, pot, 1)
+                self.assertEqual(scanner._load_exposure_lock(), (trial, pot))
+                self.assertEqual(self.controls["ExposureTime"], trial)
+                self.send(cmd.TOGGLE_EXPOSURE, pot)
 
     def test_clipping_on_confirmation_requires_another_measurement(self):
         cmd = scanner.Command
@@ -2373,6 +2424,24 @@ class Histogram(unittest.TestCase):
             self.assertEqual(meter.next_shutter(5000, 5000, 361, False), 10000)
             with self.assertRaisesRegex(ValueError, "Repeated clipping"):
                 meter.next_shutter(10000, 10000, 722, True)
+
+    def test_auto_exposure_can_reach_an_adjacent_line_at_short_exposures(self):
+        for size, minimum, requested, measured, peak, expected, final_peak in (
+                (scanner.HALF_RESOLUTION, 60, 310, 303, 2036, 546, 3669),
+                (scanner.FULL_RESOLUTION, 114, 614, 600, 3093, 714, 3680)):
+            with self.subTest(size=size):
+                meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, size, minimum)
+                trial = meter.next_shutter(requested, measured, peak, False)
+                self.assertIn(trial, range(expected, expected + raw_histogram.LINE_US[size] + 1))
+                self.assertEqual(meter.next_shutter(trial, expected, final_peak, False), trial)
+                self.assertIsNone(meter.next_shutter(trial, expected, final_peak, False))
+
+    def test_rounded_ceiling_cannot_keep_retrying_a_clipped_line(self):
+        meter = raw_histogram.ExposureCalibration(scanner.SHUTTER_SPEED_RANGE, scanner.FULL_RESOLUTION, 114)
+        self.assertEqual(meter.next_shutter(386, 371, 3839, True), 300)
+        self.assertEqual(meter.next_shutter(300, 285, 2998.5, False), 386)
+        with self.assertRaisesRegex(ValueError, "Repeated clipping"):
+            meter.next_shutter(386, 371, 3839, True)
 
     def test_verify_measured_shutter_and_signal_across_sensor_lines(self):
         for size, line in ((scanner.HALF_RESOLUTION, 14.1143), (scanner.FULL_RESOLUTION, 27.6345)):

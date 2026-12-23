@@ -261,12 +261,17 @@ def _claim_instance():
     _instance.flush()
 
 
+def _exposure_meter():
+    limits = camera.camera_controls.get("ExposureTime")
+    return ExposureCalibration(SHUTTER_SPEED_RANGE, _raw_size(), limits[0] if limits else None)
+
+
 class FlatCapture:
     """One trial. Only the controller loop can change camera controls."""
 
     def __init__(self, shutter=10_000, meter=None):
-        self.meter = meter or ExposureCalibration(SHUTTER_SPEED_RANGE, _raw_size())
-        self.preview = RawPreview(shutter)
+        self.meter = meter or _exposure_meter()
+        self.preview = RawPreview(self.meter.trial_shutter(shutter))
         self.next_shutter = None
         self.dng = None
         self.failed = False
@@ -3763,8 +3768,8 @@ def toggle_exposure(arg_bytes):
         _return_to_manual(arg_bytes)
         return
     state.exposure_notice_until = 0
-    state.calibration = ExposureCalibration(SHUTTER_SPEED_RANGE, _raw_size())
-    _trial_exposure(shutter_speed)
+    state.calibration = _exposure_meter()
+    _trial_exposure(state.calibration.trial_shutter(shutter_speed))
 
 
 def _advance_calibration(pot):

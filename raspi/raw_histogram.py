@@ -11,10 +11,16 @@ BLACK_LEVEL = 256
 WHITE_LEVEL = 4095
 HALF_RESOLUTION = (2028, 1520)
 FULL_RESOLUTION = (4056, 3040)
-# IMX477 line lengths at the scanner's default link rate (~14.1/27.6 µs),
-# rounded up for the integer microseconds reported by libcamera.
+# Maximum shutter error allowed when accepting a frame, in microseconds.
 LINE_US = {HALF_RESOLUTION: 15, FULL_RESOLUTION: 28}
 CAMERA_BUFFERS = 4
+
+# IMX477 mode timings, keyed by size and the minimum ExposureTime reported
+# by libcamera. Older drivers can use different blanking at the same size.
+_LINE_NS = {
+    (HALF_RESOLUTION, 60): 12740 * (1e9 / 840_000_000),
+    (FULL_RESOLUTION, 114): 24000 * (1e9 / 840_000_000),
+}
 
 
 def settled_exposure(meta, size, requested, after_ns, *, queued=False):
@@ -77,20 +83,53 @@ def exposure_peak(buffer, config):
 class ExposureCalibration:
     """Choose trial shutters from linear RAW measurements at unity gain."""
 
-    def __init__(self, limits, size):
+    def __init__(self, limits, size, minimum_us=None):
         self.minimum, self.maximum = limits
         self.half_line = LINE_US[size] / 2
+        self.line_ns = _LINE_NS.get((size, minimum_us))
+        # In 2K the first usable request can be 304 µs (300 gives 273).
+        while self.minimum < self.maximum and not self._reachable(self.minimum):
+            self.minimum += 1
         self.clipped_at = None
         self.rechecking = False
         self.deadline = time.monotonic() + 15
         self.confirming = None
 
+    def _exposure_us(self, requested):
+        # libcamera converts to whole lines twice, with a duration in between.
+        # In nanoseconds, 663 lines can round back to just below 663.
+        line = self.line_ns
+        lines = int(requested * 1000 / line)
+        applied = int(lines * line / line)
+        return int(applied * line / 1000)
+
+    def _reachable(self, requested):
+        return not self.line_ns or requested - self._exposure_us(requested) <= 2 * self.half_line
+
+    def trial_shutter(self, requested):
+        requested = min(self.maximum, max(self.minimum, requested))
+        if self._reachable(requested):
+            return requested
+        # Request the middle of the line the sensor actually uses. The RAW
+        # callback still has to verify the measured shutter on fresh frames.
+        return max(self.minimum, self._exposure_us(requested) + int(self.half_line))
+
     def _trial(self, ideal):
-        # If rounding down by one line can miss the target, aim at the
-        # nearest line instead. Always verify the result on the sensor.
-        if .02 * ideal < 2 * self.half_line:
-            ideal += self.half_line
-        return min(self.maximum, max(self.minimum, round(ideal)))
+        if self.line_ns is None:
+            if .02 * ideal < 2 * self.half_line:
+                ideal += self.half_line
+            return self.trial_shutter(round(ideal))
+
+        trial = self.trial_shutter(round(ideal))
+        tolerance = max(.02 * ideal, self.half_line)
+        if abs(self._exposure_us(trial) - ideal) <= tolerance:
+            return trial
+        # A skipped line can leave the signal below target. Try the reachable
+        # line on either side of the ideal shutter.
+        line_us = self.line_ns / 1000
+        below = int(ideal / line_us)
+        choices = (self.trial_shutter(round((below + offset) * line_us)) for offset in (.5, 1.5))
+        return min(choices, key=lambda value: abs(self._exposure_us(value) - ideal))
 
     def next_shutter(self, requested, exposure, peak, clipped):
         """Return the next trial in microseconds, or None after verification."""
@@ -103,7 +142,7 @@ class ExposureCalibration:
             if requested == self.minimum:
                 raise ValueError("Clipping at minimum exposure")
             self.clipped_at = requested, exposure
-            trial = max(self.minimum, round(exposure / 2))
+            trial = self.trial_shutter(round(exposure / 2))
         else:
             if self.rechecking:
                 self.clipped_at = None
@@ -121,12 +160,14 @@ class ExposureCalibration:
                 suspect, measured = self.clipped_at
                 ceiling = self._trial(.94 * measured)
                 if trial > ceiling and (requested == ceiling or trial > 1.02 * suspect):
-                    # Check whether a lone saturated site was transient. Never
-                    # confirm a dim frame just because the prediction was capped.
-                    self.rechecking = True
                     trial = suspect
                 else:
                     trial = min(trial, ceiling)
+                # The rounded ceiling can land on the same clipped sensor line.
+                # Recheck that exposure only once, even under a different request.
+                if trial == suspect or (self.line_ns and self._exposure_us(trial) == measured):
+                    self.rechecking = True
+                    trial = suspect
             if trial == requested:
                 raise ValueError("Cannot reach the target signal")
         self.confirming = None
