@@ -42,9 +42,10 @@ for file in home/pi/.ssh/id_test home/pi/.bash_history etc/ssh/ssh_host_ed25519_
   echo 'private-test-data' > "$file"
 done
 for file in "$app"/{scanner.py,scanner-helpers/filmkorn-firstboot.sh,systemd/filmkorn-firstboot.service} \
-  boot/firmware/{cmdline.txt,config.txt} usr/share/dbus-1/system.d/wpa_supplicant.conf; do
+  boot/firmware/config.txt usr/share/dbus-1/system.d/wpa_supplicant.conf; do
   echo 'expected-test-file' > "$file"
 done
+printf 'console=tty1 systemd.show_status=auto root=PARTUUID=abc12345-02 rootwait systemd.show_status=false\r\n' > boot/firmware/cmdline.txt
 while read -r mode src dest; do
   echo "fixture $src" > "$app/$src"
   install -Dm "$mode" "$app/$src" "$dest"
@@ -81,7 +82,8 @@ cp "$app/systemd/filmkorn-scanner.service" "$scanner"
 [[ $(stat -c%s /result) == $((193 * 1024 * 1024)) ]]
 cmp -n 512 /result /disk
 if grep -aEq 'private-test-data|private-scanner-data|private-controller-data|synthetic-test-secret|[=-]0123456789abcdef' /result; then exit 1; fi
-mtype -i /result@@1M ::cmdline.txt | grep -q expected-test-file
+printf 'console=tty1 root=PARTUUID=abc12345-02 rootwait systemd.show_status=false\n' > /expected-cmdline
+mtype -i /result@@1M ::cmdline.txt | cmp /expected-cmdline -
 dd if=/result of=/rootfs bs=1M skip=65 status=none
 debugfs -R "cat /etc/shadow" /rootfs | grep -q '^pi:!:19700:'
 debugfs -R 'stat /etc/machine-id' /rootfs | grep -q 'Size: 0$'
