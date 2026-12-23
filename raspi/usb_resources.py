@@ -61,7 +61,9 @@ def _resources(repo, drive, paired):
     for item in ("install_remote_scanning.command", "install_remote_scanning.sh",
                  "helper/wired_scanner.py", "helper/pair.sh", "helper/set_scan_destination.sh",
                  "helper/unpair.sh", "helper/unpair-locally.sh", "helper/registry.py",
-                 "helper/scanner_connection.py", "helper/scanners.py", "helper/setup_mac.sh"):
+                 "helper/scanner_connection.py", "helper/scanners.py", "helper/setup_mac.sh",
+                 "helper/pairing_code.py", "helper/vendor/srp-1.0.22-py3-none-any.whl",
+                 "helper/vendor/six-1.17.0-py2.py3-none-any.whl"):
         yield host / item, MAC / PAIR / "Contents/Resources/install" / item
 
     for source in (repo / PARTS).rglob("*"):

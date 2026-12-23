@@ -223,10 +223,10 @@ class Registry:
             with tempfile.TemporaryDirectory(dir=private.parent) as temp:
                 key = Path(temp) / "key"
                 subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-f", str(key),
-                                "-N", "", "-C", f"scanning-{scanner_id}"], check=True)
+                                "-N", "", "-C", f"scanning-{scanner_id}"], check=True, stderr=subprocess.PIPE)
                 _write(private, key.read_bytes())
         public = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(private)],
-                                         text=True).strip()
+                                         text=True, stderr=subprocess.PIPE).strip()
         _public(public)
         _write(private.with_suffix(".pub"), (public + "\n").encode())
         return public
@@ -428,7 +428,7 @@ class Registry:
         if not self.legacy_hosts.is_file():
             return []
         found = subprocess.run(["ssh-keygen", "-F", "filmkorn-scanner.local",
-                                "-f", str(self.legacy_hosts)], stdout=subprocess.PIPE)
+                                "-f", str(self.legacy_hosts)], capture_output=True)
         pins, revoked = set(), set()
         for line in found.stdout.splitlines():
             fields = line.split()

@@ -8,7 +8,24 @@ _fail() {
 }
 
 _open_cmd() {
-  open "$1" || _fail "Could not open install script."
+  # Replace the new Terminal window's login shell so its session history
+  # messages don't scroll the pairing result out of view.
+  if /usr/bin/osascript - "$1" >/dev/null 2>&1 <<'APPLESCRIPT'
+on run argv
+    set commandPath to quoted form of (item 1 of argv)
+    tell application "Terminal"
+        do script ("exec /bin/bash " & commandPath)
+        try
+            activate
+        end try
+    end tell
+end run
+APPLESCRIPT
+  then
+    return
+  fi
+  # Finder can still open the command if Terminal automation is disabled.
+  open "$1" || _fail "Could not open the pairing app."
 }
 
 BUNDLE="$(cd "$(dirname "$0")/../.." && pwd)"

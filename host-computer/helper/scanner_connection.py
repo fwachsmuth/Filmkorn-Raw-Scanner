@@ -1,14 +1,22 @@
 """Use the selected Ethernet endpoint for every step of a pairing."""
 
-from pathlib import Path
+from contextlib import contextmanager
+import getpass
 import ipaddress
 import json
+import logging
+import os
+from pathlib import Path
 import re
 import subprocess
 import tempfile
+import warnings
 
-from registry import alias
+from registry import alias, _public as checked_public
 
+log = logging.getLogger("filmkorn.pairing")
+log.addHandler(logging.NullHandler())
+log.propagate = False
 COMMAND = "python3 ~/Filmkorn-Raw-Scanner/raspi/pairing/manage.py"
 MONITOR = "cat ~/.config/filmkorn/remote.key"
 
@@ -21,6 +29,61 @@ def _public(key):
     return " ".join(key.split()[:2])
 
 
+def _read_code():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        prompt = "  Pairing code (6 digits, hidden)   "
+        while True:
+            try:
+                code = getpass.getpass(prompt).replace(" ", "")
+            except getpass.GetPassWarning:
+                raise ValueError("Open the pairing app in Terminal to enter the code privately.") from None
+            if not code:
+                raise KeyboardInterrupt
+            if re.fullmatch("[0-9]{6}", code):
+                return code
+            prompt = "  Enter all six digits or press Return to cancel   "
+
+
+def _verify_scanner(endpoint, pin, code):
+    try:
+        from pairing_code import scanner_key
+        key = checked_public(scanner_key(endpoint, code))
+    except ImportError:
+        raise ValueError("The pairing app is incomplete. Use the latest copy from Filmkorn Tools.") from None
+    except (ValueError, OSError) as exc:
+        log.warning("scanner verification failed (%s, errno=%s)", type(exc).__name__, getattr(exc, "errno", None))
+        raise ValueError("Couldn’t verify the code. Open SSH / Pairing again for a new code. "
+                         "Check that the scanner and Mac app are up to date.") from None
+    expected = f"{alias(endpoint.id)} {key}\n"
+    if pin.exists():
+        if pin.read_text() != expected:
+            log.error("saved scanner key mismatch")
+            raise ValueError("The scanner’s identity changed. Check the scanner and its SD card.")
+    else:
+        with pin.open("x") as f:
+            f.write(expected)
+    log.info("scanner identity verified")
+
+
+@contextmanager
+def _askpass(code):
+    # OpenSSH can request the code once. Only the pipe carries it, never
+    # command arguments, process environment, shell history or file contents.
+    with tempfile.TemporaryDirectory() as temp:
+        script = Path(temp) / "askpass"
+        script.write_text('#!/bin/sh\nIFS= read -r code < "$0.pipe" || exit 1\nprintf "%s\\n" "$code"\n')
+        script.chmod(0o700)
+        pipe = str(script) + ".pipe"
+        os.mkfifo(pipe, 0o600)
+        fd = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(fd, (code + "\n").encode("ascii"))
+            yield dict(os.environ, SSH_ASKPASS=str(script), SSH_ASKPASS_REQUIRE="force", LC_ALL="C")
+        finally:
+            os.close(fd)
+
+
 def _remote(endpoint, command, pin, identity, data=""):
     name = alias(endpoint.id)
     if endpoint.hostname != name:
@@ -30,20 +93,30 @@ def _remote(endpoint, command, pin, identity, data=""):
             "-o", "HostKeyAlias=" + name, "-o", "HostKeyAlgorithms=ssh-ed25519",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
             "-o", "HashKnownHosts=no", "-o", 'UserKnownHostsFile="' + str(pin) + '"',
-            "-o", "ConnectTimeout=6", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"]
+            "-o", "ConnectTimeout=6", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "LogLevel=ERROR"]
+    target = ["pi@" + name, command]
+    log.info("request %s", command.split()[-1] if command.startswith(COMMAND + " ") else "remote")
     if bootstrap:
-        args += ["-o", "StrictHostKeyChecking=ask", "-o", "PubkeyAuthentication=no",
+        if command != COMMAND + " prepare":
+            raise ValueError("Only pairing can use a temporary code.")
+        code = _read_code()
+        _verify_scanner(endpoint, pin, code)
+        print("\n  Pairing…", flush=True)
+        args += ["-o", "PubkeyAuthentication=no",
                  "-o", "PreferredAuthentications=password",
                  "-o", "NumberOfPasswordPrompts=1"]
+        with _askpass(code) as env:
+            result = subprocess.run(args + target, input=data, text=True, capture_output=True,
+                                    timeout=25, env=env)
     else:
-        args += ["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-i", str(identity)]
-    result = subprocess.run([*args, "pi@" + name, command], input=data, text=True,
-                            stdout=subprocess.PIPE, stderr=None if bootstrap else subprocess.PIPE,
-                            timeout=150 if bootstrap else 330)
+        args += ["-o", "BatchMode=yes", "-i", str(identity)]
+        result = subprocess.run(args + target, input=data, text=True, capture_output=True, timeout=330)
     if result.returncode:
+        log.warning("SSH exit %d", result.returncode)
         if result.returncode == 255:
             if bootstrap:
-                raise ValueError("Use the current pairing app and scanner software. Check the fingerprint and two-minute password.")
+                raise ValueError("Pairing stopped. Check Ethernet and open SSH / Pairing for a fresh code.")
             raise LoginError("Cannot verify the scanner over Ethernet. Check the cable and pairing. "
                              "If you replaced the SD card, verify the scanner before pairing again.")
         if command == MONITOR:
@@ -51,7 +124,7 @@ def _remote(endpoint, command, pin, identity, data=""):
         if result.returncode in (2, 127):
             raise ValueError("This scanner needs the 1.3 pairing software.")
         details = (result.stderr or "").strip().splitlines()
-        message = details[-1] if details else "Pairing failed. See the message above."
+        message = details[-1] if details else "The scanner couldn’t finish pairing. Check Ethernet and try again."
         raise ValueError("".join(c for c in message if c.isprintable())[:500])
     return result.stdout.strip()
 
@@ -84,7 +157,7 @@ class Connection:
         if len(pins) != 1 or not self.reg.legacy_key.is_file():
             raise ValueError("Cannot identify a unique previous pairing on this Mac.")
         key = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(self.reg.legacy_key)],
-                                      text=True)
+                                      text=True, stderr=subprocess.PIPE)
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "known_hosts"
             path.write_text(f"{alias(self.id)} {pins[0]}\n")
@@ -103,7 +176,7 @@ class Connection:
         record = self.reg.prepare(self.id, user_host, destination, label, server_key)
         try:
             return self._prepare(record, rsync_path)
-        except (KeyboardInterrupt, ValueError):
+        except (KeyboardInterrupt, EOFError, ValueError):
             # A cancelled prompt with no accepted key must still allow legacy import.
             if (created and self.reg.records.get(self.id, {}).get("preparing")
                     and not self.reg.pin(self.id).exists()):
@@ -145,7 +218,8 @@ class Connection:
     def _commit(self, destination, rsync_path, change_id=""):
         status = self.call("commit", destination=destination, rsync_path=rsync_path, change_id=change_id,
                            host_key=_public(self.reg.ensure_key(self.id)),
-                           user_host=self.reg.records[self.id]["user_host"])
+                           user_host=self.reg.records[self.id]["user_host"],
+                           label=self.reg.records[self.id]["label"])
         self._verify(status)
         if status["destination"] != destination:
             raise ValueError("The scanner reported a different destination. Test the connection again.")
@@ -182,10 +256,16 @@ class Connection:
         return self.reg.confirm_destination(self.id, result["destination"], result["revision"])
 
     def test(self):
-        state = self.call("test")
+        state = self.call("test", label=self.reg.records[self.id]["label"],
+                          host_key=_public(self.reg.ensure_key(self.id)))
         self._verify(state)
         # Reconcile a destination change whose final SSH reply was lost.
         return self.reg.confirm_destination(self.id, state["destination"], state.get("revision"))
+
+    def rename(self, label):
+        state = self.call("rename", label=label, host_key=_public(self.reg.ensure_key(self.id)))
+        self._verify(state)
+        self.reg.update(self.id, label=label)
 
     def unpair(self):
         state = self.call("status", host_key=_public(self.reg.ensure_key(self.id)))

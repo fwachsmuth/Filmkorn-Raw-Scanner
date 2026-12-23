@@ -104,20 +104,28 @@ class Access(unittest.TestCase):
     def test_port_only_changes_in_eth_proxy(self):
         name = mac.alias(A[:16])
         endpoint = wired_scanner.Endpoint(A[:16], name, "192.0.2.3", "bridge101")
-        with patch.object(mac.subprocess, "run", return_value=Mock(returncode=0, stdout="")) as run:
+        with patch.object(mac, "_read_code", return_value=SECRET), \
+                patch.object(mac, "_verify_scanner") as verify, \
+                patch.object(mac.subprocess, "run", return_value=Mock(returncode=0, stdout="")) as run:
             for identity, port in ((None, 2222), ("key", 22)):
-                mac._remote(endpoint, "prepare", "pin", identity)
+                mac._remote(endpoint, mac.COMMAND + " prepare", "pin", identity)
                 args = run.call_args.args[0]
                 self.assertIn("HostKeyAlias=" + name, args)
                 self.assertIn(endpoint.ssh_proxy(port), args)
                 self.assertIn('UserKnownHostsFile="pin"', args)
-                self.assertIn("StrictHostKeyChecking=ask" if identity is None else "StrictHostKeyChecking=yes", args)
+                self.assertIn("StrictHostKeyChecking=yes", args)
+                self.assertTrue(run.call_args.kwargs["capture_output"])
+                self.assertNotIn(SECRET, str(run.call_args))
+            verify.assert_called_once_with(endpoint, "pin", SECRET)
 
     def test_main_loop_owns_expiry_and_back(self):
         with patch.multiple(scanner, pairing_mode=False, pairing_session=None, pairing_deadline=None,
                             menu_mode=True, _show_menu_screen=Mock(), _show_access_screen=Mock()), \
-                patch.object(scanner.scanner_identity, "short_id", return_value="ABCDEF"), \
-                patch.object(scanner.subprocess, "check_output", return_value="256 SHA256:abc x"), \
+                patch.object(scanner.scanner_identity, "scanner_id", return_value=A[:16]), \
+                patch.object(scanner.manage, "display_name", return_value="Super 8"), \
+                patch.object(scanner, "_start_pairing_check") as check, \
+                patch.object(scanner, "_set_private_overlay"), \
+                patch.object(scanner.overlays, "pairing"), \
                 patch.object(scanner.subprocess, "run") as run, patch.object(scanner.threading, "Timer") as timer, \
                 patch.object(scanner.secrets, "randbelow", return_value=int(SECRET)), \
                 patch.object(scanner.time, "monotonic", return_value=5) as now, \
@@ -127,6 +135,7 @@ class Access(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["input"], SECRET + "\n")
             first = scanner.pairing_session
             scanner._cancel_pairing_mode()
+            check.return_value.close.assert_called_once()
             revoke.assert_called_with(first)
             now.return_value = 10
             scanner._enter_pairing_mode()
@@ -139,6 +148,22 @@ class Access(unittest.TestCase):
             revoke.assert_called_with(second)
             self.assertEqual(scanner._show_menu_screen.call_count, 2)
             timer.assert_not_called()
+
+    def test_failed_identity_listener_revokes_login_and_hides_code(self):
+        screen = Mock()
+        with patch.multiple(scanner, pairing_mode=False, pairing_session=None, pairing_deadline=None,
+                            pairing_display=None, _enable_pairing_password=Mock(return_value=True),
+                            _start_pairing_check=Mock(side_effect=OSError("port unavailable")),
+                            _show_access_screen=screen), \
+                patch.object(scanner.scanner_identity, "scanner_id", return_value=A[:16]), \
+                patch.object(scanner.manage, "display_name", return_value="Super 8"), \
+                patch.object(scanner.manage, "_revoke_otp") as revoke, \
+                patch.object(scanner.overlays, "pairing") as page, self.assertLogs(level="ERROR"):
+            scanner._enter_pairing_mode()
+            revoke.assert_called_once_with(scanner._enable_pairing_password.call_args.args[1])
+            self.assertIsNone(scanner.pairing_session)
+            page.assert_not_called()
+            screen.assert_called_once()
 
     def test_forced_shutdown_keeps_exception_status(self):
         code = """

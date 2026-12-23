@@ -130,6 +130,7 @@ update_process = None
 pairing_mode = False
 pairing_session = None
 pairing_deadline = None
+pairing_display = None
 logs_mode = False
 logs_in_progress = False
 unpair_in_progress = False
@@ -1454,9 +1455,12 @@ def _enable_pairing_password(code, session):
 
 
 def _cancel_pairing_mode(redraw=True):
-    global pairing_mode, pairing_session, pairing_deadline
+    global pairing_mode, pairing_session, pairing_deadline, pairing_display
     if not pairing_mode:
         return
+    if pairing_display is not None:
+        pairing_display.close()
+        pairing_display = None
     if pairing_session:
         try:
             manage._revoke_otp(pairing_session)
@@ -1482,16 +1486,22 @@ def _poll_access(now):
         _cancel_pairing_mode()
 
 
+def _start_pairing_check(unit, code, deadline):
+    helper = os.path.join(repo_root, "host-computer", "helper")
+    if helper not in sys.path:
+        sys.path.append(helper)
+    from pairing_code import DisplaySession
+    return DisplaySession(unit, manage._host_key(), code, deadline)
+
+
 def _enter_pairing_mode():
-    global pairing_mode, pairing_session, pairing_deadline
+    global pairing_mode, pairing_session, pairing_deadline, pairing_display, current_screen
     if pairing_mode or no_camera or not overlay_supported:
         return
     pairing_mode = True
     try:
-        unit = scanner_identity.short_id()
-        fingerprint = subprocess.check_output(
-            ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub", "-E", "sha256"],
-            text=True, timeout=3).split()[1]
+        unit = scanner_identity.scanner_id()
+        label = manage.display_name()
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         logging.error("Cannot identify the scanner for pairing")
         _show_access_screen([_("pairing.failed"), _("pairing.ssh-error")])
@@ -1502,8 +1512,19 @@ def _enter_pairing_mode():
         _show_access_screen([_("pairing.failed"), _("pairing.ssh-error")])
         return
     pairing_deadline = time.monotonic() + 120
-    _show_access_screen([f"Filmkorn {unit}", _("pairing.code-title"), code,
-                         _("pairing.code-hint"), fingerprint[:17] + "…"])
+    try:
+        pairing_display = _start_pairing_check(unit, code, pairing_deadline)
+    except (OSError, ValueError, ImportError, RuntimeError):
+        logging.exception("Could not start the wired pairing check")
+        try:
+            manage._revoke_otp(pairing_session)
+            pairing_session = None
+        except (OSError, subprocess.SubprocessError):
+            pairing_deadline = time.monotonic() + 2
+        _show_access_screen([_("pairing.failed"), _("pairing.ssh-error")])
+        return
+    current_screen = "pairing"
+    _set_private_overlay(overlays.pairing(label, unit[-6:].upper(), code, _, size=preview_size))
 
 
 def _export_logs() -> str:

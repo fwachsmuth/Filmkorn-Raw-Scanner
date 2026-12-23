@@ -33,11 +33,12 @@ RSYNC = ("/opt/homebrew/bin/rsync", "/usr/local/bin/rsync")
 COMMAND = "python3 ~/Filmkorn-Raw-Scanner/raspi/pairing/manage.py"
 HOST_KEY = Path("/etc/ssh/ssh_host_ed25519_key.pub")
 OWNER = "filmkorn_owner.json"
+LABEL = "filmkorn_label"
 JOURNAL = "filmkorn_transaction.json"
 QUARANTINE = "filmkorn_quarantine"
 APP_FILES = (".user_and_host", ".host_path", ".scan_destination", "lsyncd-to-host.conf")
 SSH_FILES = (IDENTITY, IDENTITY + ".pub", "filmkorn_known_hosts", "filmkorn_rsync_path",
-             "filmkorn_destination_id", "filmkorn_revision", "filmkorn_change", OWNER)
+             "filmkorn_destination_id", "filmkorn_revision", "filmkorn_change", OWNER, LABEL)
 
 
 class Busy(ValueError):
@@ -302,6 +303,20 @@ def _host_key():
     return " ".join(fields[:2])
 
 
+def _label(text):
+    if not text.strip() or not text.isprintable():
+        raise ValueError("Choose a scanner name on one line.")
+    return text.strip()[:80].encode()
+
+
+def display_name():
+    if is_paired():
+        text = _read(SSH / LABEL)
+        if text and text.isprintable():
+            return text[:80]
+    return "Filmkorn"
+
+
 def _owner(identifier, control, changes):
     def value(path):
         return changes[path].decode().rstrip("\n") if path in changes else _read(path)
@@ -542,6 +557,10 @@ def _commit(identifier, request, key):
             raise ValueError("This folder change has expired. Select the folder again.")
         target = _probe(host, destination, rsync, SSH / IDENTITY, active_ssh_options())
     changes[SSH / "filmkorn_destination_id"] = target.encode()
+    if "label" in request:
+        changes[SSH / LABEL] = _label(request["label"])
+    elif pending.get("host_key") == key:
+        changes[SSH / LABEL] = None
     changes[SSH / "filmkorn_rsync_path"] = (rsync + "\n").encode()
     changes[APP / ".scan_destination"] = changes[APP / ".host_path"] = (destination + "\n").encode()
     changes[APP / ".user_and_host"] = (host + "\n").encode()
@@ -619,6 +638,10 @@ def dispatch(operation, request):
                 raise ValueError("Reconnect the original drive or choose the scan folder again.")
             if not saved:
                 _write(SSH / "filmkorn_destination_id", target.encode())
+            if "label" in request and request["label"] != _read(SSH / LABEL):
+                if _key(request["host_key"]) != state["control_key"]:
+                    raise ValueError("Only the paired Mac can rename this scanner.")
+                _write(SSH / LABEL, _label(request["label"]))
             (SSH / "filmkorn_change").unlink(missing_ok=True)
         else:
             key = _key(request["host_key"])
@@ -629,6 +652,10 @@ def dispatch(operation, request):
                 return _status(identifier, staged=True)
             elif operation == "commit":
                 _commit(identifier, request, key)
+            elif operation == "rename":
+                if not is_paired() or key != _status(identifier)["control_key"]:
+                    raise ValueError("Only the paired Mac can rename this scanner.")
+                _write(SSH / LABEL, _label(request["label"]))
             elif operation == "cancel":
                 if _pending(identifier).get("host_key") != key:
                     raise ValueError("This Mac has no pending pairing.")

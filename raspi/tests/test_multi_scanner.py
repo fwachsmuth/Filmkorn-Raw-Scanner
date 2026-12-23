@@ -1,6 +1,8 @@
 """Run the Mac and Pi pairing code together with disposable homes and keys."""
 
-from contextlib import ExitStack
+from argparse import Namespace
+from contextlib import ExitStack, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +18,7 @@ from pairing import manage
 import registry
 from registry import Registry, alias
 import scanner_connection as connection
+import scanners
 from wired_scanner import Endpoint
 
 A, B = "1000000011111111", "1000000022222222"
@@ -96,6 +99,44 @@ class TwoScanners(unittest.TestCase):
 
     def pair(self, unit):
         return self.devices[unit].pair(MAC, str(self.folders[unit]), unit, RSYNC, self.server)
+
+    def test_interactive_pairing_confirms_the_selected_scanner_and_folder(self):
+        self.pair(A)
+        out = io.StringIO()
+        args = Namespace(action="manage", id=None, path=str(self.folders[B]))
+        with patch.object(scanners, "setup", return_value=RSYNC), \
+                patch.object(scanners, "mac_login", return_value=MAC), \
+                patch.object(scanners, "SERVER_KEY", self.root / "host.pub"), \
+                patch("builtins.input", side_effect=["2", "p", "Super 8", "y"]), redirect_stdout(out):
+            unit, endpoint = scanners.choose(self.reg, [d.endpoint for d in self.devices.values()], args)
+            self.assertEqual(scanners.perform(self.reg, unit, endpoint, args), "pair")
+        self.assertEqual(unit, B)
+        self.assertEqual(self.reg.records[B]["label"], "Super 8")
+        self.assertEqual(self.reg.records[A]["label"], A)
+        self.assertIn("Super 8 is paired", out.getvalue())
+        self.assertIn(str(self.folders[B]), out.getvalue())
+        self.assertNotIn(str(self.folders[A]), out.getvalue())
+
+    def test_scanner_names_follow_their_own_pairing(self):
+        self.pair(A)
+        self.pair(B)
+        a = self.root / A / ".ssh" / manage.LABEL
+        b = self.root / B / ".ssh" / manage.LABEL
+        self.assertEqual(a.read_text(), A)
+        self.devices[A].rename("Super 8")
+        self.assertEqual(a.read_text(), "Super 8")
+        self.assertEqual(b.read_text(), B)
+        self.assertEqual(self.reg.records[A]["label"], "Super 8")
+        with self.assertRaises(ValueError):
+            self.devices[A].rename("Bad\nname")
+        self.assertEqual(a.read_text(), "Super 8")
+        b.unlink()  # An existing pairing from before scanner names were synced.
+        self.reg.update(B, label="16mm")
+        self.devices[B].test()
+        self.assertEqual(b.read_text(), "16mm")
+        self.devices[A].unpair()
+        self.assertFalse(a.exists())
+        self.assertEqual(b.read_text(), "16mm")
 
     def test_two_scanners_change_and_remove_one(self):
         for unit in (A, B):

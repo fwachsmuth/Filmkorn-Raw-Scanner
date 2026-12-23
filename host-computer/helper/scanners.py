@@ -1,6 +1,8 @@
 """Terminal interface for the Filmkorn pairing app and its command-line tools."""
 
 import argparse
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import pwd
@@ -16,10 +18,82 @@ from wired_scanner import discover
 HERE = Path(__file__).resolve().parent
 SERVER_KEY = Path("/etc/ssh/ssh_host_ed25519_key.pub")
 ERRORS = (ValueError, OSError, subprocess.SubprocessError)
+log = logging.getLogger("filmkorn.pairing")
+LOG_PATH = Path.home() / "Library/Logs/Filmkorn Scanner/Pairing.log"
+
+
+class PairingLog(RotatingFileHandler):
+    def _open(self):
+        def private(path, flags):
+            return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+        return open(self.baseFilename, self.mode, encoding=self.encoding, opener=private)
+
+
+def start_log():
+    # Use fixed events and error types. Command lines and subprocess output
+    # can contain private paths, hostnames, pairing data and remote links.
+    logging.raiseExceptions = False
+    try:
+        LOG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if LOG_PATH.parent.is_symlink() or LOG_PATH.is_symlink():
+            return
+        handler = PairingLog(LOG_PATH, maxBytes=256*1024, backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)s  %(message)s"))
+        log.addHandler(handler)
+        log.setLevel(logging.INFO)
+    except OSError:
+        pass
+
+
+def color(text, style, stream=sys.stdout):
+    if stream.isatty() and "NO_COLOR" not in os.environ and os.getenv("TERM") != "dumb":
+        return f"\033[{style}m{text}\033[0m"
+    return text
+
+
+def heading(text):
+    print("\n  " + color(text, "1") + "\n", flush=True)
+
+
+def success(text, path=None):
+    print("\n  " + color("✓  " + text, "1;32"))
+    if path:
+        print("     " + str(path))
+    print(flush=True)
+
+
+def failure(error):
+    log.error("operation failed (%s, errno=%s)", type(error).__name__, getattr(error, "errno", None))
+    if isinstance(error, subprocess.TimeoutExpired):
+        message = "The scanner didn’t respond in time. Check Ethernet and try again."
+    elif isinstance(error, subprocess.SubprocessError):
+        message = "The Mac couldn’t finish this step. Check Remote Login and try again."
+    elif isinstance(error, OSError) and not error.args:
+        message = "Check your Ethernet cable and the scan drive."
+    else:
+        message = "".join(c for c in str(error) if c.isprintable())[:500]
+    print("\n  " + color(message, "1;31", sys.stderr), file=sys.stderr)
+    if any(isinstance(handler, PairingLog) for handler in log.handlers):
+        print("  Support log   ~/Library/Logs/Filmkorn Scanner/Pairing.log\n", file=sys.stderr)
+
+
+def code_instructions(unit):
+    heading("Connect the scanner")
+    print(f"  On {unit[-6:].upper()}, hold Stop for two seconds.")
+    print("  Open Settings → SSH / Pairing.\n")
+
+
+def paired(reg, unit):
+    record = reg.records[unit]
+    if record["pending"]:
+        raise ValueError("Pairing is unfinished. Choose Continue pairing.")
+    success(f"{record['label']} is paired. Scans will arrive in", record["destination"])
+    print("  Select Host Computer on the scanner. You can close this window.\n")
 
 
 def mac_login():
-    name = subprocess.check_output(["/usr/sbin/scutil", "--get", "LocalHostName"], text=True).strip()
+    name = subprocess.check_output(["/usr/sbin/scutil", "--get", "LocalHostName"],
+                                   text=True, stderr=subprocess.PIPE).strip()
     return f"{pwd.getpwuid(os.getuid()).pw_name}@{name}.local"
 
 
@@ -37,7 +111,8 @@ def receiver():
 def setup():
     path = receiver()
     if not path:
-        print("Receiving scans requires Remote Login and Homebrew rsync 3 on this Mac.")
+        log.info("Mac setup required")
+        print("  To receive scans, this Mac needs Remote Login and Homebrew rsync 3.")
         if not yes("Run Mac setup now?"):
             return None
         subprocess.run(["bash", str(HERE / "setup_mac.sh")], check=True)
@@ -48,11 +123,11 @@ def setup():
 
 
 def yes(prompt):
-    return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
+    return input("  " + prompt + " [y/N] ").strip().lower() in ("y", "yes")
 
 
 def folder(reg, identifier, supplied=None):
-    raw = supplied or input("Drag the scan folder here and press Return. ").strip()
+    raw = supplied or input("  Drag the scan folder here and press Return   ").strip()
     if not supplied and not Path(raw).is_dir():
         parts = shlex.split(raw)
         if len(parts) == 1:
@@ -67,11 +142,11 @@ def folder(reg, identifier, supplied=None):
             return None
         reg.retire_folder(str(old))
         path = reg.check_destination(identifier, raw)
-    print("Scan destination   " + path)
+    print("\n  " + path)
     return path if yes("Use this folder?") else None
 
 
-def describe(reg, endpoints):
+def describe(reg, endpoints, *, detailed=False):
     devices = {device.id: device for device in endpoints if device.id}
     identifiers = list(reg.records) + [unit for unit in devices if unit not in reg.records]
     for index, unit in enumerate(identifiers, 1):
@@ -85,13 +160,14 @@ def describe(reg, endpoints):
         if device:
             state = ("Connected" if record else
                      "Paired on scanner" if device.available is False else "Available")
-            if device.version:
+            if detailed and device.version:
                 state += "  " + device.version
         if record and record["pending"]:
             state += "  ·  Finish pairing"
-        print(f"  {index:>2}   {name}   {code}    {state}")
+        print(f"  {index:>2}   {name}   ·   {code}    {state}")
         if record:
-            print("       " + record["destination"])
+            if detailed:
+                print("       " + record["destination"])
             if record.get("reserved_destination"):
                 print("       Test the connection to confirm a folder change.")
     if any(not entry.id for entry in endpoints):
@@ -102,7 +178,12 @@ def describe(reg, endpoints):
 
 
 def choose(reg, endpoints, args):
-    identifiers, devices = describe(reg, endpoints)
+    log.info("discovery: %d wired device(s), %d saved", len(endpoints), len(reg.records))
+    if args.id and args.action != "list":
+        devices = {d.id: d for d in endpoints if d.id}
+        identifiers = list(dict.fromkeys([*reg.records, *devices]))
+    else:
+        identifiers, devices = describe(reg, endpoints, detailed=args.action == "list")
     if args.action == "list":
         return None, None
     if args.id:
@@ -113,7 +194,7 @@ def choose(reg, endpoints, args):
     elif len(identifiers) == 1 and (args.action != "manage" or not reg.records):
         unit = identifiers[0]
     else:
-        answer = input("\nScanner number, [R]efresh or [Q]uit   ").strip().lower()
+        answer = input("\n  Scanner number, [R]efresh or [Q]uit   ").strip().lower()
         if answer == "r":
             return "refresh", None
         if answer in ("", "q"):
@@ -141,7 +222,7 @@ def menu(record, online):
     choices["b"] = "Back"
     for letter, name in choices.items():
         print(f"  [{letter.upper()}] {name}")
-    answer = input("Choose an action   ").strip().lower() or "b"
+    answer = input("\n  Choose an action   ").strip().lower() or "b"
     if answer not in choices:
         raise ValueError("Choose one of the letters above.")
     return dict(p="pair", i="import", c="resume", t="test", d="destination", o="open",
@@ -152,8 +233,11 @@ def perform(reg, unit, device, args):
     record = reg.records.get(unit)
     label = record["label"] if record else "Filmkorn"
     title = f"{label}  {unit[-6:].upper()}"
-    print(f"\n{title}   ({unit})")
+    heading(title)
+    if record and args.action == "manage":
+        print("  " + record["destination"] + "\n")
     action = menu(record, bool(device)) if args.action == "manage" else args.action
+    log.info("%s %s", unit[-6:].upper(), action)
     if action == "back":
         return
     if action in ("pair", "import") and record:
@@ -167,54 +251,69 @@ def perform(reg, unit, device, args):
             print("Removed from this Mac.")
         return
     if action == "rename":
-        name = input("New name   ").strip()
+        name = input("  New name   ").strip()
         if name:
-            reg.update(unit, label=name)
+            if not name.isprintable() or len(name) > 80:
+                raise ValueError("Choose a scanner name up to 80 characters on one line.")
+            if device:
+                Connection(reg, device).rename(name)
+                success("Renamed to " + name)
+            else:
+                reg.update(unit, label=name)
+                success("Name saved on this Mac. Choose Test connection when the scanner is online.")
         return
     if not device:
         raise ValueError("This scanner is offline. Check its Ethernet connection.")
     link = Connection(reg, device)
-    if action in ("import", "pair", "resume"):
-        print("Pair only devices you trust. Your Mac can run commands as pi on the scanner.")
-        print("The scanner can run commands as you on this Mac, including outside the scan folder.")
+    if action in ("import", "pair"):
+        print("  Only pair a scanner you trust. Each device can run commands")
+        print("  on the other, including outside the scan folder.\n")
     if action == "import":
-        if yes("Verify the old SSH keys and add this scanner to your list?"):
-            imported = link.import_existing(mac_login(), label)
-            print("Kept your previous destination   " + imported["destination"])
+        if not yes("Check the old pairing and add this scanner?"):
+            return
+        imported = link.import_existing(mac_login(), label)
+        success("Pairing imported. Scans will arrive in", imported["destination"])
     elif action == "pair":
         path = setup()
         if not path:
             return
-        label = input("Scanner name (optional)   ").strip() or label
+        label = input("  Scanner name (optional)   ").strip() or label
+        if not label.isprintable() or len(label) > 80:
+            raise ValueError("Choose a scanner name up to 80 characters on one line.")
         destination = folder(reg, unit, args.path)
         if not destination:
             return
-        print(f"\nOn scanner {unit[-6:].upper()}, open Settings → SSH / Pairing.")
-        print("Check the ID and the start of the SHA256 fingerprint on its display.")
-        print("Only type yes if both match. Then enter the six-digit password.")
+        code_instructions(unit)
         link.pair(mac_login(), destination, label, path, SERVER_KEY.read_text().removesuffix("\n"))
-        print("Paired. The scanner will restart.")
+        paired(reg, unit)
     elif action == "unpair":
-        if yes(f"Remove the pairing with {title} on both devices? Your scans will stay in place."):
-            link.unpair()
-            print("Pairing removed.")
+        if not yes(f"Unpair {title} on both devices? Your scans will stay in place."):
+            return
+        link.unpair()
+        success("Pairing removed.")
     elif action == "resume":
         path = setup()
-        if path:
-            link.resume(path)
-            print("Pairing complete.")
+        if not path:
+            return
+        if record.get("preparing"):
+            print("  If asked for a code, open SSH / Pairing on the scanner again.\n")
+        link.resume(path)
+        paired(reg, unit)
     elif action == "destination":
         path = setup()
-        if path:
-            destination = folder(reg, unit, args.path)
-            if destination:
-                link.change_destination(destination, path)
-                print("Destination updated. The scanner will restart.")
+        if not path:
+            return
+        destination = folder(reg, unit, args.path)
+        if not destination:
+            return
+        link.change_destination(destination, path)
+        success("Scan folder updated", destination)
     elif action == "test":
         verified = link.test()
-        print("Test file transferred and verified in " + verified["destination"])
+        success("Test file received and verified", verified["destination"])
     elif action == "open":
         link.open_monitor()
+    return action
 
 
 def main():
@@ -227,27 +326,32 @@ def main():
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("Use this pairing app on a Mac.")
+    start_log()
+    log.info("started %s", args.action)
     with Registry() as reg:
         while True:
-            print("\nFilmkorn Scanner   ·   Looking on Ethernet…", flush=True)
+            heading("Filmkorn Scanner")
             try:
                 unit, device = choose(reg, discover(), args)
                 if not unit:
                     return
                 if unit == "refresh":
                     continue
-                perform(reg, unit, device, args)
+                action = perform(reg, unit, device, args)
+                if action:
+                    log.info("%s %s complete", unit[-6:].upper(), action)
                 if args.action != "manage":
+                    return
+                if action in ("pair", "import", "resume") and not yes("Manage another scanner?"):
                     return
                 if not reg.records and not yes("Return to the scanner list?"):
                     return
             except ERRORS as error:
                 if args.action != "manage":
                     raise
-                print(f"\n{error}", file=sys.stderr)
+                failure(error)
                 if any(record["pending"] for record in reg.records.values()):
-                    print("Choose Continue pairing to retry. If the code expired, verify the scanner "
-                          "and forget the incomplete entry before starting again.")
+                    print("  Choose Continue pairing to retry. Reopen SSH / Pairing for a fresh code.\n")
                 if not yes("Return to the scanner list?"):
                     return 1
 
@@ -256,6 +360,9 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (EOFError, KeyboardInterrupt):
-        sys.exit("\nStopped. Reopen the app to check unfinished pairings.")
+        log.info("cancelled")
+        print("\n  Cancelled.")
+        sys.exit(130)
     except ERRORS as error:
-        sys.exit(str(error))
+        failure(error)
+        sys.exit(1)

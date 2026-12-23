@@ -23,11 +23,17 @@ Adding a scanner
 2. Give the scanner a name and drag an existing folder into Terminal.
    Give each scanner its own folder, even when both use the same drive.
 3. On the scanner, hold Stop for two seconds and open SSH / Pairing.
-   Match the scanner ID and the start of the SHA256 fingerprint. Only then
-   type yes on the Mac and enter the six-digit password. It lasts two minutes.
+   Enter the six digits on the Mac within two minutes. The code stays
+   hidden as you type. If it expires, reopen SSH / Pairing.
 4. Choose Test connection. The scanner sends a small file, checks it and
-   removes it. Select the host computer as the scan target on the scanner.
+   removes it. This also copies the scanner name from this Mac to the display.
+   Select Host Computer as the scan destination on the scanner.
    You can close the app while scanning.
+
+If you need help, use Finder → Go → Go to Folder and enter
+~/Library/Logs/Filmkorn Scanner
+The Pairing.log file records the steps the Mac completed and any errors.
+It leaves out pairing codes, keys and scan paths.
 
 To change folders or unpair, stop scanning and wait for transfers to finish.
 If a cable comes loose, reconnect it and choose Continue pairing or Test

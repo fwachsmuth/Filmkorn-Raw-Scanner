@@ -74,7 +74,8 @@ class Pairings(unittest.TestCase):
                 scanners.perform(reg, A, device, args)
             self.assertNotIn(A, reg.records)
             path.write_text(public + "\n")
-            scanners.perform(reg, A, device, args)
+            with self.assertRaisesRegex(ValueError, "unfinished"):
+                scanners.perform(reg, A, device, args)
             prepare.assert_called_once()
             self.assertEqual(reg.records[A]["server_key"], " ".join(public.split()[:2]))
 

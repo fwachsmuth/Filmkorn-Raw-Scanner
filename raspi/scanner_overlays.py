@@ -324,6 +324,35 @@ def status(message, translate, *, size):
     return rgba
 
 
+def pairing(label, identifier, code, translate, *, size):
+    """Draw the private HDMI page without saving the code in the overlay cache."""
+    w, h = size
+    scale = min(w / 640, h / 480)
+    base = Image.new("RGBA", size, "black")
+    draw = ImageDraw.Draw(base)
+
+    def line(text, y, points, *, x=.5, bold=False, color="white"):
+        filename = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/" + filename,
+                                      max(12, round(points * scale)))
+        except OSError:
+            font = _menu_font(max(12, round(points * scale)))
+        while len(text) > 1 and draw.textlength(text, font=font) > .91 * w:
+            text = text[:-2] + "…"
+        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+        draw.text((round(x*w - (left+right)/2), round(y*h - (top+bottom)/2)),
+                  text, font=font, fill=color)
+
+    line(label, .13, 36, bold=True)
+    line(identifier, .22, 23, color="#B5BBC4")
+    line(translate("pairing.code-title"), .385, 27, color="#F1C677")
+    line(code[:3] + " " + code[3:], .545, 102, bold=True)
+    line(translate("pairing.code-hint"), .745, 23, color="#D6DBE2")
+    line(translate("btn.back"), .94, 24, x=.2875)
+    return np.array(base, dtype=np.uint8)
+
+
 def update(lines, *, size, footer_left=None, footer_right=None, button_labels=None, scroll_offset=0):
     if size is None:
         return None

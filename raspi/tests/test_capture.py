@@ -165,16 +165,18 @@ class Capture(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_pairing_screen_identifies_the_selected_scanner(self):
-        with patch.object(scanner.scanner_identity, "short_id", return_value="ABCDEF"), \
-                patch.object(scanner.subprocess, "check_output", return_value="256 SHA256:1234567890ABC x"), \
+        with patch.object(scanner.scanner_identity, "scanner_id", return_value="1000000000abcdef"), \
+                patch.object(scanner.manage, "display_name", return_value="Super 8"), \
+                patch.object(scanner, "_start_pairing_check"), \
+                patch.object(scanner, "_set_private_overlay") as private, \
                 patch.object(scanner, "_enable_pairing_password", return_value=True), \
-                patch.multiple(scanner, pairing_mode=False, pairing_session=None, pairing_deadline=None), \
-                patch.object(scanner, "_show_access_screen") as screen:
+                patch.multiple(scanner, pairing_mode=False, pairing_session=None, pairing_deadline=None,
+                               pairing_display=None, current_screen=None), \
+                patch.object(scanner.overlays, "pairing") as screen:
             scanner._enter_pairing_mode()
-            lines = screen.call_args.args[0]
-            self.assertIn("Filmkorn ABCDEF", lines)
-            self.assertIn("SHA256:1234567890…", lines)
-            self.assertRegex(lines[2], "^[0-9]{6}$")
+            self.assertEqual(screen.call_args.args[:2], ("Super 8", "ABCDEF"))
+            self.assertRegex(screen.call_args.args[2], "^[0-9]{6}$")
+            private.assert_called_once_with(screen.return_value)
 
     def test_host_scan_requires_wired_sync_and_leaves_wifi_alone(self):
         state = scanner.state

@@ -34,7 +34,7 @@ class Endpoint:
 def wired(interface):
     if not re.fullmatch(r"(en|bridge)[0-9]+", interface):
         return False
-    info = subprocess.check_output(["/sbin/ifconfig", interface], text=True)
+    info = subprocess.check_output(["/sbin/ifconfig", interface], text=True, stderr=subprocess.PIPE)
     if "status: active" not in info:
         return False
     if interface.startswith("bridge"):
@@ -46,7 +46,7 @@ def wired(interface):
 
 def _lookup(*args):
     with subprocess.Popen(["/usr/bin/dns-sd", *args], stdout=subprocess.PIPE,
-                          text=True, errors="replace") as lookup:
+                          text=True, errors="replace", stderr=subprocess.PIPE) as lookup:
         try:
             records, _ = lookup.communicate(timeout=2)
             if lookup.returncode:
@@ -83,7 +83,8 @@ def _routes(records, hostname):
             port = socket.if_indextoname(index)
             # Internet Sharing can report both the bridge and its member.
             # Bind to the one that owns the direct route to the scanner.
-            route = subprocess.check_output(["/sbin/route", "-n", "get", str(address)], text=True)
+            route = subprocess.check_output(["/sbin/route", "-n", "get", str(address)],
+                                            text=True, stderr=subprocess.PIPE)
             match = re.search(r"interface: (\w+)", route)
             if match and match[1] == port and "GATEWAY" not in route and wired(port):
                 yield index, port, address
@@ -111,7 +112,7 @@ def _service_details(records, addresses, hostname, indices, route):
     # On Internet Sharing, dns-sd -L may report only the physical member,
     # even when -B and -G both list the bridge. The socket stays on the bridge.
     try:
-        info = subprocess.check_output(["/sbin/ifconfig", port], text=True)
+        info = subprocess.check_output(["/sbin/ifconfig", port], text=True, stderr=subprocess.PIPE)
         members = re.findall(r"member: (en[0-9]+)\b", info)
         for other, name, value in _answers(addresses, 2):
             if (other in indices and value == str(address) and name.rstrip(".") == hostname
