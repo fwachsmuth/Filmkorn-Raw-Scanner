@@ -87,7 +87,7 @@ class Capture(unittest.TestCase):
         queue.mkdir()
         mocks = patch.multiple(
             scanner, create=True, camera=self.camera, state=state,
-            controls=MagicMock(), Transform=MagicMock(), Preview=MagicMock(),
+            controls=MagicMock(), Transform=MagicMock(), PanelPreview=lambda: MagicMock(wide=False),
             arduino=MagicMock(), arduino_i2c_address=42,
             current_resolution_switch=1, GPIO=self.gpio, last_resolution_label="2K Raw",
             camera_running=True, shutter_speed=None, display=scanner.monitor.Monitor(),
@@ -2346,6 +2346,76 @@ class Capture(unittest.TestCase):
                 results.append((meter, self.controls.copy(), path.read_bytes()))
         np.testing.assert_array_equal(results[0][0], results[1][0])
         self.assertEqual(results[0][1:], results[1][1:])
+
+    def test_wide_preview_moves_only_local_badges_and_histogram(self):
+        output = scanner.state.wide_output = MagicMock()
+        self.send(scanner.Command.SET_EXP, 600)
+        self.send(scanner.Command.LAMP_ON)
+        request = self.gate_frame(level=2060)
+        scanner._poll_overlay()
+        pixels = output.show_panel.call_args.args[0]
+        self.assertEqual(pixels.shape, (480, 800, 4))
+        self.assertTrue(pixels[:, :80, :3].any())
+        self.assertFalse(pixels[:, 80:720].any())
+        self.assertTrue(pixels[:, 720:, :3].any())
+        self.assertTrue((self.gate_display[-80:, :, :3] == self.gate_display[0, 0, :3]).all())
+        output.show_panel.reset_mock()
+        scanner._poll_overlay()
+        self.gate_frame(level=2060)
+        scanner._poll_overlay()
+        output.show_panel.assert_not_called()
+        request.make_array.side_effect = lambda name: self.gate_display.copy()
+        scanner._monitor_frame(request)
+        request.make_array.assert_not_called()
+        scanner.display.snapshot({})
+        scanner._monitor_frame(request)
+        plot = scanner.raw_preview.image
+        h, w = plot.shape[:2]
+        np.testing.assert_array_equal(scanner.display.frame[-h-3:-3, -w-8:-8, :3], plot)
+        self.assertEqual(scanner.display.overlay.shape, (480, 640, 4))
+        self.assertTrue(scanner.display.overlay[:40, :120, 3].any())
+        scanner._show_preview(3)
+        self.assertFalse(output.show_panel.call_args.args[0][:, 720:, :3].any())
+        scanner._show_preview(1)
+        self.gate_frame()
+        scanner._set_private_overlay(np.full((480, 640, 4), 17, dtype="u1"))
+        output.show_panel.reset_mock()
+        scanner._poll_overlay()
+        output.show_panel.assert_not_called()
+        self.assertIsNone(scanner.display.overlay)
+        self.assertIsNone(scanner.display.frame)
+
+    def test_wide_preview_falls_back_if_the_plane_rejects_the_buffer(self):
+        output = scanner.state.wide_output = MagicMock()
+        self.send(scanner.Command.SET_EXP, 600)
+        self.send(scanner.Command.LAMP_ON)
+        self.gate_frame()
+        output.show_panel.side_effect = RuntimeError("HDMI overlay commit failed")
+        with self.assertLogs(level="ERROR"):
+            scanner._poll_overlay()
+        self.assertIsNone(scanner.state.wide_output)
+        self.assertIsNone(scanner.state.preview_panel)
+        self.assertIs(self.camera.set_overlay.call_args.args[0], scanner.display.overlay)
+        self.gate_frame()
+        self.assertTrue((self.gate_display[-60:, :, :3] != self.gate_display[0, 0, :3]).any())
+
+    def test_wide_preview_leaves_scan_overlays_alone(self):
+        output = scanner.state.wide_output = MagicMock()
+        self.send(scanner.Command.SET_EXP, 600)
+        self.send(scanner.Command.LAMP_ON)
+        self.gate_frame()
+        scanner.state.set_raws_path = MagicMock()
+        self.send(scanner.Command.START_SCAN)
+        self.assertTrue(scanner.state.scanning)
+        self.assertIsNone(scanner.state.preview_panel)
+        output.show_panel.reset_mock()
+        scanner.update_fps_overlay(2.1)
+        with patch.object(raw_histogram, "measure") as measure:
+            self.gate_frame()
+            scanner._poll_overlay()
+            measure.assert_not_called()
+        output.show_panel.assert_not_called()
+        self.assertEqual(self.camera.set_overlay.call_args.args[0].shape, (480, 640, 4))
 
     def test_scan_keeps_preview_colours_without_metering(self):
         self.send(scanner.Command.SET_EXP, 600)

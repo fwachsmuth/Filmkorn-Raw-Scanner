@@ -325,6 +325,8 @@ class State:
         self.menu_group = Page.MAIN
         self.setup_request = None
         self.overlay_retry = None
+        self.wide_output = None
+        self.preview_panel = None
         self.manual_pot = None
         self.requested_target = None
         self.target_failed = False
@@ -1845,7 +1847,7 @@ def _set_private_overlay(overlay):
     _apply_hdmi(overlay)
 
 
-def _set_overlay(overlay):
+def _set_overlay(overlay, panel=None):
     if remote_panel is not None:
         return
     if pairing_mode or wifi_mode:
@@ -1861,6 +1863,9 @@ def _set_overlay(overlay):
             pass
         overlay = overlays.transfer(overlay, label, size=preview_size, usb=storage_location == 1,
                                      on_page=bool(current_screen))
+        if panel is not None:
+            panel.center[:] = overlays.transfer(panel.center, label, size=preview_size,
+                                                usb=storage_location == 1, on_page=bool(current_screen))
     display.controls.local_only = (
         current_screen in ("update", "update_confirm", "unpair_confirm", "calibrate") or
         (current_screen == GROUP_PAGES[state.menu_group] and MENU_ITEMS[menu_selected] in LOCAL_ACTIONS)
@@ -1869,19 +1874,45 @@ def _set_overlay(overlay):
         display.screen(overlay, "Menu" if menu_mode else "Status", menu_page=current_screen if menu_mode else None)
     else:
         display.screen(overlay, "Scanning" if state.scanning else "Preview")
-    _apply_hdmi(overlay)
+    _apply_hdmi(overlay, panel)
 
 
-def _apply_hdmi(overlay):
+def _preview_histogram():
+    capture = state.flat_capture
+    source = capture.preview if capture else raw_preview
+    return source.current_histogram() if source and preview_zoom == 1 else None
+
+
+def _show_panel(panel, *, refresh=False):
+    try:
+        if isinstance(panel, overlays.PreviewPanel):
+            changed = panel.update_histogram(_preview_histogram())
+            if refresh and not changed:
+                return True
+        state.wide_output.show_panel(panel.pixels)
+        return True
+    except Exception as exc:
+        if not refresh and isinstance(exc, RuntimeError) and "Overlays not supported" in str(exc):
+            raise
+        logging.exception("Cannot display the wide HDMI overlay. Using the camera area")
+        state.wide_output = None
+        return False
+
+
+def _apply_hdmi(overlay, panel=None):
     global overlay_supported, overlay_retry_count
     # The monitor already has the logical page. Only retry the local pixels,
     # including a private page or a request to clear the previous overlay.
     state.overlay_retry = state.displayed_panel = None
+    state.preview_panel = None
     if no_camera or shutting_down or sleep_mode:
         return
     if overlay_ready and preview_started and overlay_supported:
         try:
-            camera.set_overlay(overlay)
+            if panel is not None and state.wide_output and _show_panel(panel):
+                state.preview_panel = panel
+            else:
+                camera.set_overlay(overlay)
         except RuntimeError as exc:
             if "Overlays not supported" not in str(exc):
                 raise
@@ -1900,12 +1931,17 @@ def _apply_hdmi(overlay):
             return
     display.controls.suspend()
     if overlay_supported:
-        state.overlay_retry = (time.monotonic() + 0.5, overlay)
+        state.overlay_retry = (time.monotonic() + 0.5, overlay, panel)
 
 
 def _poll_overlay():
     if state.overlay_retry and time.monotonic() >= state.overlay_retry[0]:
-        _apply_hdmi(state.overlay_retry[1])
+        _apply_hdmi(*state.overlay_retry[1:])
+    panel = state.preview_panel
+    if (isinstance(panel, overlays.PreviewPanel) and preview_zoom == 1 and not state.scanning
+            and not current_screen and not sleep_mode and not shutting_down and display.mode == "Preview"):
+        if not _show_panel(panel, refresh=True):
+            _apply_hdmi(display.overlay)
 
 
 def _apply_overlay_if_ready():
@@ -2114,7 +2150,7 @@ def _reset_panel():
     display.controls.ready = False
     display.controls.reset()
     state.panel = state.setup_request = None
-    state.overlay_retry = pending_overlay = None
+    state.overlay_retry = state.preview_panel = pending_overlay = None
     if preview_zoom:
         preview_zoom = 0
         raw_preview = None
@@ -2173,6 +2209,7 @@ def _enter_sleep_mode():
                 pass
         camera_running = False
     preview_started = False
+    state.wide_output = None
     sleep_mode = True
     display.controls.ready = False
     display.controls.reset()
@@ -2618,7 +2655,10 @@ def camera_start():
     if no_camera or camera_running:
         return
     if not preview_started:
-        camera.start_preview(Preview.DRM, x=80, y=0, width=640, height=480)
+        preview = PanelPreview()
+        state.preview_panel = None
+        state.wide_output = preview if preview.wide else None
+        camera.start_preview(preview)
         camera.start()
         if default_scaler_crop is None:
             info = camera.capture_metadata(wait=False).get_result(timeout=2.5)
@@ -2681,7 +2721,7 @@ def _poll_flat():
     # Keep the last plot on screen while the next exposure settles. Each
     # trial still needs a fresh sensor reading before it can advance.
     if capture is not None:
-        trial.preview.previous_histogram = capture.preview.image
+        trial.preview.previous = capture.preview.current_histogram()
     camera.set_controls({**_exposure_controls(), "ExposureTime": trial.preview.shutter})
     trial.preview.after_ns = time.monotonic_ns() + (1_000_000_000 if capture is None else 0)
     state.flat_capture = trial
@@ -2691,7 +2731,8 @@ def _poll_flat():
 
 def _monitor_frame(request):
     if not state.scanning and not sleep_mode and not current_screen and request.config.get("use_case") != "still":
-        display.capture(request)
+        plot = _preview_histogram() if state.wide_output else None
+        display.capture(request, plot.image if plot else None)
 
 
 def _preview_frame(request):
@@ -2708,6 +2749,7 @@ def _preview_frame(request):
         if preview.metering or check_flat:
             scan_dng.check_raw_config(request.config, _raw_size())
         reading = preview.draw(request, MappedArray, show_histogram=not state.scanning,
+                               embed_histogram=state.wide_output is None,
                                adjust_wb=awb_stored_idx == AWB_ON, check_flat=check_flat)
     except Exception:
         # A preview failure must never stop the camera request loop.
@@ -2725,11 +2767,7 @@ def _new_preview(shutter, *, metering=False):
     preview = RawPreview(shutter, metering=metering)
     previous = raw_preview
     if previous is not None:
-        # Carry only the plot across trials. The callback publishes its new
-        # image before clearing the fallback, so read them in reverse order.
-        fallback = previous.previous_histogram
-        image = previous.image
-        preview.previous_histogram = image if image is not None else fallback
+        preview.previous = previous.current_histogram()
     return preview
 
 
@@ -3498,9 +3536,15 @@ def _show_preview_badge(text, *, locked=False, hint=""):
         flat = state.flat_dng is not None
         if not flat and state.flat_capture is not None:
             empty_gate = _("exposure.empty-gate")
-    pending_overlay = overlays.preview(text, size=preview_size, locked=locked, hint=hint,
-                                       flat=flat, empty_gate=empty_gate)
-    _apply_overlay_if_ready()
+    options = dict(locked=locked, hint=hint, flat=flat, empty_gate=empty_gate)
+    overlay = overlays.preview(text, size=preview_size, **options)
+    pending_overlay = None
+    if shutting_down or sleep_mode or no_camera:
+        return
+    panel = None
+    if state.wide_output and not state.scanning:
+        panel = overlays.PreviewPanel(text, **options)
+    _set_overlay(overlay, panel)
 
 
 def _show_preview(zoom):
@@ -3559,6 +3603,7 @@ def _camera_offline():
     state.reset_gate()
     state.needs_setup = True
     state.displayed_panel = state.overlay_retry = None
+    state.wide_output = state.preview_panel = None
     if camera is not None:
         for action in (camera.stop_preview, camera.stop, camera.close):
             try:
@@ -4041,12 +4086,13 @@ def setup():
     global arduino, state, camera, preview_size, overlay_ready, overlay_supported, overlay_retry_count
     global current_resolution_switch, last_resolution_label, last_sleep_button_state
     global last_sleep_button_change, sleep_button_armed, dmesg_since, current_version_label
-    global GPIO, SMBus, MappedArray, Preview, Transform, controls
+    global GPIO, SMBus, MappedArray, PanelPreview, Transform, controls
     _claim_instance()
 
     import RPi.GPIO as GPIO
     from smbus2 import SMBus
-    from picamera2 import MappedArray, Picamera2, Preview
+    from picamera2 import MappedArray, Picamera2
+    from hdmi_preview import PanelPreview
     from libcamera import Transform, controls
 
     # During driver imports SIGTERM must still terminate before hardware startup.

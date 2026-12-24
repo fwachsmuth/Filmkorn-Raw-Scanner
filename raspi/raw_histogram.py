@@ -232,6 +232,24 @@ def _draw_clip_warning(draw, x, y):
     draw.rectangle((x - 1, y + 3, x + 1, y + 4), fill="black")
 
 
+CHANNEL_COLOURS = ("#ff766d", "#78eb90", "#70baff")
+
+
+def _draw_arrow(draw, high):
+    if high:
+        draw.arc((4, 16, 26, 38), 55, 360, fill="white", width=3)
+        draw.polygon(((20, 26), (30, 26), (25, 32)), fill="white")
+    else:
+        draw.arc((5, 16, 27, 38), 180, 485, fill="white", width=3)
+        draw.polygon(((1, 26), (11, 26), (6, 32)), fill="white")
+
+
+def _bars(counts, size):
+    # Log heights keep small highlights visible alongside the film border.
+    bars = np.log1p(counts)
+    return np.ceil(bars * size / max(1, bars.max())).astype(int)
+
+
 def draw_histogram(counts, shadows, highlights):
     low, high = any(shadows), any(highlights)
     # Keep the graphs anchored on the right. Only the left margin expands.
@@ -239,20 +257,14 @@ def draw_histogram(counts, shadows, highlights):
     pad = (32 if arrow else 0) + (18 if low else 0)
     image = Image.new("RGB", (pad + 170, 54), (12, 12, 12))
     draw = ImageDraw.Draw(image)
-    if arrow and high:
-        draw.arc((4, 16, 26, 38), 55, 360, fill="white", width=3)
-        draw.polygon(((20, 26), (30, 26), (25, 32)), fill="white")
-    elif arrow:
-        draw.arc((5, 16, 27, 38), 180, 485, fill="white", width=3)
-        draw.polygon(((1, 26), (11, 26), (6, 32)), fill="white")
+    if arrow:
+        _draw_arrow(draw, high)
     try:
         font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 14)
     except OSError:
         font = ImageFont.load_default()
-    # Log heights keep small highlights visible alongside the film border.
-    bars = np.log1p(counts)
-    bars = np.ceil(bars * 15 / max(1, bars.max())).astype(int)
-    for i, colour in enumerate(("#ff766d", "#78eb90", "#70baff")):
+    bars = _bars(counts, 15)
+    for i, colour in enumerate(CHANNEL_COLOURS):
         y = 9 + 18 * i
         if shadows[i]:
             _draw_clip_warning(draw, pad - 10, y)
@@ -266,6 +278,39 @@ def draw_histogram(counts, shadows, highlights):
             if h:
                 draw.line((x, y + 8 - int(h), x, y + 7), fill=colour)
     return np.asarray(image)
+
+
+def vertical_histogram(counts, shadows, highlights, font):
+    """Draw the same 128 bins from bottom to top, with upright warnings."""
+    image = Image.new("RGBA", (80, 480), "black")
+    draw = ImageDraw.Draw(image)
+    low, high = any(shadows), any(highlights)
+    if low != high:
+        arrow = Image.new("RGBA", (32, 54), "black")
+        _draw_arrow(ImageDraw.Draw(arrow), high)
+        image.paste(arrow, (24, 95))
+    bars = _bars(counts, 18)
+    for i, colour in enumerate(CHANNEL_COLOURS):
+        x = 9 + i * 22
+        draw.rectangle((x, 169, x + 17, 424), fill="#252525")
+        for y in (233, 297, 361):
+            draw.line((x, y, x + 17, y), fill="#525252")
+        for k, width in enumerate(bars[i]):
+            if width:
+                y = 424 - 2 * k
+                draw.rectangle((x, y - 1, x + int(width) - 1, y), fill=colour)
+        if highlights[i]:
+            _draw_clip_warning(draw, x + 9, 154)
+        if shadows[i]:
+            _draw_clip_warning(draw, x + 9, 437)
+        draw.text((x + 9, 458), "RGB"[i], font=font, fill=colour, anchor="mm")
+    return np.asarray(image)
+
+
+def place_histogram(rgb, image):
+    if image is not None:
+        h, w = image.shape[:2]
+        rgb[-h-3:-3, -w-8:-8, :3] = image
 
 
 def _draw_meter_outline(rgb, width, height):
@@ -334,6 +379,14 @@ def _draw_rgb(buffer, config, rgb, gains=(1.0, 1.0, 1.0)):
         rgb[:, :, channel] = _display_curve(gains[channel])[planes[colour]]
 
 
+class Histogram:
+    """Keep the two views of a measurement together across exposure changes."""
+
+    def __init__(self, samples):
+        self.samples = samples
+        self.image = draw_histogram(*samples)
+
+
 class RawPreview:
     def __init__(self, shutter, *, metering=False):
         self.shutter = shutter
@@ -343,14 +396,27 @@ class RawPreview:
         self.reading = None
         self.last_exposure = None
         self.refresh_at = 0
-        self.image = None
-        self.previous_histogram = None
+        self.histogram = None
+        self.previous = None
+
+    @property
+    def image(self):
+        return self.histogram.image if self.histogram else None
+
+    @property
+    def previous_histogram(self):
+        return self.previous.image if self.previous else None
+
+    def current_histogram(self):
+        # A new reading replaces the fallback on the camera thread.
+        previous = self.previous
+        return self.histogram or previous
 
     def _refresh_histogram(self, request, buffer, meta, *, check_flat=False):
         exposure = meta.get("ExposureTime")
         if not exposure or meta.get("AnalogueGain") != 1.0:
             if not self.metering:
-                self.image = None
+                self.histogram = None
                 self.last_exposure = None
             return
         # Wait for manual exposure after focus zoom. Once live, follow the
@@ -369,9 +435,9 @@ class RawPreview:
         now = time.monotonic()
         if not check_flat and exposure == self.last_exposure and now < self.refresh_at:
             return
-        counts, shadows, highlights = measure(buffer, config)
-        self.image = draw_histogram(counts, shadows, highlights)
-        self.previous_histogram = None
+        samples = measure(buffer, config)
+        self.histogram = Histogram(samples)
+        self.previous = None
         self.last_exposure = exposure
         self.refresh_at = now + 0.33
         if self.metering and self.reading is None:
@@ -380,9 +446,11 @@ class RawPreview:
             self.reading = (exposure, *exposure_peak(buffer, config))
         if check_flat:
             peak, clipped = exposure_peak(buffer, config, flat=True)
+            _, shadows, highlights = samples
             return exposure, peak, clipped or any(highlights), any(shadows)
 
-    def draw(self, request, mapped_array, *, show_histogram, adjust_wb=True, check_flat=False):
+    def draw(self, request, mapped_array, *, show_histogram, adjust_wb=True, check_flat=False,
+             embed_histogram=True):
         """Return the RAW reading for this empty-gate request once it settles."""
         flat = None
         meta = request.get_metadata() if adjust_wb or show_histogram else {}
@@ -397,8 +465,8 @@ class RawPreview:
                 _draw_rgb(raw.array, request.config["raw"], rgb, gains)
                 if show_histogram:
                     _draw_meter_outline(rgb, *request.config["raw"]["size"])
-                    image = self.image if self.image is not None else self.previous_histogram
-                    if image is not None:
-                        h, w = image.shape[:2]
-                        rgb[-h-3:-3, -w-8:-8] = image
+                    if embed_histogram:
+                        plot = self.current_histogram()
+                        if plot:
+                            place_histogram(rgb, plot.image)
         return flat

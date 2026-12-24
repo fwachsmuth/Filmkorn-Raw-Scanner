@@ -6,6 +6,8 @@ import os
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from raw_histogram import vertical_histogram
+
 
 SCREEN_DEFINITIONS = {
     "connecting-mac": {
@@ -446,6 +448,54 @@ def scan(base_overlay, *, size, fps, resolution, shutter, locked, flat, version,
     return np.array(base_img, dtype=np.uint8)
 
 
+class Panel:
+    """Local HDMI canvas. The middle 640 pixels share the camera coordinates."""
+
+    def __init__(self):
+        self.pixels = np.zeros((480, 800, 4), dtype=np.uint8)
+        self.left = self.pixels[:, :80]
+        self.center = self.pixels[:, 80:720]
+        self.right = self.pixels[:, 720:]
+        self.left[:, :, 3] = self.right[:, :, 3] = 255
+
+
+class PreviewPanel(Panel):
+    def __init__(self, text, *, locked, hint, flat, empty_gate):
+        super().__init__()
+        self.histogram = None
+        image = Image.new("RGBA", (80, 480), "black")
+        draw = ImageDraw.Draw(image)
+        short = font(14).getlength(text) <= 74
+        if short:
+            label, face = fit(text, 74, 19, True, minimum=14)
+            draw.text((40, 27), label, font=face, fill=WHITE, anchor="mm")
+        if locked:
+            _draw_padlock(draw, 33, 45)
+        if flat:
+            y = 86 if locked else 56
+            draw.text((29, y), "FFC", font=font(16, True), fill="#76eb90", anchor="mm")
+            draw.line([(51, y), (56, y + 5), (66, y - 5)], fill="#76eb90", width=3)
+        self.left[:] = np.asarray(image)
+        # Temporary instructions still need the width of the camera area.
+        if hint or empty_gate or not short:
+            self.center[:] = preview("" if short else text, size=(640, 480), locked=False,
+                                     hint=hint, flat=False, empty_gate=empty_gate)
+
+    def update_histogram(self, plot):
+        if plot is self.histogram:
+            return False
+        if plot is None:
+            self.right[:] = (0, 0, 0, 255)
+        else:
+            pixels = vertical_histogram(*plot.samples, font=font(18, True))
+            if np.array_equal(self.right, pixels):
+                self.histogram = plot
+                return False
+            self.right[:] = pixels
+        self.histogram = plot
+        return True
+
+
 def preview(text, *, size, locked, hint, flat, empty_gate):
     image = Image.new("RGBA", size)
     draw = ImageDraw.Draw(image)
@@ -453,13 +503,14 @@ def preview(text, *, size, locked, hint, flat, empty_gate):
     label_width = round(draw.textlength(text, font=face))
     content_width = label_width + (20 if locked else 0)
     if hint:
-        hint_offset = content_width + 16
+        hint_offset = content_width + (16 if text else 0)
         before, bulb, after = hint.partition("💡")
         bulb_width = 15 if bulb else 0
         before_width = round(draw.textlength(before, font=face))
         content_width = hint_offset + before_width + bulb_width + round(draw.textlength(after, font=face))
     width = max(92, content_width + 20)
-    draw.rounded_rectangle((12, 12, 12 + width, 39), radius=5, fill=(0, 0, 0, 175))
+    if text or hint:
+        draw.rounded_rectangle((12, 12, 12 + width, 39), radius=5, fill=(0, 0, 0, 175))
     x = 12 + (width - content_width) // 2
     draw.text((x, 25), text, font=face, anchor="lm", fill="white")
     if locked:

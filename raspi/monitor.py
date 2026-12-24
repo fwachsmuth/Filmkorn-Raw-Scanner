@@ -16,6 +16,8 @@ import time
 import numpy as np
 from PIL import Image
 
+from raw_histogram import place_histogram
+
 
 KEY_FILE = Path("/run/filmkorn-monitor.key")
 CONTROL_FILE = Path("/run/filmkorn-control.key")
@@ -252,7 +254,7 @@ class Monitor:
             self.context = (mode, revision + 1, page)
         self.mode = mode
 
-    def capture(self, request):
+    def capture(self, request, histogram=None):
         now = time.monotonic()
         if now >= self.until or now < self.next_frame or self.mode not in ("Preview", "Scanning"):
             return
@@ -262,7 +264,9 @@ class Monitor:
             self.next_frame = now + 0.2
         try:
             # make_array copies the display buffer before Picamera2 reuses it.
-            self.frame = request.make_array("main")
+            frame = request.make_array("main")
+            place_histogram(frame, histogram)
+            self.frame = frame
         except Exception:
             self.until = 0
             logging.exception("Could not copy the monitor preview")
