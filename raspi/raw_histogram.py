@@ -289,16 +289,20 @@ def vertical_histogram(counts, shadows, highlights, font):
         arrow = Image.new("RGBA", (32, 54), "black")
         _draw_arrow(ImageDraw.Draw(arrow), high)
         image.paste(arrow, (24, 95))
-    bars = _bars(counts, 18)
+    column_width = 18
+    bars = _bars(counts, column_width)
     for i, colour in enumerate(CHANNEL_COLOURS):
         x = 9 + i * 22
-        draw.rectangle((x, 169, x + 17, 424), fill="#252525")
+        right = x + column_width - 1
+        draw.rectangle((x, 169, right, 424), fill="#252525")
         for y in (233, 297, 361):
-            draw.line((x, y, x + 17, y), fill="#525252")
+            draw.line((x, y, right, y), fill="#525252")
         for k, width in enumerate(bars[i]):
             if width:
                 y = 424 - 2 * k
-                draw.rectangle((x, y - 1, x + int(width) - 1, y), fill=colour)
+                width = int(width)
+                left = x + (column_width - width) // 2
+                draw.rectangle((left, y - 1, left + width - 1, y), fill=colour)
         if highlights[i]:
             _draw_clip_warning(draw, x + 9, 154)
         if shadows[i]:

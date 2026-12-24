@@ -77,6 +77,21 @@ class TestHDMI(unittest.TestCase):
         self.assertIsNone(preview.overlay)
         self.assertFalse(preview._buffers)
 
+    def test_centered_bins_keep_every_width_including_single_pixels(self):
+        widths = np.zeros((3, 128), dtype=int)
+        widths[:, :19] = np.arange(19)
+        with patch.object(raw_histogram, "_bars", return_value=widths):
+            image = raw_histogram.vertical_histogram(widths, [0] * 3, [0] * 3, overlays.font(18, True))
+        for x in (9, 31, 53):
+            for width in range(19):
+                y = 424 - 2 * width
+                rows = image[y-1:y+1, x:x+18, :3]
+                for row in rows:
+                    ink = np.flatnonzero(row.max(axis=1) > 100)
+                    self.assertEqual(len(ink), width)
+                    if width:
+                        self.assertLessEqual(abs(ink.mean() - 8.5), 0.5)
+
     def test_histogram_runs_upwards_and_keeps_warnings_separate(self):
         counts = np.zeros((3, 128))
         counts[0, 0] = counts[1, 64] = counts[2, 127] = 100
