@@ -1,464 +1,172 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <title>Filmkorn Scanner WiFi Setup</title>
-    <style>
-        * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-        }
-        
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
-            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-            color: #fff;
-            min-height: 100vh;
-            padding: 20px;
-        }
-        
-        .container {
-            max-width: 400px;
-            margin: 0 auto;
-        }
-        
-        .logo {
-            text-align: center;
-            margin-bottom: 20px;
-        }
-        
-        .logo img {
-            max-width: 200px;
-            height: auto;
-        }
-        
-        h1 {
-            text-align: center;
-            font-size: 1.5rem;
-            margin-bottom: 10px;
-            color: #e94560;
-        }
-        
-        .subtitle {
-            text-align: center;
-            font-size: 0.9rem;
-            color: #a0a0a0;
-            margin-bottom: 25px;
-        }
-        
-        .card {
-            background: rgba(255, 255, 255, 0.1);
-            border-radius: 12px;
-            padding: 20px;
-            margin-bottom: 15px;
-            backdrop-filter: blur(10px);
-        }
-        
-        .card-title {
-            font-size: 1rem;
-            margin-bottom: 15px;
-        }
-        
-        .network-list {
-            list-style: none;
-            max-height: 300px;
-            overflow-y: auto;
-        }
-        
-        .network-item {
-            display: flex;
-            align-items: center;
-            padding: 12px;
-            border-radius: 8px;
-            margin-bottom: 8px;
-            background: rgba(255, 255, 255, 0.05);
-            cursor: pointer;
-            transition: background 0.2s;
-        }
-        
-        .network-item:hover {
-            background: rgba(255, 255, 255, 0.15);
-        }
-        
-        .network-item.selected {
-            background: rgba(233, 69, 96, 0.3);
-            border: 1px solid #e94560;
-        }
-        
-        .network-info {
-            flex: 1;
-        }
-        
-        .network-ssid {
-            font-weight: 500;
-            margin-bottom: 2px;
-        }
-        
-        .network-security {
-            font-size: 0.8rem;
-            color: #a0a0a0;
-        }
-        
-        .signal-bars {
-            display: flex;
-            align-items: flex-end;
-            gap: 2px;
-            height: 20px;
-            margin-left: 10px;
-        }
-        
-        .signal-bar {
-            width: 4px;
-            background: #444;
-            border-radius: 2px;
-        }
-        
-        .signal-bar.active {
-            background: #4ade80;
-        }
-        
-        .signal-bar:nth-child(1) { height: 6px; }
-        .signal-bar:nth-child(2) { height: 10px; }
-        .signal-bar:nth-child(3) { height: 14px; }
-        .signal-bar:nth-child(4) { height: 18px; }
-        
-        .password-section {
-            margin-top: 15px;
-            display: none;
-        }
-        
-        .password-section.visible {
-            display: block;
-        }
-        
-        .form-group {
-            margin-bottom: 15px;
-        }
-        
-        .form-group label {
-            display: block;
-            margin-bottom: 5px;
-            font-size: 0.9rem;
-            color: #a0a0a0;
-        }
-        
-        .form-group input {
-            width: 100%;
-            padding: 12px;
-            border: 1px solid rgba(255, 255, 255, 0.2);
-            border-radius: 8px;
-            background: rgba(255, 255, 255, 0.1);
-            color: #fff;
-            font-size: 1rem;
-        }
-        
-        .form-group input:focus {
-            outline: none;
-            border-color: #e94560;
-        }
-        
-        .password-input-wrap {
-            position: relative;
-            display: flex;
-            align-items: stretch;
-        }
-        
-        .password-input-wrap input {
-            flex: 1;
-            padding-right: 48px;
-        }
-        
-        .password-toggle {
-            position: absolute;
-            right: 0;
-            top: 0;
-            bottom: 0;
-            width: 44px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            background: none;
-            border: none;
-            color: #a0a0a0;
-            cursor: pointer;
-            font-size: 1.2rem;
-            padding: 0;
-            border-radius: 0 8px 8px 0;
-        }
-        
-        .password-toggle:hover {
-            color: #e94560;
-        }
-        
-        .password-toggle:focus {
-            outline: none;
-        }
-        
-        .btn {
-            width: 100%;
-            padding: 14px;
-            border: none;
-            border-radius: 8px;
-            font-size: 1rem;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all 0.2s;
-        }
-        
-        .btn-primary {
-            background: #e94560;
-            color: #fff;
-        }
-        
-        .btn-primary:hover {
-            background: #d63d56;
-        }
-        
-        .btn-primary:disabled {
-            background: #666;
-            cursor: not-allowed;
-        }
-        
-        .status {
-            text-align: center;
-            padding: 10px;
-            border-radius: 8px;
-            margin-top: 15px;
-            display: none;
-        }
-        
-        .status.error {
-            display: block;
-            background: rgba(239, 68, 68, 0.2);
-            color: #ef4444;
-        }
-        
-        .status.success {
-            display: block;
-            background: rgba(74, 222, 128, 0.2);
-            color: #4ade80;
-        }
-        
-        .status.loading {
-            display: block;
-            background: rgba(255, 255, 255, 0.1);
-            color: #a0a0a0;
-        }
-        
-        .spinner {
-            display: inline-block;
-            width: 16px;
-            height: 16px;
-            border: 2px solid #fff;
-            border-top-color: transparent;
-            border-radius: 50%;
-            animation: spin 1s linear infinite;
-            margin-right: 8px;
-        }
-        
-        @keyframes spin {
-            to { transform: rotate(360deg); }
-        }
-        
-        .empty-state {
-            text-align: center;
-            padding: 30px;
-            color: #a0a0a0;
-        }
-        
-        .lock-icon {
-            margin-left: 8px;
-            color: #f59e0b;
-        }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="logo">
-            <img src="/logo.png" alt="Filmkorn Scanner">
-        </div>
-        
-        <h1>WiFi Setup</h1>
-        <p class="subtitle">Connect your scanner to a WiFi network</p>
-        
-        <div class="card">
-            <div class="card-title">
-                <span>Available Networks</span>
-            </div>
-            
-            <ul class="network-list" id="networkList">
-                <li class="empty-state">Loading networks...</li>
-            </ul>
-        </div>
-        
-        <div class="card password-section" id="passwordSection">
-            <div class="form-group">
-                <label>Selected Network: <strong id="selectedSSID"></strong></label>
-            </div>
-            <div class="form-group" id="passwordGroup">
-                <label for="password">Password</label>
-                <div class="password-input-wrap">
-                    <input type="password" id="password" placeholder="Enter WiFi password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
-                    <button type="button" class="password-toggle" id="passwordToggle" onclick="togglePasswordVisibility()" title="Show password" aria-label="Show password">&#128065;</button>
-                </div>
-            </div>
-            <button class="btn btn-primary" onclick="connectToNetwork()" id="connectBtn">Connect</button>
-            
-            <div class="status" id="status"></div>
-        </div>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Filmkorn Scanner · Wi-Fi setup</title>
+<style>
+  /* scanner theme */
+  main { width: min(92vw, 440px); margin: 0 auto; padding-bottom: 24px }
+  p { color: var(--muted); line-height: 1.4 }
+  ul { list-style: none; margin: 0; padding: 0; max-height: 42vh; overflow-y: auto }
+  .network {
+    display: flex; align-items: center; width: 100%; gap: 10px; min-height: 52px;
+    padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--line);
+  }
+  .network:hover { background: #1b1b1c }
+  .network[aria-pressed=true] {
+    background: var(--focus); box-shadow: inset 5px 0 var(--red); font-weight: 650;
+  }
+  .ssid { overflow-wrap: anywhere; white-space: pre-wrap }
+  .network[aria-pressed=true] .ssid::after { content: ' ✓' }
+  .signal { display: flex; align-items: end; gap: 3px; margin-left: auto }
+  .signal i { width: 4px; background: #606062 }
+  .signal i:nth-child(1) { height: 6px }
+  .signal i:nth-child(2) { height: 10px }
+  .signal i:nth-child(3) { height: 13px }
+  .signal i:nth-child(4) { height: 17px }
+  .signal .active { background: #dededf }
+  label { display: block; font-size: 15px; font-weight: 600; margin: 18px 0 7px; overflow-wrap: anywhere }
+  .field { position: relative }
+  input {
+    width: 100%; border: 1px solid #545456; border-radius: 4px; font: inherit;
+    min-height: 46px; color: white; background: #202021; padding: 10px 56px 10px 12px;
+  }
+  #reveal { position: absolute; right: 0; top: 0; height: 100%; min-width: 50px }
+  #reveal[aria-pressed=true] { color: var(--gold) }
+  .primary { width: 100%; margin-top: 18px }
+  #status { overflow-wrap: anywhere }
+  .error { color: var(--gold) }
+</style>
+<main>
+  <header><h1>Wi-Fi setup</h1><img src="/logo.png" alt="Filmkorn Scanner"></header>
+  <p>Choose a network for your scanner.</p>
+  <ul id="networks"><li>Looking for networks…</li></ul>
+  <form hidden>
+    <div id="credentials">
+      <label for="password">Password · <bdi id="chosen"></bdi></label>
+      <div class="field">
+        <input type="password" id="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+        <button id="reveal" type="button" aria-label="Show password" aria-pressed="false">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/>
+          </svg>
+        </button>
+      </div>
     </div>
-    
-    <script>
-        let selectedNetwork = null;
-        let networks = [];
-        
-        function getSignalBars(signal) {
-            const bars = [
-                signal >= 20,
-                signal >= 40,
-                signal >= 60,
-                signal >= 80
-            ];
-            return bars.map(active => 
-                `<div class="signal-bar ${active ? 'active' : ''}"></div>`
-            ).join('');
-        }
-        
-        function renderNetworks() {
-            const list = document.getElementById('networkList');
-            
-            if (networks.length === 0) {
-                list.innerHTML = '<li class="empty-state">No networks found.</li>';
-                return;
-            }
-            
-            list.innerHTML = networks.map((net, idx) => `
-                <li class="network-item ${selectedNetwork === idx ? 'selected' : ''}" 
-                    onclick="selectNetwork(${idx})">
-                    <div class="network-info">
-                        <div class="network-ssid">
-                            ${escapeHtml(net.ssid)}
-                            ${!net.open ? '<span class="lock-icon">&#128274;</span>' : ''}
-                        </div>
-                        <div class="network-security">${escapeHtml(net.security || (net.open ? 'Open' : 'Secured'))}</div>
-                    </div>
-                    <div class="signal-bars">${getSignalBars(net.signal)}</div>
-                </li>
-            `).join('');
-        }
-        
-        function escapeHtml(text) {
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
-        }
-        
-        function togglePasswordVisibility() {
-            const input = document.getElementById('password');
-            const btn = document.getElementById('passwordToggle');
-            if (input.type === 'password') {
-                input.type = 'text';
-                btn.textContent = 'Hide';
-                btn.title = 'Hide password';
-                btn.setAttribute('aria-label', 'Hide password');
-            } else {
-                input.type = 'password';
-                btn.textContent = '\uD83D\uDC41';
-                btn.title = 'Show password';
-                btn.setAttribute('aria-label', 'Show password');
-            }
-        }
-        
-        function selectNetwork(idx) {
-            const input = document.getElementById('password');
-            input.value = '';
-            if (input.type !== 'password') togglePasswordVisibility();
-            selectedNetwork = idx;
-            const net = networks[idx];
-            
-            document.getElementById('selectedSSID').textContent = net.ssid;
-            document.getElementById('passwordSection').classList.add('visible');
-            
-            const passwordGroup = document.getElementById('passwordGroup');
-            if (net.open) {
-                passwordGroup.style.display = 'none';
-            } else {
-                passwordGroup.style.display = 'block';
-                document.getElementById('password').focus();
-            }
-            
-            document.getElementById('status').className = 'status';
-            document.getElementById('status').textContent = '';
-            
-            renderNetworks();
-        }
-        
-        async function loadNetworks() {
-            try {
-                const response = await fetch('/scan');
-                networks = await response.json();
-                renderNetworks();
-            } catch (error) {
-                document.getElementById('networkList').innerHTML = 
-                    '<li class="empty-state">Error loading networks.</li>';
-            }
-        }
-        
-        async function connectToNetwork() {
-            if (selectedNetwork === null) return;
-            
-            const net = networks[selectedNetwork];
-            const password = net.open ? '' : document.getElementById('password').value;
-            const status = document.getElementById('status');
-            const btn = document.getElementById('connectBtn');
-            
-            if (!net.open && !password) {
-                status.className = 'status error';
-                status.textContent = 'Please enter the password';
-                return;
-            }
-            
-            btn.disabled = true;
-            btn.innerHTML = '<span class="spinner"></span>Connecting...';
-            status.className = 'status loading';
-            status.textContent = 'Connecting to ' + net.ssid + '...';
-            
-            try {
-                const response = await fetch('/connect', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'X-Filmkorn-Session': '__SESSION__' },
-                    body: JSON.stringify({
-                        ssid: net.ssid,
-                        password: password
-                    })
-                });
-                
-                const result = await response.json();
-                
-                if (result.success) {
-                    status.className = 'status success';
-                    status.textContent = 'Check the scanner display to see whether it connected.';
-                    btn.textContent = 'Sent';
-                    document.getElementById('password').value = '';
-                } else {
-                    status.className = 'status error';
-                    status.textContent = result.error || 'Connection failed';
-                    btn.disabled = false;
-                    btn.textContent = 'Connect';
-                }
-            } catch (error) {
-                status.className = 'status error';
-                status.textContent = 'Check the scanner display. The setup network closes when you connect.';
-                btn.disabled = false;
-                btn.textContent = 'Connect';
-            }
-        }
-        
-        // Load cached networks (scanned before AP started)
-        loadNetworks();
-    </script>
-</body>
+    <button class="primary" type="submit">Connect</button>
+  </form>
+  <p id="status" role="status"></p>
+</main>
+<script>
+const german = navigator.language.startsWith('de');
+const tr = (en, de) => german ? de : en;
+const list = document.querySelector('#networks');
+const form = document.querySelector('form');
+const password = document.querySelector('#password');
+const reveal = document.querySelector('#reveal');
+const connect = document.querySelector('.primary');
+const message = document.querySelector('#status');
+let selected;
+if (german) {
+  document.documentElement.lang = 'de';
+  document.title = 'Filmkorn Scanner · WLAN einrichten';
+  document.querySelector('h1').textContent = 'WLAN einrichten';
+  document.querySelector('main > p').textContent = 'Wähle ein Netz für deinen Scanner.';
+  document.querySelector('label').firstChild.textContent = 'Passwort · ';
+  reveal.setAttribute('aria-label', 'Passwort anzeigen');
+  list.firstChild.textContent = 'Suche nach Netzen…';
+  connect.textContent = 'Verbinden';
+}
+
+function showPassword(show) {
+  password.type = show ? 'text' : 'password';
+  reveal.setAttribute('aria-pressed', String(show));
+}
+reveal.onclick = () => showPassword(password.type === 'password');
+
+function addNetwork(net) {
+  const item = document.createElement('li');
+  const button = document.createElement('button');
+  button.className = 'network';
+  button.setAttribute('aria-pressed', 'false');
+  if (!net.open) button.append('🔒');
+  const ssid = document.createElement('bdi');
+  ssid.className = 'ssid';
+  ssid.textContent = net.ssid;
+  button.append(ssid);
+  const bars = document.createElement('span');
+  bars.className = 'signal';
+  bars.setAttribute('aria-label', net.signal + '%');
+  for (const threshold of [20, 40, 60, 80]) {
+    const bar = document.createElement('i');
+    if (net.signal >= threshold) bar.className = 'active';
+    bars.append(bar);
+  }
+  button.append(bars);
+  button.onclick = () => {
+    list.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed', 'false');
+    button.setAttribute('aria-pressed', 'true');
+    selected = net;
+    password.value = '';
+    showPassword(false);
+    form.hidden = false;
+    message.textContent = '';
+    document.querySelector('#chosen').textContent = net.ssid;
+    document.querySelector('#credentials').hidden = net.open;
+    if (!net.open) password.focus();
+  };
+  item.append(button);
+  list.append(item);
+}
+
+async function loadNetworks() {
+  try {
+    const response = await fetch('/scan');
+    const networks = await response.json();
+    list.textContent = networks.length ? '' : tr('No networks found.', 'Keine Netze gefunden.');
+    networks.forEach(addNetwork);
+  } catch {
+    list.textContent = tr('Could not load networks.', 'Netze konnten nicht geladen werden.');
+  }
+}
+
+form.onsubmit = async event => {
+  event.preventDefault();
+  if (!selected || connect.disabled) return;
+  const value = selected.open ? '' : password.value;
+  message.className = 'error';
+  if (!selected.open && !value) {
+    message.textContent = tr('Enter the network password.', 'Gib das WLAN-Passwort ein.');
+    return;
+  }
+  connect.disabled = true;
+  list.inert = true;
+  message.className = '';
+  message.textContent = tr('Sending settings…', 'Sende Einstellungen…');
+  const handoff = tr('Check the scanner display. The setup network closes when you connect.', 'Schau auf die Anzeige am Scanner. Das Einrichtungsnetz schließt sich beim Verbinden.');
+  try {
+    const response = await fetch('/connect', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Filmkorn-Session': '__SESSION__'},
+      body: JSON.stringify({ssid: selected.ssid, password: value})
+    });
+    if (!response.ok || !(await response.json()).success) {
+      message.className = 'error';
+      message.textContent = tr('Could not send settings. Check the network and try again.', 'Senden fehlgeschlagen. Prüfe das Netz und versuche es erneut.');
+      connect.disabled = list.inert = false;
+      return;
+    }
+  } catch {
+    // The setup network may close before the browser receives the reply.
+    connect.disabled = list.inert = false;
+    message.textContent = handoff;
+    return;
+  }
+  password.value = '';
+  form.hidden = list.hidden = true;
+  document.querySelector('main > p').textContent = tr('Joining ', 'Verbinden mit ') + selected.ssid + '…';
+  message.textContent = tr('Check the scanner display to see whether it connected.', 'Am Scanner siehst du, ob die Verbindung geklappt hat.');
+};
+loadNetworks();
+</script>
 </html>

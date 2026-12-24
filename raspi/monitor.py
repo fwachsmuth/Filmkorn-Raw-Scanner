@@ -226,6 +226,8 @@ class Monitor:
         self.frame = None
         self.advances = 0
         self.overlay = None
+        self.name = "Filmkorn"
+        self.label_mtime = None
         self.mode = "Starting"
         self._lock = threading.Lock()
         self._cached = {}
@@ -271,7 +273,7 @@ class Monitor:
             self.until = time.monotonic() + 1
             context = self.context
             mode, revision, page = context
-            result = {"mode": mode, "advances": self.advances}
+            result = {"mode": mode, "advances": self.advances, "name": self.name}
             if self.server:
                 result["pageVersion"] = self.server.page_version
             if control and mode == "Asleep" and self.controls.enabled:
@@ -306,6 +308,9 @@ class Server(ThreadingHTTPServer):
         self.auth = "Bearer " + key if key else None
         self.control_auth = "Bearer " + control_key if control_key and control_key != key else None
         page = Path(__file__).with_name("monitor.html").read_bytes()
+        assets = Path(__file__).with_name("controller-screens")
+        self.logo = (assets / "logo.png").read_bytes()
+        page = page.replace(b"/* scanner theme */", (assets / "theme.css").read_bytes())
         self.click = Path(__file__).with_name("click.wav").read_bytes()
         self.page_version = hashlib.sha256(page + self.click).hexdigest()[:16]
         self.page = page.replace(b"__PAGE_VERSION__", self.page_version.encode())
@@ -400,6 +405,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
             self.reply(200, self.server.page, "text/html; charset=utf-8")
+        elif self.path == "/logo.png":
+            self.reply(200, self.server.logo, "image/png")
         elif self.path == "/apple-touch-icon.png":
             self.reply(200, self.server.icon, "image/png")
         elif self.path not in ("/view", "/click.wav"):

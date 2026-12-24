@@ -4,12 +4,12 @@ import json
 import logging
 import socket
 import subprocess
-import textwrap
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 import monitor
+import scanner_overlays as ui
 
 
 def _host():
@@ -47,38 +47,22 @@ def _qr_code(text):
     return Image.fromarray(pixels).resize((side, side), Image.Resampling.NEAREST)
 
 
-def _font(size):
-    try:
-        return ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", size)
-    except OSError:
-        return ImageFont.load_default(size=size)
+def _setup_page(title, qr, buttons):
+    image, draw = ui.page(title, buttons, private=True)
+    # Keep whole QR modules and the four-module white border intact.
+    image.paste(qr, (175 - qr.width // 2, 233 - qr.height // 2))
+    return image, draw
 
 
 def wifi_setup_overlay(name, password, translate):
     """Render the scanner hotspot and its manual fallback for HDMI only."""
-    # The scanner generates the network name and password from letters, digits,
-    # spaces and hyphens, so neither field needs escaping in the Wi-Fi payload.
     qr = _qr_code(f"WIFI:T:WPA;S:{name};P:{password};;")
-    image = Image.new("RGBA", (640, 480), "#0c111b")
-    draw = ImageDraw.Draw(image)
-    draw.text((320, 38), translate("wifi.portal-connect"), anchor="mm", font=_font(28), fill="white")
-    image.paste(qr, (175 - qr.width // 2, 233 - qr.height // 2))
-
-    def line(y, text, size, color="white"):
-        font = _font(size)
-        while size > 14 and draw.textlength(text, font=font) > 280:
-            size -= 1
-            font = _font(size)
-        draw.text((480, y), text, anchor="mm", font=font, fill=color)
-
-    line(111, name, 28)
-    line(161, translate("wifi.portal-password"), 19)
-    line(196, password, 27, "#ffce78")
-    draw.multiline_text((480, 284), translate("wifi.portal-hint"), anchor="mm", align="center",
-                        spacing=6, font=_font(19), fill="white")
-    line(367, "http://192.168.4.1", 22)
-    draw.line((20, 415, 620, 415), fill="#41689a")
-    draw.text((185, 445), translate("btn.back"), anchor="mm", font=_font(19), fill="white")
+    image, draw = _setup_page(translate("wifi.title"), qr, {2: translate("btn.back")})
+    ui.line(draw, 344, 118, name, 272, 27, bold=True)
+    ui.line(draw, 344, 163, translate("wifi.portal-password"), 272, 19, color=ui.GRAY)
+    ui.line(draw, 344, 194, password, 272, 24, bold=True)
+    ui.paragraph(draw, translate("wifi.portal-hint"), (344, 219, 272, 130), 20)
+    ui.line(draw, 344, 375, "http://192.168.4.1", 272, 22, bold=True)
     return np.array(image)
 
 
@@ -119,33 +103,19 @@ class RemotePanel:
                 self.page = "error"
 
     def render(self, translate):
-        # The HDMI preview is 640 × 480. Never put this image in the overlay cache.
-        image = Image.new("RGBA", (640, 480), "#0c111b")
-        draw = ImageDraw.Draw(image)
-        title, body, small = _font(28), _font(22), _font(19)
-        draw.text((320, 38), translate("menu.item.remote"), anchor="mm", font=title, fill="white")
-        labels = {2: "btn.back"}
+        title = translate("menu.item.remote")
+        buttons = {2: translate("btn.back")}
+        if self.page == "options":
+            buttons.update({3: translate("btn.up"), 5: translate("btn.down"), 6: translate("btn.ok")})
+            actions = [translate("remote." + key) for key in ("keep", "new", "off")]
+            return ui.menu(title, actions, selected=self.selection, size=(640, 480), private=True,
+                           note=translate("remote.revoke"), button_labels=buttons)
         if self.page == "code":
-            image.paste(self.qr, (175 - self.qr.width // 2, 233 - self.qr.height // 2))
-            lines = textwrap.fill(translate("remote.scan"), 23)
-            draw.multiline_text((480, 208), lines, anchor="mm", font=body, fill="white",
-                                align="center", spacing=7)
-            draw.text((480, 352), translate("remote.private"), anchor="mm", font=small, fill="#ffce78")
-            labels[6] = "remote.options"
-        elif self.page == "options":
-            draw.multiline_text((320, 115), textwrap.fill(translate("remote.revoke"), 45),
-                                anchor="mm", font=body, fill="#ffce78", align="center", spacing=7)
-            for i, action in enumerate(("remote.keep", "remote.new", "remote.off")):
-                y = 206 + i * 68
-                if self.selection == i:
-                    draw.rounded_rectangle((54, y - 28, 586, y + 28), radius=6, fill="#20528c")
-                draw.text((320, y), translate(action), anchor="mm", font=body, fill="white")
-            labels.update({3: "btn.up", 5: "btn.down", 6: "btn.ok"})
-        else:
-            lines = textwrap.fill(translate("remote." + self.page), 42)
-            draw.multiline_text((320, 222), lines, anchor="mm", font=body, fill="white",
-                                align="center", spacing=10)
-        draw.line((20, 415, 620, 415), fill="#41689a")
-        for slot, label in labels.items():
-            draw.text((320 + (slot - 3.5) * 90, 445), translate(label), anchor="mm", font=small, fill="white")
-        return np.array(image)
+            buttons[6] = translate("remote.options")
+            image, draw = _setup_page(title, self.qr, buttons)
+            ui.line(draw, 344, 126, translate("remote.heading"), 272, 26, bold=True)
+            ui.paragraph(draw, translate("remote.scan"), (344, 156, 272, 175), 20)
+            ui.paragraph(draw, translate("remote.private"), (344, 342, 272, 62), 19, color=ui.WHITE)
+            return np.array(image)
+        return ui.update([title, translate("remote." + self.page)], size=(640, 480),
+                         button_labels=buttons, private=True)

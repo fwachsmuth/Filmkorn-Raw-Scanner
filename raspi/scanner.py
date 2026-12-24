@@ -144,12 +144,10 @@ awb_stored_idx = AWB_ON
 AWB_OPTIONS = ("awb.on", "awb.off")
 menu_mode = False
 menu_selected = 0
-menu_scroll_offset = 0
 remote_panel = None
 # Scan target selection
 target_mode = False
 target_selected = 0
-target_scroll_offset = 0
 target_stored_idx = 2  # Default to GPIO5 (auto mode)
 target_validation_error = False  # True when showing validation error screen
 target_validation_failures = []  # List of failed tests: "ping", "ssh", "write"
@@ -163,7 +161,6 @@ TARGET_OPTIONS = [
 # WiFi setup mode
 wifi_mode = False
 wifi_selected = 0
-wifi_scroll_offset = 0
 wifi_portal_process = None
 wifi_pending_setup = None
 wifi_result_until = None
@@ -707,7 +704,9 @@ def show_screen(message):
     overlay = overlay_cache.get(message)
 
     if overlay is None:
-        overlay = overlays.status(message, _, size=preview_size)
+        hint = _("settings.hold") if message in ("insert-film", "ready-to-scan", "ready-to-scan-local",
+                                                "ready-to-scan-net", "no-usb3-drive") else ""
+        overlay = overlays.status(message, _, size=preview_size, name=display.name, hint=hint)
         if overlay is not None:
             overlay_cache[message] = overlay
 
@@ -754,37 +753,12 @@ def _menu_buttons():
     return {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
 
 
-def _menu_scroll_offset(highlight, offset):
-    # Reserve the logo margin and button strip before counting 40-pixel rows.
-    height = preview_size[1] - overlays.get_logo_height() - 10 - 60 if preview_size else 400
-    visible = max(1, height // 40)
-    if highlight < offset:
-        return highlight
-    if highlight >= offset + visible:
-        return highlight - visible + 1
-    return offset
-
-
 def _show_update_selection():
-    global current_screen, pending_overlay, overlay_ready
     if update_dialog.confirmation is not None and update_dialog.choice:
-        lines = [_("update.confirm-title"), update_dialog.choice.tag, update_dialog.choice.revision[:12]]
-        lines.append(_("update.no"))
-        lines.append(_("update.yes"))
-        lines.append("")
-        overlay = overlays.menu(lines, size=preview_size, button_labels=_menu_buttons(), scroll_offset=0,
-                                highlighted_line=3 + update_dialog.confirmation)
-        current_screen = "update_confirm"
-        pending_overlay = overlay
-        if not preview_started:
-            try:
-                camera_start()
-            except Exception as exc:
-                logging.error("Update confirm screen: failed to start preview: %s", exc)
-        overlay_ready = True
-        _apply_overlay_if_ready()
+        choice = update_dialog.choice
+        _show_settings_page("update_confirm", [_("update.no"), _("update.yes")], update_dialog.confirmation,
+                            title=_("update.confirm-title"), note=f"{choice.tag}  ·  {choice.revision[:12]}")
         return
-    
     if update_dialog.error:
         logging.error("update: error=%s", update_dialog.error)
         show_update_screen([_("update.error"), update_dialog.error, _("update.check-connection")])
@@ -794,26 +768,8 @@ def _show_update_selection():
         show_update_screen([_("update.no-update"), _("update.no-tags")])
         return
 
-    lines = [_("update.title"), "", ""]
-    highlight = len(lines) + update_dialog.selected
-    for release in update_dialog.tags:
-        lines.append(release.tag)
-    lines.append("")
-    if update_dialog.current_tag:
-        lines.append(_("update.current", tag=update_dialog.current_tag))
-
-    update_dialog.scroll_offset = _menu_scroll_offset(highlight, update_dialog.scroll_offset)
-    overlay = overlays.menu(lines, size=preview_size, button_labels=_menu_buttons(),
-                            scroll_offset=update_dialog.scroll_offset, highlighted_line=highlight)
-    current_screen = "update"
-    pending_overlay = overlay
-    if not preview_started:
-        try:
-            camera_start()
-        except Exception as exc:
-            logging.error("Update screen: failed to start preview: %s", exc)
-    overlay_ready = True
-    _apply_overlay_if_ready()
+    note = _("update.current", tag=update_dialog.current_tag) if update_dialog.current_tag else ""
+    _show_settings_page("update", [r.tag for r in update_dialog.tags], update_dialog.selected, note=note)
 
 
 def _enter_update_mode():
@@ -821,7 +777,7 @@ def _enter_update_mode():
     if update_in_progress or update_dialog.deadline or sleep_mode or shutting_down:
         return
     update_mode = True
-    update_dialog = UpdateDialog(scroll_offset=update_dialog.scroll_offset)
+    update_dialog = UpdateDialog()
     try:
         update_dialog.set_tags(releases.list_tags(repo_root))
         update_dialog.current_tag = releases.current_tag(repo_root)
@@ -961,19 +917,10 @@ def _save_awb_setting(idx: int) -> bool:
     return _save_preference(AWB_FILE, 3 if idx == AWB_OFF else 2)
 
 
-def _show_settings_page(page, labels, selected, offset, *, notice="", current="", start_preview=True):
-    """Draw the highlighted option and return the first visible line."""
+def _show_settings_page(page, labels, selected, *, title=None, note="", start_preview=True, **layout):
     global current_screen, pending_overlay, overlay_ready
-    lines = [_(f"{page}.title"), notice, ""]
-    highlight = len(lines) + selected
-    lines.extend(labels)
-    lines.append("")
-    if current:
-        lines.append(current)
-
-    offset = _menu_scroll_offset(highlight, offset)
-    pending_overlay = overlays.menu(lines, size=preview_size, button_labels=_menu_buttons(),
-                                    scroll_offset=offset, highlighted_line=highlight)
+    pending_overlay = overlays.menu(title or _(f"{page}.title"), labels, size=preview_size,
+                                    button_labels=_menu_buttons(), selected=selected, note=note, **layout)
     current_screen = page
     if start_preview and not preview_started:
         try:
@@ -982,7 +929,6 @@ def _show_settings_page(page, labels, selected, offset, *, notice="", current=""
             logging.error("Failed to start preview for %s: %s", page, exc)
     overlay_ready = True
     _apply_overlay_if_ready()
-    return offset
 
 
 @dataclass
@@ -990,12 +936,12 @@ class SettingSelection:
     page: str
     selected: int
     labels: list[str]
-    current: str
-    offset: int = 0
+    saved: int
 
     def draw(self):
-        self.offset = _show_settings_page(self.page, self.labels, self.selected, self.offset,
-                                          current=self.current, start_preview=self.page == "awb")
+        note = _("awb.hint") if self.page == "awb" else ""
+        _show_settings_page(self.page, self.labels, self.selected, checked=self.saved,
+                            note=note, start_preview=self.page == "awb")
 
 
 active_setting: Optional[SettingSelection] = None
@@ -1005,7 +951,7 @@ def _enter_awb_mode():
     global active_setting, awb_stored_idx
     awb_stored_idx = _load_awb_setting()
     labels = [_(key) for key in AWB_OPTIONS]
-    active_setting = SettingSelection("awb", awb_stored_idx, labels, _("awb.current", label=labels[awb_stored_idx]))
+    active_setting = SettingSelection("awb", awb_stored_idx, labels, awb_stored_idx)
     active_setting.draw()
 
 
@@ -1014,8 +960,7 @@ def _enter_locale_mode():
     codes = [code for code, name in LOCALE_OPTIONS]
     selected = codes.index(current_locale) if current_locale in codes else 0
     labels = [name for code, name in LOCALE_OPTIONS]
-    name = dict(LOCALE_OPTIONS).get(current_locale, current_locale)
-    active_setting = SettingSelection("locale", selected, labels, _("locale.current", name=name))
+    active_setting = SettingSelection("locale", selected, labels, selected)
     active_setting.draw()
 
 
@@ -1023,8 +968,7 @@ def _enter_filmend_mode():
     global active_setting, filmend_stored_idx
     filmend_stored_idx = _load_filmend_setting()
     labels = [_(key) for key, value in FILMEND_OPTIONS]
-    current = _("filmend.current", label=labels[filmend_stored_idx])
-    active_setting = SettingSelection("filmend", filmend_stored_idx, labels, current)
+    active_setting = SettingSelection("filmend", filmend_stored_idx, labels, filmend_stored_idx)
     active_setting.draw()
 
 
@@ -1103,11 +1047,8 @@ def _save_target_setting(idx: int):
 
 
 def _show_target_selection():
-    global target_scroll_offset
     labels = [_get_target_switch_label() if i == 2 else opt[0] for i, opt in enumerate(TARGET_OPTIONS)]
-    current = _("target.current", label=labels[target_stored_idx])
-    target_scroll_offset = _show_settings_page("target", labels, target_selected, target_scroll_offset,
-                                               current=current)
+    _show_settings_page("target", labels, target_selected, checked=target_stored_idx)
 
 
 def _enter_target_mode():
@@ -1168,7 +1109,7 @@ def _show_target_validation_error():
             lines.append(_("target.error.write-hint"))
 
     button_labels = {2: _("btn.back")}
-    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels)
+    overlay = overlays.update(lines, size=preview_size, button_labels=button_labels)
     current_screen = "target_validation_error"
     pending_overlay = overlay
     if not preview_started:
@@ -1298,49 +1239,18 @@ def _save_wifi_network(ssid: str):
 
 
 def _show_wifi_menu():
-    """Display the WiFi setup menu with configured networks."""
-    global wifi_selected, wifi_scroll_offset, current_screen, pending_overlay, overlay_ready, preview_started
-    
     networks = _load_wifi_networks()
-    lines = [_("wifi.title"), "", ""]
-    highlight = len(lines) + wifi_selected
+    labels = [_("wifi.start-setup")] + [net.get("ssid", "Unknown") for net in networks]
+    _show_settings_page("wifi", labels, wifi_selected, private=True,
+                        note=_("wifi.configured" if networks else "wifi.no-networks"))
 
-    menu_options = [_("wifi.start-setup")]
-    for net in networks:
-        menu_options.append(f"  {net.get('ssid', 'Unknown')}")
-
-    for option in menu_options:
-        lines.append(option)
-
-    lines.append("")
-    if networks:
-        lines.append(_("wifi.configured"))
-    else:
-        lines.append(_("wifi.no-networks"))
-
-    wifi_scroll_offset = _menu_scroll_offset(highlight, wifi_scroll_offset)
-    overlay = overlays.menu(lines, size=preview_size, button_labels=_menu_buttons(),
-                            scroll_offset=wifi_scroll_offset, highlighted_line=highlight)
-    current_screen = "wifi"
-    pending_overlay = overlay
-    logging.info("wifi: showing menu with %d options, selected=%d, preview_started=%s", 
-                 len(menu_options), wifi_selected, preview_started)
-    if not preview_started:
-        logging.info("WiFi menu: starting preview for overlay")
-        try:
-            camera_start()
-        except Exception as exc:
-            logging.error("WiFi menu: failed to start preview: %s", exc)
-    overlay_ready = True
-    _apply_overlay_if_ready()
 
 def _enter_wifi_mode():
     """Enter the WiFi setup menu."""
-    global wifi_mode, wifi_selected, wifi_scroll_offset
+    global wifi_mode, wifi_selected
     logging.info("wifi: entering WiFi setup menu")
     wifi_mode = True
     wifi_selected = 0
-    wifi_scroll_offset = 0
     _show_wifi_menu()
 
 
@@ -1444,7 +1354,7 @@ def _show_access_screen(lines):
     global current_screen, pending_overlay
     pending_overlay = None
     current_screen = "pairing" if pairing_mode else "wifi-portal"
-    overlay = overlays.update(lines, size=preview_size, button_labels={2: _("btn.back")})
+    overlay = overlays.update(lines, size=preview_size, button_labels={2: _("btn.back")}, private=True)
     _set_private_overlay(overlay)
 
 
@@ -1658,23 +1568,9 @@ def _enter_unpair_mode():
     _show_unpair_confirmation()
 
 def _show_unpair_confirmation():
-    global current_screen, pending_overlay, overlay_ready, preview_started
-    lines = [_("unpair.title"), "", ""]
-    lines.append(_("update.no"))
-    lines.append(_("update.yes"))
-    lines.append("")
-    lines.extend(_("unpair.detail").splitlines())
-    overlay = overlays.menu(lines, size=preview_size, button_labels=_menu_buttons(),
-                            highlighted_line=3 + unpair_confirmation_selected)
-    current_screen = "unpair_confirm"
-    pending_overlay = overlay
-    if not preview_started:
-        try:
-            camera_start()
-        except Exception as exc:
-            logging.error("Unpair confirm screen: failed to start preview: %s", exc)
-    overlay_ready = True
-    _apply_overlay_if_ready()
+    _show_settings_page("unpair_confirm", [_("btn.cancel"), _("menu.item.factory-reset")],
+                        unpair_confirmation_selected, title=_("unpair.title"),
+                        note=_("unpair.detail"), warning=1)
 
 
 def _move_unpair_selection(step):
@@ -1757,32 +1653,18 @@ def _unpair_cancel():
         show_ready_to_scan()
 
 def _show_menu_screen():
-    global idle_since, menu_scroll_offset, awb_stored_idx, target_stored_idx, filmend_stored_idx
-    # Ensure settings are loaded (in case they changed)
-    awb_stored_idx = _load_awb_setting()
-    target_stored_idx = _load_target_setting()
-    filmend_stored_idx = _load_filmend_setting()
-    labels = []
-    for item_key in MENU_ITEMS:
-        if item_key is None:
-            display_item = "—"
-        elif item_key == "menu.item.preview-wb":
-            display_item = _(item_key, label=_(AWB_OPTIONS[awb_stored_idx]))
-        elif item_key == "menu.item.scan-target":
-            target_label = _get_target_switch_label() if target_stored_idx == 2 else TARGET_OPTIONS[target_stored_idx][0]
-            display_item = _("menu.item.scan-target", target=target_label)
-        elif item_key == "menu.item.language":
-            locale_name = _("locale.name")
-            display_item = _("menu.item.language", name=locale_name)
-        elif item_key == "menu.item.filmend-sensor":
-            filmend_label = _(FILMEND_OPTIONS[filmend_stored_idx][0])
-            display_item = _("menu.item.filmend-sensor", mode=filmend_label)
-        else:
-            display_item = _(item_key)
-        labels.append(display_item)
+    global idle_since
+    target = _load_target_setting()
+    values = {
+        "menu.item.preview-wb": _(AWB_OPTIONS[_load_awb_setting()]),
+        "menu.item.scan-target": _get_target_switch_label() if target == 2 else TARGET_OPTIONS[target][0],
+        "menu.item.language": _("locale.name"),
+        "menu.item.filmend-sensor": _(FILMEND_OPTIONS[_load_filmend_setting()][0]),
+    }
     idle_since = None
-    notice = _("settings.backup-error") if _backup_incomplete else ""
-    menu_scroll_offset = _show_settings_page("menu", labels, menu_selected, menu_scroll_offset, notice=notice)
+    _show_settings_page("menu", [_(item) if item else "—" for item in MENU_ITEMS], menu_selected,
+                        values=[values.get(item) for item in MENU_ITEMS], branches=True,
+                        note=_("settings.backup-error") if _backup_incomplete else "")
 
 
 def _enter_menu_mode(item_count):
@@ -1923,7 +1805,8 @@ def _set_overlay(overlay):
                 label += f" · {Path(pending[0]).name} · " + _("screen.storage-error.title")
         except OSError:
             pass
-        overlay = overlays.transfer(overlay, label, size=preview_size, usb=storage_location == 1)
+        overlay = overlays.transfer(overlay, label, size=preview_size, usb=storage_location == 1,
+                                     on_page=bool(current_screen))
     display.controls.local_only = (
         current_screen in ("update", "update_confirm", "unpair_confirm") or
         (current_screen == "menu" and MENU_ITEMS[menu_selected] in (
@@ -2039,7 +1922,7 @@ def _show_ethernet_warning():
         _("ethernet.line6"),
     ]
     button_labels = {2: _("btn.back")}
-    overlay = overlays.menu(lines, size=preview_size, button_labels=button_labels)
+    overlay = overlays.update(lines, size=preview_size, button_labels=button_labels)
     current_screen = "ethernet-warning"
     pending_overlay = overlay
     overlay_ready = True
@@ -2061,7 +1944,7 @@ def _render_scan_overlay():
         return
     if preview_size is None:
         return
-    is_status = current_screen in STATUS_SCREENS
+    is_status = current_screen in STATUS_SCREENS or current_screen == "no-usb3-drive"
     show_resolution = is_status and current_screen != "target-dir-does-not-exist"
     shutter = None
     if show_shutter and last_shutter_value is not None:
@@ -2075,7 +1958,8 @@ def _render_scan_overlay():
         locked=shutter is not None and state.locked_pot is not None,
         flat=shutter is not None and state.flat_dng is not None,
         version=current_version_label if is_status else None,
-        show_logo=not state.scanning,
+        status_page=not state.scanning and current_screen in overlays.SCREEN_DEFINITIONS,
+        usb=storage_location == 1 if is_status else None,
     )
     _apply_overlay_if_ready()
 
@@ -4193,6 +4077,7 @@ def setup():
 
 
     dng_packing.enable()
+    _refresh_display_name()
     monitor.start(display)
     global no_camera
     camera = None
@@ -4252,6 +4137,19 @@ def setup():
     # The first main-loop iteration verifies configuration after CLI recovery options.
     state.needs_setup = True
 
+
+def _refresh_display_name():
+    try:
+        name = manage.display_name()
+    except (OSError, ValueError):
+        name = ""
+    if not name or name == "Unnamed Scanner":
+        name = "Filmkorn"
+    if display.name != name:
+        display.name = name
+        overlay_cache.clear()
+
+
 def _check_pairing_file_mtimes() -> None:
     """Detect externally-written pairing files and trigger EEPROM backup when they change."""
     global _eeprom_pairing_mtimes, _eeprom_last_mtime_check
@@ -4270,6 +4168,14 @@ def _check_pairing_file_mtimes() -> None:
         if _eeprom_pairing_mtimes.get(path) != mtime:
             _eeprom_pairing_mtimes[path] = mtime
             changed = True
+    label_path = manage.SSH / manage.LABEL
+    try:
+        label_mtime = label_path.stat().st_mtime_ns
+    except OSError:
+        label_mtime = None
+    if changed or label_mtime != display.label_mtime:
+        display.label_mtime = label_mtime
+        _refresh_display_name()
     if changed or (_backup_retry_at and now >= _backup_retry_at):
         _eeprom_backup_all()
 

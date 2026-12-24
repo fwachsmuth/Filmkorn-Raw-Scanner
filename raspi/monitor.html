@@ -6,74 +6,69 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>Filmkorn · Monitor</title>
 <style>
-  * { box-sizing: border-box }
-  body { margin: 0; min-height: 100svh; display: grid; place-items: center;
-         background: #0c111b; color: #f0f5ff; font: 16px system-ui, sans-serif;
-         -webkit-text-size-adjust: 100%; text-size-adjust: 100% }
-  main { width: min(94vw, 110svh, 960px) }
-  header { display: flex; align-items: center; justify-content: space-between; gap: .6rem;
-           margin-bottom: 12px; font-size: clamp(13px, 2vw, 17px) }
-  strong { letter-spacing: .03em }
-  span { color: #a7b9d1; font-weight: 400 }
-  output { color: #a6d4ff; text-align: right }
-  output::before { content: '●'; margin-right: .4em; font-size: .75em }
-  .waiting { color: #ebbf83 }
-  header div { margin-right: auto }
-  #sound, #download { margin: -10px 0; width: 44px; min-height: 44px; padding: 10px;
-      border-radius: 6px; touch-action: manipulation; color: #a6d4ff }
+  /* scanner theme */
+  body { min-height: 100svh; display: grid; place-items: center }
+  main { width: min(94vw, calc(133svh - 160px), 960px) }
+  .device { display: flex; align-items: center; gap: 8px; min-height: 48px; font-size: clamp(13px, 2vw, 17px) }
+  .device strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0 }
+  output { color: var(--muted); margin-right: auto }
+  .device::before { content: ''; background: #8ace97; flex: none; width: 8px; height: 8px; border-radius: 50% }
+  .device:has(.waiting)::before { background: var(--gold) }
+  .waiting { color: var(--gold) }
+  #sound, #download { flex: 0 0 44px; height: 44px; padding: 10px; border-radius: 4px }
   #download { position: relative; cursor: pointer }
   #download select { position: absolute; inset: 0; width: 100%; height: 100%;
       opacity: 0; cursor: pointer; font-size: 16px }
-  #download:focus-within, #download:hover { background: #20528c }
+  #download:focus-within, #download:hover { background: var(--focus) }
   #download:has(select:disabled) { opacity: .5 }
   @media (max-width: 430px) {
-    header { gap: 4px }
-    header:has(#download:not([hidden])) span { display: none }
+    .device { gap: 4px }
   }
   #sound svg { width: 22px }
-  #sound[aria-pressed=true] { color: #102c51 }
+  #sound { touch-action: manipulation }
+  #sound[aria-pressed=true] { color: var(--gold) }
   #sound[aria-pressed=false] .waves, #sound[aria-pressed=true] .mute { display: none }
   section { position: relative; aspect-ratio: 4/3; background: black;
-            box-shadow: 0 0 0 1px #2b3a51; overflow: hidden; border-radius: 4px }
+            box-shadow: 0 0 0 1px var(--line); overflow: hidden; border-radius: 4px }
   section p { position: absolute; inset: 0; align-content: center; padding: 8%; text-align: center }
-  img { position: absolute; inset: 0; width: 100%; height: 100% }
-  img:not([src]) { display: none }
-  main:has(#panel:not([hidden])) { width: min(96vw, max(320px, calc(128svh - 200px)), 960px) }
+  section img { position: absolute; inset: 0; width: 100%; height: 100% }
+  section img:not([src]) { display: none }
+  main:has(#panel:not([hidden])) { width: min(96vw, max(320px, calc(133svh - 320px)), 960px) }
   #panel:not([hidden]) { display: grid; grid-template-columns: repeat(8, minmax(0,1fr));
-      container-type: inline-size; margin-top: 12px; background: #123766; border: 1px solid #41689a;
-      border-radius: 7px; overflow: hidden }
+      container-type: inline-size; margin-top: 12px; background: #222224; border: 1px solid var(--line);
+      border-radius: 4px; overflow: hidden }
   button { appearance: none; position: relative; border: none; font: inherit; background: none;
-      color: #f8fbff; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none;
+      color: var(--white); cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none;
       -webkit-touch-callout: none; padding: 8px 0; min-height: 48px; -webkit-tap-highlight-color: transparent }
-  button + button::before { content: ''; position: absolute; inset: 14% auto 14% 0; border-left: 1px solid #6187b6 }
+  button + button::before { content: ''; position: absolute; inset: 14% auto 14% 0; border-left: 1px solid #48484b }
   button svg { display: block; width: min(60%, 42px); margin: auto; fill: currentColor; pointer-events: none }
   button span { display: block; color: inherit; font-size: 10px; font-size: clamp(9px, 2.7cqi, 13px);
       line-height: 1.2; min-height: 1.2em; margin-top: 3px }
   button:disabled { opacity: .35; cursor: default }
   button:focus-visible { outline: 2px solid white; outline-offset: -3px }
-  @media (hover: hover) { button:hover:enabled { background: #20528c } }
-  button.down:enabled, button[aria-pressed=true]:enabled { background: #c5e1ff; color: #102c51 }
-  button[data-key=scan] svg { color: #ff7468 }
+  @media (hover: hover) { button:hover:enabled { background: var(--focus) } }
+  #panel button.down:enabled, #panel button[aria-pressed=true]:enabled { background: var(--white); color: var(--black) }
+  button[data-key=scan] svg { color: #f13a44 }
   #wake { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-      background: #123766; border: 1px solid #6187b6; border-radius: 7px; padding: 12px 20px;
-      white-space: nowrap; touch-action: manipulation }
-  #wake:enabled:hover { background: #20528c }
+      white-space: nowrap; touch-action: manipulation; background: var(--red); color: white; padding: 12px 20px }
   #help:not([hidden]) { display: grid; margin: 0 1px; font-size: clamp(12px, 1.8vw, 14px);
-      color: #b3c4db; line-height: 1.3; --gap: 10px }
+      color: var(--muted); line-height: 1.3; --gap: 10px }
   #hint, #holds { grid-area: 1 / 1; margin: 0; padding-top: var(--gap) }
   #hint { text-align: center }
-  #hint.alert { color: #ffbd82 }
+  #hint.alert { color: var(--gold) }
   #hint:not(:empty) + #holds, #panel:has([data-key=lamp]:disabled) + #help #holds { visibility: hidden }
   #holds { display: grid; grid-template-columns: 1fr 1fr }
   /* Lamp and Stop are the first buttons in their half of the panel. */
   #holds span { display: flex; padding-left: 12.5%; color: inherit; text-wrap: balance }
   #holds span::before { content: ''; flex: 0 0 8px; height: calc(var(--gap) + .65em);
-      margin: calc(-1 * var(--gap)) 5px 0 0; border: solid #6187b6; border-width: 0 0 1px 1px;
+      margin: calc(-1 * var(--gap)) 5px 0 0; border: solid #48484b; border-width: 0 0 1px 1px;
       border-bottom-left-radius: 4px }
   @media (orientation: landscape) and (max-height: 540px) {
     main:has(#panel:not([hidden])) { width: min(96vw, max(440px, 134svh)) }
-    main:has(#panel:not([hidden])) section { width: min(100%, calc(133svh - 158px)); margin: auto }
-    header { margin-bottom: 6px; font-size: 13px }
+    main:has(#panel:not([hidden])) section { width: min(100%, calc(133svh - 188px)); margin: auto }
+    header { display: none }
+    .device { min-height: 44px; font-size: 13px }
+    main { width: min(96vw, calc(133svh - 64px)) }
     #panel:not([hidden]) { margin-top: 8px }
     button { padding: 5px 0 }
     button svg { width: min(55%, 28px) }
@@ -82,7 +77,10 @@
   }
 </style>
 <main>
-  <header><div><strong>Filmkorn</strong> <span>Monitor</span></div>
+  <header><h1>Monitor</h1><img src="/logo.png" alt="Filmkorn Scanner"></header>
+  <div class="device">
+    <strong>Filmkorn</strong>
+    <output class="waiting" aria-live="polite">Connecting…</output>
     <label id="download" hidden title="Download this frame">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -101,8 +99,7 @@
           <path class="mute" d="m16 9 6 6m0-6-6 6"/><path class="waves" d="M16 8q4 4 0 8m3-11q7 7 0 14"/>
         </g></svg>
     </button>
-    <output class="waiting">Connecting…</output>
-  </header>
+  </div>
   <section aria-label="Scanner display"><img id="jpeg" alt=""><img id="png" alt="">
     <p hidden data-mode="Remote setup">Press Back twice on the scanner to start using the remote.</p>
     <p hidden data-mode="Pair on the scanner">The pairing code appears only on the scanner display.</p>
@@ -121,10 +118,23 @@
   </div>
   <div id="help" hidden>
     <p id="hint"></p>
-    <div id="holds"><span>Hold for Auto Exposure</span><span>Hold for Settings</span></div>
+    <div id="holds"><span>Hold for auto exposure</span><span>Hold for Settings</span></div>
   </div>
 </main>
 <script>
+const german = navigator.language.startsWith('de');
+const tr = (en, de) => german ? de : en;
+const modes = {Preview:'Vorschau', Scanning:'Scan läuft', Status:'Status', Asleep:'Ruhezustand',
+  Menu:'Menü', Starting:'Start', 'Remote setup':'Fernsteuerung', 'Pair on the scanner':'Kopplung',
+  'Set up Wi-Fi on the scanner':'WLAN'};
+if (german) {
+  document.documentElement.lang = 'de';
+  document.querySelector('#holds').children[0].textContent = 'Halten für Belichtung';
+  document.querySelector('#holds').children[1].textContent = 'Halten für Einstellungen';
+  const notices = ['Am Scanner zweimal Zurück drücken.', 'Der Code ist nur am Scanner sichtbar.',
+    'Folge den Hinweisen am Scanner. Beim Einrichten kann die Verbindung abbrechen.'];
+  document.querySelectorAll('section p[data-mode]').forEach((el,i) => el.textContent = notices[i]);
+}
 const statusLine = document.querySelector('output');
 // A bookmark made from the scanner's QR code must work in a new tab.
 const privateLink = location.hash.startsWith('#remote=');
@@ -140,9 +150,9 @@ const wake = document.querySelector('#wake');
 const help = document.querySelector('#help');
 const hint = document.querySelector('#hint');
 const buttons = [...panel.querySelectorAll('button')];
-const names = buttons.map(b => b.textContent);
+const names = german ? ['Licht','Zoom','Rück','−1','Stop','+1','Vor','Scan'] : buttons.map(b => b.textContent);
 const titles = buttons.map(b => b.title);
-const menuLabels = ['', '', 'Back', 'Up', 'Stop', 'Down', 'OK', ''];
+const menuLabels = german ? ['', '', 'Zurück', 'Hoch', 'Stop', 'Runter', 'OK', ''] : ['', '', 'Back', 'Up', 'Stop', 'Down', 'OK', ''];
 let ticket, mode, held, run, warningUntil = 0, lastView = 0;
 let menuPage, menuRevision, pendingMove;
 let wakeUntil = 0;
@@ -155,7 +165,7 @@ format.onchange = async () => {
   const kind = format.value;
   format.value = '';
   if (downloading || run || held || mode !== 'Preview' || !ticket || performance.now() - lastView > 900) {
-    warn('Wait for a live preview and try again.');
+    warn(tr('Wait for a live preview and try again.', 'Warte auf die Vorschau und versuche es erneut.'));
     return;
   }
   const action = {Authorization: headers.Authorization, 'X-Format': kind, 'X-Ticket': ticket};
@@ -174,7 +184,7 @@ format.onchange = async () => {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
   } catch {
-    warn('Download failed. Stop the film and try again in Preview.');
+    warn(tr('Download failed. Stop the film and try again in Preview.', 'Download fehlgeschlagen. Film stoppen und in der Vorschau erneut versuchen.'));
   } finally {
     clearTimeout(timeout);
     downloading = format.disabled = false;
@@ -187,7 +197,7 @@ let audio, clickBuffer, loadingClick, soundOn = false, previousAdvance;
 function setSound(on) {
   soundOn = on;
   sound.setAttribute('aria-pressed', String(on));
-  sound.title = on ? 'Mute frame sound' : 'Turn on frame sound';
+  sound.title = on ? tr('Mute frame sound', 'Klickton ausschalten') : tr('Turn on frame sound', 'Klickton einschalten');
 }
 try { setSound(localStorage.frameSound === 'on'); } catch {}
 async function loadClick() {
@@ -230,7 +240,7 @@ document.addEventListener('keydown', unlockSound);
 
 wake.onclick = () => {
   wake.disabled = true;
-  wake.textContent = 'Waking up…';
+  wake.textContent = tr('Waking up…', 'Aufwachen…');
   wakeUntil = performance.now() + 2000;
   press('wake');
 };
@@ -247,7 +257,7 @@ function warn(message) {
 async function press(name, motion) {
   const urgent = name === 'stop' || name === 'release';
   if (!urgent && (!ticket || performance.now() - lastView > 900)) {
-    if (name !== 'keep') warn('Waiting for the scanner…');
+    if (name !== 'keep') warn(tr('Waiting for the scanner…', 'Warte auf den Scanner…'));
     return false;
   }
   const action = {Authorization: headers.Authorization, 'X-Button': name, 'X-Ticket': ticket || ''};
@@ -256,9 +266,9 @@ async function press(name, motion) {
   try {
     const response = await fetch('/press', {method:'POST', headers:action, keepalive:urgent});
     if (response.ok) return true;
-    if (!motion || motion === run) warn('Button unavailable. Check the scanner display.');
+    if (!motion || motion === run) warn(tr('Button unavailable. Check the scanner display.', 'Taste nicht verfügbar. Anzeige am Scanner prüfen.'));
   } catch {
-    warn('Connection lost. Check the scanner.');
+    warn(tr('Connection lost. Check the scanner.', 'Verbindung unterbrochen. Scanner prüfen.'));
   }
   return false;
 }
@@ -272,7 +282,7 @@ function endRun(stop = false) {
 }
 function startRun(button) {
   if (!ticket || performance.now() - lastView > 900) {
-    warn('Waiting for the scanner…');
+    warn(tr('Waiting for the scanner…', 'Warte auf den Scanner…'));
     return;
   }
   const motion = run = {button, id: ticket};
@@ -298,7 +308,7 @@ function advanceMenu() {
   // the menu stalls for more than 900 ms between individual selections.
   if (pendingMove && now - pendingMove.time > 900) {
     clearNavigation();
-    warn('Menu was slow to update. Check the selection.');
+    warn(tr('Menu was slow to update. Check the selection.', 'Menü reagiert langsam. Auswahl prüfen.'));
     return;
   }
   if (pendingMove && pendingMove.revision === menuRevision) return;
@@ -306,7 +316,7 @@ function advanceMenu() {
   if (!menuMoves.length) return;
   if (now - menuMoves[0].time > 2000) {
     clearNavigation();
-    warn('Menu taps expired. Check the selection.');
+    warn(tr('Menu taps expired. Check the selection.', 'Zeit abgelaufen. Auswahl prüfen.'));
     return;
   }
   // Wait for the new selection before spending another one-use ticket.
@@ -414,7 +424,7 @@ function updatePanel(view) {
   if (wake.hidden) wakeUntil = 0;
   else {
     wake.disabled = lastView < wakeUntil;
-    wake.textContent = wake.disabled ? 'Waking up…' : wakeUntil ? 'Try waking again' : 'Wake scanner';
+    wake.textContent = wake.disabled ? tr('Waking up…', 'Aufwachen…') : wakeUntil ? tr('Try waking again', 'Erneut versuchen') : tr('Wake scanner', 'Scanner aufwecken');
   }
   panel.hidden = !view.ticket && !view.stopOnly;
   help.hidden = !view.ticket;
@@ -423,9 +433,10 @@ function updatePanel(view) {
   for (const notice of document.querySelectorAll('section p[data-mode]')) {
     notice.hidden = notice.dataset.mode !== mode;
   }
-  document.querySelector('header strong').textContent = remote ? 'Filmkorn Scanner' : 'Filmkorn';
-  document.querySelector('header span').textContent = remote ? 'Remote' : 'Monitor';
-  document.title = remote ? 'Filmkorn Scanner Remote' : 'Filmkorn · Monitor';
+  const title = remote ? tr('Remote control', 'Fernsteuerung') : 'Monitor';
+  document.querySelector('h1').textContent = title;
+  document.querySelector('.device strong').textContent = view.name || 'Filmkorn';
+  document.title = (view.name || 'Filmkorn') + ' · ' + title;
   if (view.stopOnly) {
     for (const button of buttons) button.disabled = button.dataset.key !== 'stop';
   }
@@ -448,10 +459,10 @@ function updatePanel(view) {
   });
   if (performance.now() < warningUntil) return;
   hint.classList.remove('alert');
-  hint.textContent = menu ? (view.localOnly ? 'Confirm this action on the scanner.' : 'Use the arrows to navigate.')
-    : mode === 'Scanning' ? 'Press Stop to finish the scan.'
-    : run ? 'To stop, tap the highlighted button again or press Stop.'
-    : downloading ? 'Downloading frame…'
+  hint.textContent = menu ? (view.localOnly ? tr('Confirm this action on the scanner.', 'Am Scanner bestätigen.') : tr('Use the arrows to navigate.', 'Mit den Pfeiltasten auswählen.'))
+    : mode === 'Scanning' ? tr('Press Stop to finish the scan.', 'Stop beendet den Scan.')
+    : run ? tr('To stop, tap the highlighted button again or press Stop.', 'Zum Anhalten erneut auf die aktive Taste oder auf Stop tippen.')
+    : downloading ? tr('Downloading frame…', 'Bild wird geladen…')
     : '';
 }
 function statusText(text, waiting) {
@@ -470,7 +481,7 @@ async function refresh() {
       if (response.status === 401) {
         updatePanel({});
         for (const kind of ['jpeg', 'png']) document.getElementById(kind).removeAttribute('src');
-        statusText(privateLink ? 'Scan the current QR code on the scanner' : 'Open your private monitor link', true);
+        statusText(privateLink ? tr('Scan the current QR code on the scanner', 'Aktuellen QR-Code am Scanner scannen') : tr('Open your private monitor link', 'Privaten Monitor-Link öffnen'), true);
         return;
       }
       if (!response.ok) throw Error();
@@ -488,7 +499,7 @@ async function refresh() {
       headers['X-' + kind] = view[kind + 'Id'];
     }
     updatePanel(view);
-    statusText(view.mode, false);
+    statusText(german && Object.hasOwn(modes, view.mode) ? modes[view.mode] : view.mode, false);
     delay = (view.ticket || view.mode === 'Scanning') ? 160 : view.mode === 'Preview' ? 200 : 400;
     if (pendingMove) delay = 80;
   } catch {
@@ -497,10 +508,10 @@ async function refresh() {
     ticket = null;
     wake.hidden = true;
     download.hidden = true;
-    statusText('Disconnected · Retrying…', true);
+    statusText(tr('Disconnected · Retrying…', 'Verbindung unterbrochen · Neuer Versuch…'), true);
   } finally { setTimeout(refresh, delay); }
 }
 if (key) refresh();
-else statusText('Open your private monitor link', true);
+else statusText(tr('Open your private monitor link', 'Privaten Monitor-Link öffnen'), true);
 </script>
 </html>

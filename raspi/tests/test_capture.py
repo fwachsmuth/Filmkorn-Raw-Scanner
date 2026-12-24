@@ -240,7 +240,7 @@ class Capture(unittest.TestCase):
 
     def test_legacy_menu_keeps_the_retired_slot_aligned(self):
         cmd = scanner.Command
-        with patch.multiple(scanner, menu_mode=False, menu_selected=0, menu_scroll_offset=0,
+        with patch.multiple(scanner, menu_mode=False, menu_selected=0,
                             MENU_ITEMS=scanner.BASE_MENU_ITEMS, remote_panel=None,
                             _show_menu_screen=MagicMock()):
             for count, last in ((0, "menu.item.factory-reset"), (12, "menu.item.remote")):
@@ -258,7 +258,7 @@ class Capture(unittest.TestCase):
         cmd = scanner.Command
         display = scanner.display
         display.controls.ready = True
-        with patch.multiple(scanner, menu_mode=False, menu_selected=0, menu_scroll_offset=0,
+        with patch.multiple(scanner, menu_mode=False, menu_selected=0,
                             MENU_ITEMS=scanner.BASE_MENU_ITEMS, remote_panel=None), \
                 patch.object(scanner.overlays, "menu", return_value=np.zeros((8, 8, 4), dtype="u1")), \
                 patch.object(scanner.monitor, "SAVED_CONTROL", self.path.parent / "remote.key"), \
@@ -1816,20 +1816,16 @@ class Capture(unittest.TestCase):
         self.assertIs(scanner.display.overlay, self.camera.set_overlay.call_args.args[0])
 
     def test_padlock_clear_of_logo_and_hidden_in_manual(self):
-        logo = ROOT / "raspi/controller-screens/logo.png"
-        with Image.open(logo) as image:
-            logo_left = (640 - round(image.width * scanner.overlays._LOGO_SCALE)) // 2
         scanner.current_screen = "insert-film"
         scanner.last_shutter_value = scanner.shutter_speed = 300
-        with patch.object(scanner.overlays, "_stamp_logo", side_effect=lambda image: image), \
-                patch.object(scanner, "overlay_cache", {}):
+        with patch.object(scanner, "overlay_cache", {}):
             for pot in (None, 0):
                 scanner.state.locked_pot = pot
                 scanner._render_scan_overlay()
                 overlay = self.camera.set_overlay.call_args.args[0]
                 gold = (overlay[:, :, :3] == [255, 206, 73]).all(axis=2)
-                self.assertEqual(gold.any(), pot is not None)
-                self.assertFalse(overlay[:, logo_left:320, 3].any())
+                self.assertEqual(gold[430:, 60:320].any(), pot is not None)
+                self.assertFalse(overlay[:426, 450:, 3].any())
         for confirm in (True, False):
             scanner._show_preview_shutter(confirm=confirm)
             overlay = self.camera.set_overlay.call_args.args[0]

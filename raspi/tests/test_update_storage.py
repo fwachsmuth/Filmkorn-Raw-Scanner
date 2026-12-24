@@ -187,7 +187,7 @@ class Maintenance(unittest.TestCase):
                                current_screen=None, pending_overlay=None), \
                 patch.object(scanner.threading, "Timer"):
             scanner._show_update_selection()
-            lines = menu.call_args.args[0]
+            lines = menu.call_args.kwargs["note"]
             self.assertIn(self.release.tag, lines)
             self.assertIn(self.release.revision[:12], lines)
         scanner._update_confirm()

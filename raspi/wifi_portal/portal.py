@@ -73,6 +73,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif self.path == "/":
             page = (ROOT / "templates/index.html").read_text()
+            theme = (ROOT.parent / "controller-screens/theme.css").read_text()
+            page = page.replace("/* scanner theme */", theme)
             self.reply(page.replace("__SESSION__", self.server.setup.token).encode(), "text/html; charset=utf-8")
         elif self.path == "/logo.png":
             self.reply((ROOT.parent / "controller-screens/logo.png").read_bytes(), "image/png")

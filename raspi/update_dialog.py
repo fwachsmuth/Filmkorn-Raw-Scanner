@@ -12,7 +12,6 @@ from scanner_releases import Release
 class UpdateDialog:
     tags: tuple[Release, ...] = ()
     selected: int = 0
-    scroll_offset: int = 0
     current_tag: Optional[str] = None
     error: Optional[str] = None
     mailbox: Optional[deque] = None

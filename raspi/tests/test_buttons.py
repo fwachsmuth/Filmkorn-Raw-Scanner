@@ -78,7 +78,7 @@ class Buttons(ControllerFixture):
                    _load_motor_calib=lambda: 100, _load_filmend_setting=lambda: 0, _load_wifi_networks=lambda: [],
                    preview_zoom=0, raw_preview=None,
                    filmend_stored_idx=0, awb_stored_idx=0, target_stored_idx=0, sleep=MagicMock(),
-                   menu_selected=0, menu_scroll_offset=0, remote_panel=None, MENU_ITEMS=pi.BASE_MENU_ITEMS,
+                   menu_selected=0, remote_panel=None, MENU_ITEMS=pi.BASE_MENU_ITEMS,
                    menu_mode=False, unpair_mode=False, active_setting=None,
                    wifi_mode=False, update_mode=False, update_dialog=pi.UpdateDialog(), pairing_mode=False,
                    target_mode=False, target_validation_error=False, usb3_warning_active=False,
@@ -147,35 +147,35 @@ class Buttons(ControllerFixture):
 
     def test_settings_keep_saved_value_while_moving(self):
         self.patch(pi, _translations={}, current_locale="en")
-        self.patch(pi.overlays, get_logo_height=lambda: 87)
         pi._load_locale("en")
         buttons = {2: pi._("btn.back"), 3: pi._("btn.up"), 5: pi._("btn.down"), 6: pi._("btn.ok")}
         pages = (
-            (0, "locale", pi.Page.LOCALE, "Français", pi._("locale.current", name="English")),
+            (0, "locale", pi.Page.LOCALE, "Français", "English"),
             (2, "filmend", pi.Page.FILMEND, pi._(pi.FILMEND_OPTIONS[-1][0]),
-             pi._("filmend.current", label=pi._(pi.FILMEND_OPTIONS[0][0]))),
-            (3, "awb", pi.Page.AWB, pi._("awb.off"), pi._("awb.current", label=pi._("awb.on"))),
-            (6, "target", pi.Page.TARGET, "Target Switch", pi._("target.current", label="USB-Drive")),
+             pi._(pi.FILMEND_OPTIONS[0][0])),
+            (3, "awb", pi.Page.AWB, pi._("awb.off"), pi._("awb.on")),
+            (6, "target", pi.Page.TARGET, "Target Switch", "USB-Drive"),
         )
         with patch.object(pi.overlays, "menu", wraps=pi.overlays.menu) as draw:
             for row, name, page, last, saved in pages:
                 with self.subTest(page=name):
                     self.settings(row)
                     self.press("ok")
-                    self.assertEqual(draw.call_args.kwargs["highlighted_line"], 3)
+                    self.assertEqual(draw.call_args.kwargs["selected"], 0)
                     draw.reset_mock()
                     pi.camera.set_overlay.reset_mock()
                     self.press("up")
                     draw.assert_called_once()
                     pi.camera.set_overlay.assert_called_once()
                     self.assertEqual((pi.current_screen, self.board.mode, self.board.row), (name, page, row))
-                    lines = draw.call_args.args[0]
-                    self.assertEqual(lines[:3], [pi._(f"{name}.title"), "", ""])
-                    self.assertEqual(lines[-3:], [last, "", saved])
-                    self.assertEqual(draw.call_args.kwargs["highlighted_line"], len(lines) - 3)
+                    title, labels = draw.call_args.args
+                    self.assertEqual(title, pi._(f"{name}.title"))
+                    self.assertEqual(labels[-1], last)
+                    self.assertEqual(labels[draw.call_args.kwargs["checked"]], saved)
+                    self.assertEqual(draw.call_args.kwargs["selected"], len(labels) - 1)
                     self.assertEqual(draw.call_args.kwargs["button_labels"], buttons)
                     self.press("down")
-                    self.assertEqual(draw.call_args.kwargs["highlighted_line"], 3)
+                    self.assertEqual(draw.call_args.kwargs["selected"], 0)
                     self.press("back")
                     self.main(row)
                     self.press("back")
@@ -183,20 +183,19 @@ class Buttons(ControllerFixture):
 
     def test_settings_scroll_and_restore_main_row(self):
         self.patch(pi, _backup_incomplete=True)
-        self.patch(pi.overlays, get_logo_height=lambda: 87)
         with patch.object(pi.overlays, "menu", wraps=pi.overlays.menu) as draw:
             self.settings()
             self.press("up")
             self.main(10)
-            self.assertEqual(draw.call_args.kwargs["scroll_offset"], 6)
-            self.assertEqual(draw.call_args.args[0][1], pi._("settings.backup-error"))
+            self.assertEqual(draw.call_args.kwargs["selected"], 10)
+            self.assertEqual(draw.call_args.kwargs["note"], pi._("settings.backup-error"))
             self.press("down")
             self.main(0)
-            self.assertEqual(draw.call_args.kwargs["scroll_offset"], 3)
+            self.assertEqual(draw.call_args.kwargs["selected"], 0)
             self.press("ok")
             self.press("back")
             self.main(0)
-            self.assertEqual(draw.call_args.kwargs["scroll_offset"], 3)
+            self.assertEqual(draw.call_args.kwargs["selected"], 0)
 
     def test_setting_save_failure_can_be_retried(self):
         for row, method, value in ((0, "_save_locale_setting", "de"), (2, "_save_filmend_setting", 1),
@@ -261,14 +260,16 @@ class Buttons(ControllerFixture):
         self.press("stop")
         self.idle()
 
-    def test_highlight_reuses_glyphs_without_changing_published_pixels(self):
-        self.patch(pi.overlays, get_logo_height=lambda: 0, _stamp_logo=lambda image: image)
-        labels = ["English", "Deutsch"]
-        first = pi.overlays.menu(labels, size=pi.preview_size, highlighted_line=0)
+    def test_highlight_reuses_labels_without_changing_published_pixels(self):
+        def draw(row):
+            return pi.overlays.menu("Settings", ["English", "Deutsch"], size=pi.preview_size,
+                                    selected=row, button_labels=pi._menu_buttons())
+        first = draw(0)
         published = first.copy()
-        with patch.object(pi.overlays.ImageDraw.ImageDraw, "text", side_effect=AssertionError("Rebuilt a glyph")):
-            second = pi.overlays.menu(labels, size=pi.preview_size, highlighted_line=1)
-            restored = pi.overlays.menu(labels, size=pi.preview_size, highlighted_line=0)
+        second = draw(1)
+        misses = pi.overlays._label_mask.cache_info().misses
+        restored = draw(0)
+        self.assertEqual(pi.overlays._label_mask.cache_info().misses, misses)
         self.assertFalse(np.array_equal(first, second))
         np.testing.assert_array_equal(first, published)
         np.testing.assert_array_equal(restored, published)
