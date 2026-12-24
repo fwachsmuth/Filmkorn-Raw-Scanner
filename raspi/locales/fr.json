@@ -139,6 +139,7 @@
   "update.no": "Non",
   "update.yes": "Oui",
   "update.title": "Mise \u00e0 jour firmware",
+  "update.whats-new": "Nouveautés de la version {tag}",
   "update.notice": "Firmware {tag} disponible",
   "update.available": "{tag} disponible",
   "update.installed": "Actuel",

@@ -139,6 +139,7 @@
   "update.no": "No",
   "update.yes": "Yes",
   "update.title": "Firmware update",
+  "update.whats-new": "What's new in {tag}",
   "update.notice": "Firmware {tag} available",
   "update.available": "{tag} available",
   "update.installed": "Current",

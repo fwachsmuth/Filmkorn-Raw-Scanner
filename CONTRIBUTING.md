@@ -51,14 +51,14 @@ The scanner starts with its installed updater. Older versions call the new relea
 
 ## Announce a scanner update
 
-Pushing `v1.4.0` makes it available under **Settings → Maintenance → Firmware update**. To announce it later, add an annotated tag to the same commit. Write one or two short sentences for the scanner display.
+Pushing `v1.4.0` makes it available under **Settings → Maintenance → Firmware update**. To announce it later, add an annotated tag to the same commit. Write up to three short bullet points in English. Each point has room for two lines on the scanner.
 
 ```bash
-git tag -a notify-v1.4.0 'v1.4.0^{commit}' -m 'Wi-Fi reconnects faster after the scanner wakes up.'
+git tag -a notify-v1.4.0 'v1.4.0^{commit}' -m '- Faster Wi-Fi reconnection
+- Improved film-end detection
+- More accurate automatic exposure'
 git push --no-follow-tags origin refs/tags/notify-v1.4.0
 ```
-
-For translations, use one line per language in the tag message. Start each line with `en:`, `de:`, `es:`, `fr:` or `it:`. The scanner uses English when a translation is missing. A plain message works in every language.
 
 Starting with v1.3.0, scanners check once a day while idle. They show the latest announced stable release if it’s newer than the installed version. Opening **Firmware update** clears the idle notice for that version. The notes stay in **Maintenance**. Removing the announcement tag withdraws the notice at the next successful check.
 

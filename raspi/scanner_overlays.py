@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 import os
+from typing import NamedTuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -315,14 +316,45 @@ def _label_mask(text, width, size, bold):
     return mask
 
 
+class Highlights(NamedTuple):
+    row: int
+    title: str
+    items: tuple[str, ...]
+
+
+def _draw_highlights(draw, highlights, top):
+    blocks = []
+    for item in highlights.items:
+        lines = wrap(item, font(19), 536)
+        if len(lines) > 2:
+            lines = [lines[0], lines[1] + "…"]
+        blocks.append(lines)
+
+    # Keep continuation lines aligned with the text, clear of the bullet.
+    height = 32 + 22 * sum(map(len, blocks)) + 6 * (len(blocks) - 1)
+    y = top + (FOOTER - top - height) // 2 + 11
+    line(draw, 40, y, highlights.title, 560, 21, bold=True)
+    y += 32
+    for lines in blocks:
+        draw.ellipse((43, y - 3, 49, y + 3), fill=GRAY)
+        for text in lines:
+            line(draw, 64, y, text, 536, 19, color=GRAY)
+            y += 22
+        y += 6
+
+
 def menu(title, labels, *, size, button_labels, selected, values=None, note="", checked=None,
-         groups=(), branches=False, private=False, warning=None):
+         groups=(), branches=False, private=False, warning=None, highlights=None):
     if size is None:
         return None
     image, draw = page(title, button_labels, private=private)
-    # Reserve a separate area for a warning or saved value. Keep the title and keys fixed.
-    available = FOOTER - HEADER - 16 - (88 if note else 0) - 14 * len(groups)
-    height = min(ROW, available // len(labels)) if len(labels) <= 7 else ROW
+    # Keep the rows in place when the cursor moves off the announced version.
+    reserved = 184 if highlights else 88 if note else 0
+    available = FOOTER - HEADER - 16 - reserved - 14 * len(groups)
+    if highlights:
+        height = min(ROW, available // min(len(labels), 4))
+    else:
+        height = min(ROW, available // len(labels)) if len(labels) <= 7 else ROW
     visible = max(1, available // height)
     first = max(0, min(selected - visible + 1, len(labels) - visible))
     y = HEADER + 8
@@ -357,12 +389,14 @@ def menu(title, labels, *, size, button_labels, selected, values=None, note="", 
             draw.bitmap((x, mid - ROW // 2), mask, fill=WHITE)
         y += height
     if len(labels) > visible:
-        length = FOOTER - HEADER - 16 - (88 if note else 0)
+        length = FOOTER - HEADER - 16 - reserved
         start = HEADER + 8
         draw.line((626, start, 626, start + length), width=3, fill=RULE)
         draw.line((626, start + length * first // len(labels),
                    626, start + length * (first + visible) // len(labels)), width=3, fill=GRAY)
-    if note:
+    if highlights and selected == highlights.row:
+        _draw_highlights(draw, highlights, y)
+    elif note:
         paragraph(draw, note, (40, FOOTER - 89, 560, 84), 21)
     return pixels(image, size)
 

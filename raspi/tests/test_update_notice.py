@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 from test_capture import scanner as pi
 
 notices = pi.update_notice
-release = notices.Notice("v1.4.0", "b" * 40, "en: Short notes\nde: Kurze Hinweise")
+release = notices.Notice("v1.4.0", "b" * 40, "- Faster Wi-Fi\n- Film detection\n- Auto exposure")
 installed = pi.releases.Release("v1.3.0", "a" * 40)
 
 
@@ -130,7 +130,8 @@ class Notifications(unittest.TestCase):
             pi.update_dialog.mailbox.append((installed, release.release, newer))
             pi._poll_update()
             self.assertEqual(pi.update_dialog.selected, 1)
-            self.assertEqual(pi._show_settings_page.call_args.kwargs["note"], "Short notes")
+            highlights = pi._show_settings_page.call_args.kwargs["highlights"]
+            self.assertEqual(highlights, (1, "What's new in v1.4.0", release.notes))
             pi._move_update_selection(1)
             self.assertEqual(pi._show_settings_page.call_args.kwargs["note"], "Current: v1.3.0")
             pi._move_update_selection(-1)
@@ -154,7 +155,8 @@ class Notifications(unittest.TestCase):
             pi.MENU_ITEMS = pi.MENU_GROUPS[pi.Page.MAINTENANCE]
             pi._show_menu_screen()
             self.assertEqual(pi._show_settings_page.call_args.kwargs["values"][0], "v1.4.0 verfügbar")
-            self.assertEqual(pi._show_settings_page.call_args.kwargs["note"], "Kurze Hinweise")
+            highlights = pi._show_settings_page.call_args.kwargs["highlights"]
+            self.assertEqual(highlights, (0, "Neu in v1.4.0", ("Faster Wi-Fi", "Film detection", "Auto exposure")))
             pi.menu_selected = 1
             pi._show_menu_screen()
             self.assertEqual(pi._show_settings_page.call_args.kwargs["note"], pi._("maintenance.logs"))
@@ -171,6 +173,7 @@ class Notifications(unittest.TestCase):
         dialog.set_tags((pi.releases.Release(release.tag, "d" * 40),))
         pi._show_update_selection()
         self.assertFalse(pi._show_settings_page.call_args.kwargs["note"])
+        self.assertIsNone(pi._show_settings_page.call_args.kwargs["highlights"])
 
     def test_notes_are_optional_and_cached_only_for_the_exact_annotation(self):
         sha = "c" * 40
@@ -202,5 +205,41 @@ class Notifications(unittest.TestCase):
         for label in ("v1.3.0-beta", "deadbee", None, "1.3.0", "notify-v1.3.0"):
             self.assertFalse(self.reload(label).due(self.now.return_value))
         message = "Improved transfers.\n\nMore details.\n-----BEGIN PGP SIGNATURE-----\n..."
-        self.assertEqual(notices.Notice("v1.4.0", release.revision, message).notes("es"),
-                         "Improved transfers. More details.")
+        self.assertEqual(notices.Notice("v1.4.0", release.revision, message).notes,
+                         ("Improved transfers. More details.",))
+
+    def test_up_to_three_bullets_with_continuation_lines_and_no_signature(self):
+        examples = (
+            ("- One\n  continued\n\n* Two\n• Three\n- Four", ("One continued", "Two", "Three")),
+            ("Release summary\n- One\n- Two\n-----BEGIN SSH SIGNATURE-----\n...", ("One", "Two")),
+            ("en: Short notes\nde: Kurze Hinweise", ("Short notes",)),
+            ("\n- \n* \n", ()),
+        )
+        for message, expected in examples:
+            with self.subTest(message=message):
+                self.assertEqual(notices.Notice(release.tag, release.revision, message).notes, expected)
+
+    def test_six_lines_fit_above_buttons_and_do_not_move_the_menu_rows(self):
+        ui = pi.overlays
+        text = "A longer change " * 18
+        items = (text, text, text)
+        for count, groups in ((3, (2,)), (5, ()), (18, ())):
+            with self.subTest(count=count):
+                row = 0 if groups else count - 1
+                options = dict(title="Maintenance", labels=[str(i) for i in range(count)],
+                               size=(640, 480), button_labels=pi._menu_buttons(), groups=groups,
+                               note="Original note", highlights=ui.Highlights(row, "What's new", items))
+                with patch.object(ui, "line", wraps=ui.line) as draw:
+                    image = ui.menu(selected=row, **options)
+                lines = [call.args for call in draw.call_args_list if call.args[1] == 64]
+                self.assertEqual(len(lines), 6)
+                self.assertTrue(all(line[3].endswith("…") for line in lines[1::2]))
+                self.assertGreater(lines[0][2], 234)
+                self.assertLess(lines[-1][2] + 12, ui.FOOTER)
+                with patch.object(ui, "_draw_highlights") as render:
+                    other = ui.menu(selected=row - 1 if row else 1, **options)
+                    render.assert_not_called()
+                self.assertTrue((image[ui.FOOTER:] == other[ui.FOOTER:]).all())
+                if groups:
+                    without = ui.menu(selected=row, **dict(options, highlights=None))
+                    self.assertTrue((image[:224] == without[:224]).all())

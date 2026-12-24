@@ -186,7 +186,9 @@ class Upgrade(unittest.TestCase):
             self.git("tag", "-a", marker, self.before, "-m", "Wrong commit", origin=True)
             self.assertIsNone(notices.latest(self.repo, (1, 2, 0)))
             get.assert_not_called()
-            message = "en: Short notes\nde: Kurze Hinweise"
+            changes = ("Faster Wi-Fi reconnection", "Improved film-end detection",
+                       "More accurate automatic exposure")
+            message = "\n".join("- " + change for change in changes)
             self.git("tag", "-fa", marker, self.tag + "^{commit}", "-m", message, origin=True)
             sha = self.git("rev-parse", marker, origin=True)
             annotation = self.git("tag", "-l", marker, "--format=%(contents)", origin=True)
@@ -194,8 +196,7 @@ class Upgrade(unittest.TestCase):
                 dict(sha=sha, tag=marker, message=annotation)).encode()
             result = notices.latest(self.repo, (1, 2, 0))
             self.assertEqual(result.release, releases.Release(self.tag, self.after))
-            self.assertEqual(result.notes("de"), "Kurze Hinweise")
-            self.assertEqual(result.notes("it"), "Short notes")
+            self.assertEqual(result.notes, changes)
             get.assert_called_once_with(f"https://api.github.com/repos/{notices.REPOSITORY}/git/tags/{sha}",
                                         timeout=5)
             self.assertIsNone(notices.latest(self.repo, (1, 3, 0)))

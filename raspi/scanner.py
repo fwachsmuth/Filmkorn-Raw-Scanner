@@ -814,6 +814,12 @@ def _poll_update_notice():
         _render_scan_overlay()
 
 
+def _release_highlights(notice, row):
+    items = notice.notes
+    if items:
+        return overlays.Highlights(row, _("update.whats-new", tag=notice.tag), items)
+
+
 def _show_update_selection():
     if update_dialog.confirmation is not None and update_dialog.choice:
         choice = update_dialog.choice
@@ -831,13 +837,14 @@ def _show_update_selection():
 
     note = _("update.current", tag=update_dialog.current_tag) if update_dialog.current_tag else ""
     notice = state.notices.current
-    values = None
-    if notice and update_dialog.tags[update_dialog.selected] == notice.release:
-        note = notice.notes(current_locale) or note
-        values = [_("update.installed") if r.tag == update_dialog.current_tag else ""
-                  for r in update_dialog.tags]
+    highlights = values = None
+    if notice and notice.release in update_dialog.tags:
+        highlights = _release_highlights(notice, update_dialog.tags.index(notice.release))
+        if highlights and update_dialog.selected == highlights.row:
+            values = [_("update.installed") if r.tag == update_dialog.current_tag else ""
+                      for r in update_dialog.tags]
     _show_settings_page("update", [r.tag for r in update_dialog.tags], update_dialog.selected,
-                        note=note, values=values)
+                        note=note, values=values, highlights=highlights)
 
 
 def _enter_update_mode():
@@ -1772,8 +1779,8 @@ def _show_menu_screen():
     if notice:
         badge = _("update.available", tag=notice.tag)
         values["menu.item.maintenance"] = values["menu.item.firmware-update"] = badge
-        if MENU_ITEMS[menu_selected] == "menu.item.firmware-update":
-            note = notice.notes(current_locale) or note
+        if "menu.item.firmware-update" in MENU_ITEMS:
+            layout["highlights"] = _release_highlights(notice, MENU_ITEMS.index("menu.item.firmware-update"))
     if "menu.item.filmend-sensor" in MENU_ITEMS:
         values["menu.item.filmend-sensor"] = _(FILMEND_OPTIONS[_load_filmend_setting()][0])
     title = {Page.MAIN: "menu.title", Page.CALIBRATE: "menu.item.calibrate-motor"}.get(group, "menu.item." + page)

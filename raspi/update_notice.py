@@ -7,7 +7,6 @@ import json
 import logging
 from pathlib import Path
 import re
-from textwrap import shorten
 import threading
 from urllib.request import urlopen
 
@@ -40,21 +39,33 @@ class Notice:
     def release(self):
         return Release(self.tag, self.revision)
 
-    def notes(self, locale):
-        # Plain text works in every language. Optionally supply one line per locale.
-        translations = {}
+    @property
+    def notes(self) -> tuple[str, ...]:
+        """Read up to three English bullet points from the tag message."""
+        items = []
         plain = []
         for line in self.message.splitlines():
+            line = line.strip()
             if line.startswith("-----BEGIN "):
                 break
-            match = re.match(r"^(en|de|es|fr|it):\s*(.+)", line.strip())
-            if match:
-                translations[match[1]] = match[2]
+            # Accept the previous one-line format as well as an unlabelled list.
+            if line.startswith(("de:", "es:", "fr:", "it:")):
+                continue
+            line = line.removeprefix("en:").strip()
+            line = " ".join("".join(c if c.isprintable() else " " for c in line).split())
+            if not line or line in ("-", "*", "•"):
+                continue
+            if line.startswith(("- ", "* ", "• ")):
+                if len(items) == 3:
+                    break
+                items.append(line[2:])
+            elif items:
+                items[-1] += " " + line
             else:
                 plain.append(line)
-        text = translations.get(locale) or translations.get("en") or " ".join(plain)
-        text = "".join(c if c.isprintable() else " " for c in text)
-        return shorten(text, width=140, placeholder="…")
+        if plain and not items:
+            items.append(" ".join(plain))
+        return tuple(item if len(item) <= 160 else item[:159] + "…" for item in items)
 
 
 def _message(tag, sha):
