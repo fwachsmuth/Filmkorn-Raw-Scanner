@@ -41,6 +41,14 @@ It copies your dev key to the Raspi, fixes permissions, seeds GitHub's host key 
 
 You can also run `raspi/dev/enable-git-write.sh` directly on the Raspi if you ever need to re-apply it.
 
+## Check OTA compatibility
+
+Before pushing, add an `OTA:` line to the commit message or pull request description. Explain how an existing scanner gets the change, how you tested it and whether it needs a reboot. If the change only affects a new SD card, explain why. GitHub warns when this note is missing and runs the tests either way.
+
+Run `host-computer/helper/dev/test-ota.sh` with Docker running, the release tags available locally and NumPy and Pillow installed for Python 3. It tests the managed updater and rollback, builds a disposable SD image and runs the updaters from 1.0.0, 1.1.1 and 1.2.0 against the new installation scripts. It simulates the Pi hardware and service manager. Check changes that depend on the camera, controller or boot process on a real scanner before tagging a release.
+
+The scanner starts with its installed updater. Older versions call the new release's hooks and `raspi/systemd/install_services.sh` after checkout. Put migrations where those versions can reach them. Check that running them twice preserves user settings. For example, new images and upgrades share `raspi/ota-updating/boot_settings.py`. On an existing card it backs up `/boot/firmware/cmdline.txt` under `/var/lib/filmkorn/boot/` before changing the status display for the next boot.
+
 ## Editing `raspi/` Code
 
 1. Edit files locally under `raspi/`

@@ -1,0 +1,39 @@
+name: Scanner updates
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  ota:
+    name: OTA upgrades and SD image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Review the impact on installed scanners
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          note="$PR_BODY"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            note="$(git log -1 --format=%B)"
+          fi
+          if ! grep -Eiq '^OTA:[[:space:]]*[^[:space:]]' <<< "$note"; then
+            echo "::warning::How will existing scanners get this change? Add an OTA: line to the commit or PR explaining the upgrade path, any reboot, or why no migration is needed."
+          fi
+      - name: Install scanner test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ota"
+          "$RUNNER_TEMP/ota/bin/python3" -m pip install numpy pillow
+          echo "$RUNNER_TEMP/ota/bin" >> "$GITHUB_PATH"
+      - name: Test managed updates, rollback, released updaters and the SD image
+        run: host-computer/helper/dev/test-ota.sh

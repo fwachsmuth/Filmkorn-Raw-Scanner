@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Exercise both update generations without contacting or rebooting a scanner.
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+python3 -B -m unittest discover -s raspi/tests -p 'test_ota*.py'
+python3 -B -m unittest discover -s raspi/tests -p test_update_storage.py
+
+dev="$PWD/host-computer/helper/dev"
+bash "$dev/test-raspi-image.sh"
+
+# A scanner starts the updater it already has. Only the hooks and services
+# come from the release being installed. Run those scripts in a disposable Pi.
+for release in v1.0.0 v1.1.1 v1.2.0; do
+  echo "Testing OTA from $release"
+  updater="$(git show "refs/tags/${release}:raspi/ota-updating/update.sh")"
+  docker run --rm -i --network none --entrypoint bash --tmpfs /boot/firmware \
+    -v "$PWD/raspi/systemd:/target/systemd:ro" \
+    -v "$PWD/raspi/scanner-helpers:/target/scanner-helpers:ro" \
+    -v "$PWD/raspi/ota-updating:/target/ota-updating:ro" \
+    -v "$dev/pishrink/capture.sh:/capture.sh:ro" \
+    -e "UPDATER=$updater" filmkorn-imager -s <<'TEST'
+set -euo pipefail
+repo=/home/pi/Filmkorn-Raw-Scanner
+mkdir -p "$repo" /etc/{systemd/system,polkit-1/rules.d,udev/rules.d}
+printf '%s\n' "$UPDATER" > /old-update.sh
+printf 'console=tty1 systemd.show_status=auto root=PARTUUID=abc12345-02 rootwait systemd.show_status=false\r\n' > /original
+cp /original /boot/firmware/cmdline.txt
+ln -s /bin/true /usr/local/bin/avrdude
+
+# Simulate checkout, GPIO, installed packages and the service manager. Use
+# the real service file copies, migration and boot partition mount check.
+git() {
+  if [[ $1 == checkout ]]; then
+    cp -R /target raspi
+    echo 'storage_guard() { :; }' > raspi/systemd/storage-guard.sh
+    mkdir -p scan-controller/build/arduino.avr.pro
+    touch scan-controller/build/arduino.avr.pro/scan-controller.ino.with_bootloader.hex
+  fi
+}
+sudo() {
+  if [[ $1 == -u ]]; then shift 2; fi
+  case "$1" in
+    git|install|python3) "$@" ;;
+    bash) if [[ $2 == */install_services.sh ]]; then "$@"; fi ;;
+  esac
+}
+python3() {
+  case "$*" in
+    -) cat > /dev/null ;;
+    *raspi/controller_firmware.py*) : ;;
+    *) /usr/bin/python3 "$@" ;;
+  esac
+}
+systemctl() { case "$1" in show) echo inactive ;; is-enabled) echo disabled ;; esac; }
+logger() { :; }
+dpkg() { echo "ii  $2"; }
+export -f git sudo python3 systemctl logger dpkg
+bash /old-update.sh v1.3.0
+cd /
+source /capture.sh
+verify_services
+cmp /original /var/lib/filmkorn/boot/cmdline.*.bak
+printf 'console=tty1 root=PARTUUID=abc12345-02 rootwait systemd.show_status=false\n' | cmp - /boot/firmware/cmdline.txt
+echo "OTA boot settings and installed services match the SD image requirements."
+TEST
+done
