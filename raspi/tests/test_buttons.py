@@ -78,7 +78,7 @@ class Buttons(ControllerFixture):
                    _load_motor_calib=lambda: 100, _load_filmend_setting=lambda: 0, _load_wifi_networks=lambda: [],
                    preview_zoom=0, raw_preview=None,
                    filmend_stored_idx=0, awb_stored_idx=0, target_stored_idx=0, sleep=MagicMock(),
-                   menu_selected=0, remote_panel=None, MENU_ITEMS=pi.BASE_MENU_ITEMS,
+                   menu_selected=0, remote_panel=None, MENU_ITEMS=pi.MENU_GROUPS[pi.Page.MAIN],
                    menu_mode=False, unpair_mode=False, active_setting=None,
                    wifi_mode=False, update_mode=False, update_dialog=pi.UpdateDialog(), pairing_mode=False,
                    target_mode=False, target_validation_error=False, usb3_warning_active=False,
@@ -123,11 +123,22 @@ class Buttons(ControllerFixture):
         self.board.key(name)
         pi.loop()
 
-    def settings(self, row=0):
+    def settings(self, row=0, child=None):
         self.remote("settings")
         for _ in range(row):
             self.press("down")
         self.main(row)
+        if child is not None:
+            self.press("ok")
+            for _ in range(child):
+                self.press("down")
+            self.group({3: pi.Page.TRANSPORT, 4: pi.Page.MAINTENANCE, 5: pi.Page.CONNECTIONS}[row], child)
+
+    def group(self, page, row):
+        self.assertEqual((pi.current_screen, pi.menu_selected), (pi.GROUP_PAGES[page], row))
+        self.assertEqual((self.board.mode, self.board.row, self.board.motor), (page, row, 0))
+        self.assertEqual(pi.state.displayed_panel, (page, row))
+        self.assertEqual(pi._read_panel_status().event, 0)
 
     def main(self, row):
         self.assertEqual((pi.current_screen, pi.menu_selected, pi.display.mode), ("menu", row, "Menu"))
@@ -145,21 +156,51 @@ class Buttons(ControllerFixture):
         self.assertEqual(pi.display.mode, "Status")
         self.assertEqual((self.board.mode, self.board.motor), (0, 0))
 
+    def test_rename_refreshes_the_slide_used_for_shutter_changes(self):
+        pi.show_screen("insert-film")
+        previous = pi.display.overlay
+        with patch.object(pi.manage, "display_name", return_value="Bauer P8"):
+            pi._refresh_display_name()
+        renamed = pi.display.overlay
+        self.assertFalse(np.array_equal(previous[:70], renamed[:70]))
+        np.testing.assert_array_equal(previous[70:426], renamed[70:426])
+        pi.update_shutter_overlay(1000)
+        np.testing.assert_array_equal(renamed[:426], pi.display.overlay[:426])
+
+    def test_main_menu_fits_each_language_without_scrolling(self):
+        self.patch(pi, _translations={}, current_locale="en", _backup_incomplete=False)
+        for language, _ in pi.LOCALE_OPTIONS:
+            with self.subTest(language=language):
+                pi._load_locale(language)
+                self.settings()
+                first = pi.display.overlay
+                self.assertEqual(len(pi.MENU_ITEMS), 7)
+                for row, y in enumerate((100, 144, 188, 246, 290, 348, 392)):
+                    if row:
+                        self.press("down")
+                    self.main(row)
+                    frame = pi.display.overlay
+                    self.assertEqual(tuple(frame[y, 26, :3]), (213, 27, 42))
+                    self.assertTrue(first[y-14:y+14, 40:300, 0].max() > 200)
+                    np.testing.assert_array_equal(first[426:], frame[426:])
+                self.press("back")
+                self.idle()
+
     def test_settings_keep_saved_value_while_moving(self):
         self.patch(pi, _translations={}, current_locale="en")
         pi._load_locale("en")
         buttons = {2: pi._("btn.back"), 3: pi._("btn.up"), 5: pi._("btn.down"), 6: pi._("btn.ok")}
         pages = (
-            (0, "locale", pi.Page.LOCALE, "Français", "English"),
-            (2, "filmend", pi.Page.FILMEND, pi._(pi.FILMEND_OPTIONS[-1][0]),
+            (2, "locale", pi.Page.LOCALE, "Français", "English"),
+            (3, "filmend", pi.Page.FILMEND, pi._(pi.FILMEND_OPTIONS[-1][0]),
              pi._(pi.FILMEND_OPTIONS[0][0])),
-            (3, "awb", pi.Page.AWB, pi._("awb.off"), pi._("awb.on")),
-            (6, "target", pi.Page.TARGET, "Target Switch", "USB-Drive"),
+            (1, "awb", pi.Page.AWB, pi._("awb.off"), pi._("awb.on")),
+            (0, "target", pi.Page.TARGET, "Target switch", "USB drive"),
         )
         with patch.object(pi.overlays, "menu", wraps=pi.overlays.menu) as draw:
             for row, name, page, last, saved in pages:
                 with self.subTest(page=name):
-                    self.settings(row)
+                    self.settings(row, 0 if row == 3 else None)
                     self.press("ok")
                     self.assertEqual(draw.call_args.kwargs["selected"], 0)
                     draw.reset_mock()
@@ -167,7 +208,7 @@ class Buttons(ControllerFixture):
                     self.press("up")
                     draw.assert_called_once()
                     pi.camera.set_overlay.assert_called_once()
-                    self.assertEqual((pi.current_screen, self.board.mode, self.board.row), (name, page, row))
+                    self.assertEqual((pi.current_screen, self.board.mode, self.board.row), (name, page, 0 if row == 3 else row))
                     title, labels = draw.call_args.args
                     self.assertEqual(title, pi._(f"{name}.title"))
                     self.assertEqual(labels[-1], last)
@@ -177,17 +218,20 @@ class Buttons(ControllerFixture):
                     self.press("down")
                     self.assertEqual(draw.call_args.kwargs["selected"], 0)
                     self.press("back")
+                    if row == 3:
+                        self.group(pi.Page.TRANSPORT, 0)
+                        self.press("back")
                     self.main(row)
                     self.press("back")
                     self.idle()
 
-    def test_settings_scroll_and_restore_main_row(self):
+    def test_settings_wrap_and_restore_main_row(self):
         self.patch(pi, _backup_incomplete=True)
         with patch.object(pi.overlays, "menu", wraps=pi.overlays.menu) as draw:
             self.settings()
             self.press("up")
-            self.main(10)
-            self.assertEqual(draw.call_args.kwargs["selected"], 10)
+            self.main(6)
+            self.assertEqual(draw.call_args.kwargs["selected"], 6)
             self.assertEqual(draw.call_args.kwargs["note"], pi._("settings.backup-error"))
             self.press("down")
             self.main(0)
@@ -198,11 +242,11 @@ class Buttons(ControllerFixture):
             self.assertEqual(draw.call_args.kwargs["selected"], 0)
 
     def test_setting_save_failure_can_be_retried(self):
-        for row, method, value in ((0, "_save_locale_setting", "de"), (2, "_save_filmend_setting", 1),
-                                   (3, "_save_awb_setting", 1)):
+        for row, method, value in ((2, "_save_locale_setting", "de"), (3, "_save_filmend_setting", 1),
+                                   (1, "_save_awb_setting", 1)):
             with self.subTest(row=row), patch.object(pi, method, side_effect=[False, True]) as save, \
                     patch.object(pi, "current_locale", "en"), patch.object(pi, "_load_locale"):
-                self.settings(row)
+                self.settings(row, 0 if row == 3 else None)
                 self.press("ok")
                 self.press("down")
                 page = self.board.mode
@@ -212,21 +256,23 @@ class Buttons(ControllerFixture):
                 self.press("ok")
                 save.assert_called_with(value)
                 self.assertEqual(save.call_count, 2)
-                if row == 2:
+                if row == 3:
                     # Reconfiguring the sensor requests fresh pot and board values.
                     for _ in range(2):
                         self.press("release")
+                    self.group(pi.Page.TRANSPORT, 0)
+                    self.press("back")
                 self.main(row)
                 self.press("back")
                 self.idle()
 
     def test_reset_back_or_no(self):
-        self.settings(9)
+        self.settings(4, 2)
         for key in ("back", "ok"):
             self.press("ok")
             self.assertTrue(pi.unpair_mode)
             self.press(key)
-            self.main(9)
+            self.group(pi.Page.MAINTENANCE, 2)
         self.press("ok")
         self.assertTrue(pi.unpair_mode)
         self.assertEqual(self.board.motor, 0)
@@ -234,14 +280,14 @@ class Buttons(ControllerFixture):
         self.idle()
 
     def test_wifi_stop(self):
-        self.settings(4)
+        self.settings(5, 1)
         self.press("ok")
         self.assertTrue(pi.wifi_mode)
         self.press("stop")
         self.idle()
 
     def test_update_back_twice(self):
-        self.settings(7)
+        self.settings(4, 0)
         self.press("ok")
         self.press("ok")
         self.assertEqual(pi.update_dialog.confirmation, 0)
@@ -250,10 +296,10 @@ class Buttons(ControllerFixture):
         self.assertIsNone(pi.update_dialog.confirmation)
         self.assertEqual(self.board.mode, 2)
         self.press("back")
-        self.main(7)
+        self.group(pi.Page.MAINTENANCE, 0)
 
     def test_update_stop(self):
-        self.settings(7)
+        self.settings(4, 0)
         self.press("ok")
         self.press("ok")
         self.assertEqual(pi.update_dialog.confirmation, 0)
@@ -279,8 +325,8 @@ class Buttons(ControllerFixture):
         service = pi.ServiceCycle()
         self.patch(pi, _poll_sleep_button=lambda now: False, _check_usb_power_warning=MagicMock())
         for key, page, row in (("down", pi.Page.MAIN, 1), ("up", pi.Page.MAIN, 0),
-                               ("ok", pi.Page.LOCALE, 0), ("down", pi.Page.LOCALE, 0),
-                               ("up", pi.Page.LOCALE, 0), ("back", pi.Page.MAIN, 0)):
+                               ("ok", pi.Page.TARGET, 0), ("down", pi.Page.TARGET, 0),
+                               ("up", pi.Page.TARGET, 0), ("back", pi.Page.MAIN, 0)):
             pi.camera.set_overlay.reset_mock()
             self.board.key(key)
             self.assertTrue(service.step(.1))
@@ -303,30 +349,125 @@ class Buttons(ControllerFixture):
         self.remote("back")
         self.remote("back")
         self.remote("back")
-        self.main(10)
+        self.main(6)
         self.press("down")
         self.main(0)
 
-    def test_lost_reply_cannot_start_calibration(self):
+    def test_group_back_and_wrap_restore_the_exact_row(self):
+        for row, page, last in ((3, pi.Page.TRANSPORT, 1), (4, pi.Page.MAINTENANCE, 2),
+                                (5, pi.Page.CONNECTIONS, 1)):
+            with self.subTest(page=page):
+                self.settings(row)
+                self.press("ok")
+                self.group(page, 0)
+                self.press("up")
+                self.group(page, last)
+                self.press("down")
+                self.group(page, 0)
+                self.press("back")
+                self.main(row)
+                self.press("stop")
+                self.idle()
+
+    def test_remote_shortcut_and_two_backs(self):
         self.settings()
+        self.press("up")
+        self.main(6)
+        self.press("ok")
+        self.assertEqual(self.board.mode, pi.Page.REMOTE)
+        self.assertIsNone(pi.display.overlay)
+        self.press("back")
+        self.main(6)
+        self.press("back")
+        self.idle()
+
+    def test_calibration_defaults_to_cancel_every_visit(self):
+        self.settings(3, 1)
+        with patch.object(pi, "_save_motor_calib") as save:
+            for leave in ("ok", "back", "stop"):
+                self.press("ok")
+                self.group(pi.Page.CALIBRATE, 0)
+                if leave != "ok":
+                    self.press("down")
+                    self.group(pi.Page.CALIBRATE, 1)
+                self.press(leave)
+                if leave != "stop":
+                    self.group(pi.Page.TRANSPORT, 1)
+                else:
+                    self.idle()
+                save.assert_not_called()
+
+    def test_local_actions_are_blocked_by_both_pi_and_controller(self):
+        for path in ((6,), (5, 0), (5, 1), (4, 0), (4, 2), (3, 1)):
+            with self.subTest(path=path):
+                self.settings(*path)
+                for confirm in range(2 if path == (3, 1) else 1):
+                    if confirm:
+                        self.press("ok")
+                        self.press("down")
+                        self.group(pi.Page.CALIBRATE, 1)
+                    self.assertTrue(pi.display.controls.local_only)
+                    controls, context = pi.display.controls, pi.display.context
+                    self.assertFalse(controls.press("forward", controls.ticket(context), context))
+                    before = pi._read_panel_status()
+                    self.board.write_i2c_block_data(42, 140, [71, 184])  # Direct remote OK
+                    self.press("release")
+                    self.assertEqual(pi._read_panel_status(), before)
+                    self.assertEqual(self.board.motor, 0)
+                self.press("stop")
+                self.idle()
+
+    def test_log_export_returns_to_maintenance(self):
+        self.settings(4, 1)
+        with patch.object(pi, "_export_logs") as export:
+            self.remote("forward")
+            export.assert_called_once()
+        self.group(pi.Page.MAINTENANCE, 1)
+        self.press("back")
+        self.main(4)
+
+    def test_group_change_must_reach_hdmi_before_ok(self):
+        self.settings(3)
+        with patch.object(pi.overlays, "menu", return_value=None):
+            self.press("ok")
+        self.assertFalse(pi.display.controls.ready)
+        self.assertEqual(pi._read_panel_status().event, pi.Command.MENU_SELECT.value)
+        self.press("ok")
+        self.assertIsNone(pi.active_setting)
+        self.press("stop")
+        self.idle()
+
+    def test_reject_stale_main_count_and_out_of_range_group_rows(self):
+        packet = self.board.read_i2c_block_data(42, pi.Command.PANEL_STATUS.value, pi.protocol.PANEL_STATUS_SIZE)
+        with patch.object(self.board, "read_i2c_block_data", return_value=packet):
+            for page, count, row in ((pi.Page.MAIN, 11, 0), (pi.Page.CONNECTIONS, 7, 2),
+                                     (pi.Page.CALIBRATE, 7, 2), (pi.Page.MAINTENANCE, 7, 3)):
+                packet[8], packet[9], packet[11] = page, row, count
+                packet[-1] = pi.protocol.crc8(packet[:-1])
+                self.assertIsNone(pi._read_panel_status())
+
+    def test_lost_reply_cannot_start_calibration(self):
+        self.settings(3, 1)
+        self.press("ok")
+        self.group(pi.Page.CALIBRATE, 0)
         self.board.key("down")
         pi.ask_arduino()  # Receiver discarded a completed Wire transaction.
         before = self.board.ticks
         self.press("ok")
         self.assertLess(self.board.ticks - before, 100 * 64)
-        self.main(1)
+        self.group(pi.Page.CALIBRATE, 1)
         self.assertTrue(pi.display.controls.local_only)
 
     def test_awb_write_failure(self):
-        self.settings(3)
+        self.settings(1)
         self.press("ok")
         self.board.fault = "lost"
         self.press("ok")
         self.board.fault = None
         pi.loop()
-        self.main(3)
+        self.main(1)
         self.press("down")
-        self.main(4)
+        self.main(2)
 
     def test_reset_drops_menu_and_restores_controls(self):
         self.settings()
@@ -387,16 +528,21 @@ class Buttons(ControllerFixture):
         self.assertFalse(pi.display.controls.ready)
 
     def test_write_applied_before_error_and_late_duplicate(self):
-        self.settings(3)
+        self.settings(1)
         self.press("ok")
         self.board.fault = "applied"
         self.press("ok")
         self.board.fault = None
-        self.main(3)
+        self.main(1)
         previous = self.board.last
         self.remote("step")
         self.board.transfer(*previous)
-        self.main(4)
+        self.main(2)
+        for _ in range(3):
+            self.remote("step")
+        self.remote("forward")
+        self.group(pi.Page.CONNECTIONS, 0)
+        self.remote("step")
         self.press("ok")
         self.assertTrue(pi.wifi_mode)
         self.assertFalse(pi.display.controls.ready)
@@ -406,12 +552,16 @@ class Buttons(ControllerFixture):
         self.press("release")
         self.assertTrue(pi.wifi_mode)
         self.press("back")
-        self.main(4)
+        self.group(pi.Page.CONNECTIONS, 1)
+        self.remote("reverse")
+        self.main(5)
         self.remote("reverse")
         self.idle()
 
     def test_unconfirmed_row_inhibits_ok_until_next_press(self):
-        self.settings()
+        self.settings(3, 1)
+        self.press("ok")
+        self.group(pi.Page.CALIBRATE, 0)
         self.board.bad_status = True
         self.press("down")
         self.assertEqual(pi.menu_selected, 0)
@@ -426,7 +576,7 @@ class Buttons(ControllerFixture):
         self.assertLess(self.board.ticks - before, 100 * 64)
         self.board.fault = None
         pi.loop()
-        self.main(1)
+        self.group(pi.Page.CALIBRATE, 1)
         with patch.object(pi, "_save_motor_calib") as save:
             self.press("ok")
             save.assert_called_once_with(255)
@@ -466,7 +616,7 @@ class Buttons(ControllerFixture):
 
     def test_stop_and_sleep_keep_failed_pairing_revocation_visible(self):
         for action in (lambda: self.press("stop"), pi._enter_sleep_mode):
-            self.settings(5)
+            self.settings(5, 0)
             self.press("ok")
             with patch.multiple(pi, pairing_session="a"*32, pairing_deadline=pi.time.monotonic() + 120), \
                     patch.object(pi.manage, "_revoke_otp", side_effect=[OSError(), None]) as revoke:
@@ -479,12 +629,12 @@ class Buttons(ControllerFixture):
                 pi.loop()
                 self.assertFalse(pi.pairing_mode)
                 self.assertEqual(revoke.call_count, 2)
-                self.main(5)
+                self.group(pi.Page.CONNECTIONS, 0)
                 self.press("stop")
                 self.idle()
 
     def test_deferred_pairing_exit_retries(self):
-        self.settings(5)
+        self.settings(5, 0)
         self.press("ok")
         self.assertIsNone(pi.display.overlay)
         self.assertFalse(pi.display.controls.ready)
@@ -494,12 +644,12 @@ class Buttons(ControllerFixture):
         self.assertFalse(pi.display.controls.ready)
         self.board.fault = None
         pi.loop()
-        self.main(5)
+        self.group(pi.Page.CONNECTIONS, 0)
         self.remote("step")
-        self.main(6)
+        self.group(pi.Page.CONNECTIONS, 1)
 
     def test_lost_confirmation_pixels_cannot_authorize_reset(self):
-        self.settings(9)
+        self.settings(4, 2)
         self.press("ok")
         with patch.object(pi, "_reset_settings") as reset:
             with patch.object(pi.overlays, "menu", return_value=None):
@@ -511,7 +661,7 @@ class Buttons(ControllerFixture):
             self.idle()
 
     def test_busy_notice_cannot_authorize_reset(self):
-        self.settings(9)
+        self.settings(4, 2)
         self.press("ok")
         self.press("down")
         with patch.object(pi, "_reset_settings") as reset:
@@ -541,7 +691,7 @@ class Buttons(ControllerFixture):
             ready.assert_called_once()
 
     def test_confirmed_reset_restarts_before_any_other_press(self):
-        self.settings(9)
+        self.settings(4, 2)
         with patch.object(pi, "_reset_settings") as reset, patch.object(pi.state.transfer, "busy", return_value=False), \
                 patch.object(pi, "unpair_in_progress", False):
             self.press("ok")
@@ -553,10 +703,11 @@ class Buttons(ControllerFixture):
 
     def test_reset_and_wake_from_settings_pages(self):
         for sleep in (False, True):
-            for row in (None, 0, 2, 3, 4, 5, 6, 7, 9, 10):
-                with self.subTest(sleep=sleep, row=row):
-                    self.settings(row or 0)
-                    if row is not None:
+            for path in ((), (0,), (1,), (2,), (3,), (3, 0), (3, 1), (4,), (4, 0), (4, 2),
+                         (5,), (5, 0), (5, 1), (6,)):
+                with self.subTest(sleep=sleep, path=path):
+                    self.settings(*path)
+                    if path:
                         self.press("ok")
                         self.assertGreater(self.board.mode, 1)
                     if sleep:
@@ -572,7 +723,7 @@ class Buttons(ControllerFixture):
                     self.assertEqual(self.board.motor, 0)
 
     def test_init_and_board_requests_retry_after_dropped_replies(self):
-        self.settings(3)
+        self.settings(1)
         self.press("ok")
         pi.state.needs_setup = True
         pi._reset_panel()
@@ -770,7 +921,7 @@ class Buttons(ControllerFixture):
         pi.camera.start.assert_not_called()
 
     def test_target_error_survives_reboot(self):
-        self.settings(6)
+        self.settings(0)
         self.press("ok")
         pi.target_validation_error = True
         pi.target_validation_failures = ["ping"]
@@ -782,10 +933,10 @@ class Buttons(ControllerFixture):
         self.assertFalse(pi.target_validation_error)
         self.assertEqual(self.board.mode, pi.Page.TARGET)
         self.press("back")
-        self.main(6)
+        self.main(0)
 
     def test_overlay_retries_without_another_redraw(self):
-        self.settings()
+        self.settings(3, 0)
         pi.camera.set_overlay.side_effect = RuntimeError("Overlays not supported")
         self.press("down")
         self.assertTrue(pi.display.controls.local_only)
@@ -804,13 +955,13 @@ class Buttons(ControllerFixture):
         pi.camera.set_overlay.side_effect = None
         with patch.object(pi.time, "monotonic", return_value=pi.state.overlay_retry[0]):
             pi.loop()
-        self.main(1)
+        self.group(pi.Page.TRANSPORT, 1)
         self.assertIsNone(pi.state.overlay_retry)
         self.assertTrue(pi.display.controls.ready)
         self.assertTrue(pi.display.controls.local_only)
 
     def test_private_overlay_retry_never_publishes_secrets(self):
-        self.settings(10)
+        self.settings(6)
         pi.camera.set_overlay.side_effect = RuntimeError("Overlays not supported")
         self.press("ok")
         for _ in range(9):
@@ -856,7 +1007,9 @@ class Buttons(ControllerFixture):
                 self.assertEqual(pi.power_warning_active, blocked)
 
     def test_missing_menu_pixels_do_not_acknowledge_calibration(self):
-        self.settings()
+        self.settings(3, 1)
+        self.press("ok")
+        self.group(pi.Page.CALIBRATE, 0)
         with patch.object(pi.overlays, "menu", return_value=None):
             self.press("down")
         self.assertFalse(pi.display.controls.ready)
@@ -864,7 +1017,7 @@ class Buttons(ControllerFixture):
         self.press("ok")
         self.assertLess(self.board.ticks - before, 100 * 64)
         self.press("down")
-        self.main(2)
+        self.group(pi.Page.CALIBRATE, 0)
 
     def test_wrong_ack_and_stale_direction_are_harmless(self):
         self.settings()

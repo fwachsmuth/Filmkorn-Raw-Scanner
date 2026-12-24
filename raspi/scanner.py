@@ -165,7 +165,7 @@ wifi_portal_process = None
 wifi_pending_setup = None
 wifi_result_until = None
 wifi_result_success = False
-BASE_MENU_ITEMS = [
+LEGACY_MENU_ITEMS = [
     "menu.item.language",
     "menu.item.calibrate-motor",
     "menu.item.filmend-sensor",
@@ -177,7 +177,25 @@ BASE_MENU_ITEMS = [
     "menu.item.create-debug-log",
     "menu.item.factory-reset",
 ]
-MENU_ITEMS = BASE_MENU_ITEMS
+# Row order is part of the controller protocol. Each group has its own page
+# so that queued arrows and confirmations cannot cross a page change.
+MENU_GROUPS = {
+    Page.MAIN: ("menu.item.scan-target", "menu.item.preview-wb", "menu.item.language",
+                "menu.item.transport", "menu.item.maintenance", "menu.item.connections", "menu.item.remote"),
+    Page.TRANSPORT: ("menu.item.filmend-sensor", "menu.item.calibrate-motor"),
+    Page.MAINTENANCE: ("menu.item.firmware-update", "menu.item.create-debug-log", "menu.item.factory-reset"),
+    Page.CONNECTIONS: ("menu.item.start-pairing", "menu.item.setup-wifi"),
+    Page.CALIBRATE: ("btn.cancel", "motor.start"),
+}
+GROUP_PAGES = {
+    Page.MAIN: "menu", Page.TRANSPORT: "transport", Page.MAINTENANCE: "maintenance",
+    Page.CONNECTIONS: "connections", Page.CALIBRATE: "calibrate",
+}
+LOCAL_ACTIONS = {
+    "menu.item.calibrate-motor", "menu.item.start-pairing", "menu.item.firmware-update",
+    "menu.item.factory-reset", "menu.item.setup-wifi", "menu.item.remote",
+}
+MENU_ITEMS = MENU_GROUPS[Page.MAIN]
 
 # --- Localization ---
 LOCALE_OPTIONS = [
@@ -304,6 +322,7 @@ class State:
         self.standby_deadline = None
         self.panel = None
         self.displayed_panel = None
+        self.menu_group = Page.MAIN
         self.setup_request = None
         self.overlay_retry = None
         self.manual_pot = None
@@ -644,7 +663,7 @@ def _get_target_switch_label() -> str:
     Rev D boards expose this via GPIO5; Rev E+ boards have a dedicated 'Target' switch."""
     rev = _load_board_rev()
     if rev is not None and rev >= "E":
-        return "Target Switch"
+        return _("target.switch")
     return "GPIO5"
 
 
@@ -1046,9 +1065,13 @@ def _save_target_setting(idx: int):
     return _save_preference(TARGET_FILE, idx)
 
 
+def _target_labels():
+    return [_("target.usb"), "Mac", _get_target_switch_label()]
+
+
 def _show_target_selection():
-    labels = [_get_target_switch_label() if i == 2 else opt[0] for i, opt in enumerate(TARGET_OPTIONS)]
-    _show_settings_page("target", labels, target_selected, checked=target_stored_idx)
+    note = _("target.mac-hint") if target_selected == 1 else ""
+    _show_settings_page("target", _target_labels(), target_selected, checked=target_stored_idx, note=note)
 
 
 def _enter_target_mode():
@@ -1454,7 +1477,7 @@ def _refresh_pairing_requests(paired):
             if manage.available():
                 pairing_requests = _pairing_helper().DisplayRequests(scanner_identity.scanner_id())
         except (ImportError, OSError, ValueError):
-            logging.warning("Automatic pairing unavailable. Use SSH / Pairing on the scanner.")
+            logging.warning("Automatic pairing unavailable. Use Connections → Pair with Mac on the scanner.")
 
 
 def _poll_pairing_request(now):
@@ -1542,7 +1565,7 @@ def _enter_logs_mode():
     logging.info("logs: entering log export mode")
     logs_mode = True
     logs_in_progress = True
-    show_screen("generating-debug-log")
+    show_update_screen([_("screen.generating-debug-log.title")])
     try:
         output_path = _export_logs()
         logging.info("logs: export saved %s", output_path)
@@ -1652,30 +1675,66 @@ def _unpair_cancel():
     else:
         show_ready_to_scan()
 
+
+def _show_group(page, row):
+    global MENU_ITEMS, menu_selected
+    state.menu_group = page
+    MENU_ITEMS = MENU_GROUPS[page]
+    menu_selected = row
+    _show_menu_screen()
+
+
 def _show_menu_screen():
     global idle_since
-    target = _load_target_setting()
-    values = {
-        "menu.item.preview-wb": _(AWB_OPTIONS[_load_awb_setting()]),
-        "menu.item.scan-target": _get_target_switch_label() if target == 2 else TARGET_OPTIONS[target][0],
-        "menu.item.language": _("locale.name"),
-        "menu.item.filmend-sensor": _(FILMEND_OPTIONS[_load_filmend_setting()][0]),
-    }
     idle_since = None
-    _show_settings_page("menu", [_(item) if item else "—" for item in MENU_ITEMS], menu_selected,
-                        values=[values.get(item) for item in MENU_ITEMS], branches=True,
-                        note=_("settings.backup-error") if _backup_incomplete else "")
+    group = state.menu_group
+    page = GROUP_PAGES[group]
+    values = {}
+    layout = {}
+    note = ""
+    if group == Page.MAIN:
+        values = {
+            "menu.item.preview-wb": _(AWB_OPTIONS[_load_awb_setting()]),
+            "menu.item.scan-target": _target_labels()[_load_target_setting()],
+            "menu.item.language": _("locale.name"),
+            "menu.item.transport": _("transport.summary"),
+            "menu.item.maintenance": _("maintenance.summary"),
+            "menu.item.connections": _("connections.summary"),
+            "menu.item.remote": _("remote.summary"),
+        }
+        if MENU_ITEMS == MENU_GROUPS[Page.MAIN]:
+            layout["groups"] = (3, 5)
+        if _backup_incomplete:
+            note = _("settings.backup-error")
+    elif group == Page.MAINTENANCE:
+        layout.update(groups=(2,), warning=2)
+        note = _(("maintenance.update", "maintenance.logs", "unpair.detail")[menu_selected])
+    elif group == Page.CONNECTIONS:
+        values["menu.item.start-pairing"] = "Ethernet · SSH"
+        note = _("connections.hint")
+    elif group == Page.CALIBRATE:
+        note = _("motor.warning")
+    elif group == Page.TRANSPORT:
+        note = _("transport.hint")
+    if "menu.item.filmend-sensor" in MENU_ITEMS:
+        values["menu.item.filmend-sensor"] = _(FILMEND_OPTIONS[_load_filmend_setting()][0])
+    title = {Page.MAIN: "menu.title", Page.CALIBRATE: "menu.item.calibrate-motor"}.get(group, "menu.item." + page)
+    _show_settings_page(page, [_(item) if item else "—" for item in MENU_ITEMS], menu_selected,
+                        title=_(title), values=[values.get(item) for item in MENU_ITEMS],
+                        branches=group != Page.CALIBRATE, note=note, **layout)
 
 
 def _enter_menu_mode(item_count):
     global menu_mode, menu_selected, MENU_ITEMS, remote_panel, pairing_automatic, idle_since
-    # Older controllers still select the third slot. Keep subsequent actions aligned
-    # until the firmware updates. The oldest controllers omit Remote and report zero.
-    MENU_ITEMS = BASE_MENU_ITEMS.copy()
-    if item_count in (0, 12):
-        MENU_ITEMS.insert(2, None)
-    if item_count:
-        MENU_ITEMS.append("menu.item.remote")
+    state.menu_group = Page.MAIN
+    MENU_ITEMS = MENU_GROUPS[Page.MAIN]
+    if item_count != len(MENU_ITEMS):
+        # Direct commands from older sketches still use their original flat rows.
+        MENU_ITEMS = LEGACY_MENU_ITEMS.copy()
+        if item_count in (0, 12):
+            MENU_ITEMS.insert(2, None)
+        if item_count:
+            MENU_ITEMS.append("menu.item.remote")
     remote_panel = None
     logging.info("menu: entering menu mode")
     menu_mode = True
@@ -1688,13 +1747,14 @@ def _enter_menu_mode(item_count):
         return
     _show_menu_screen()
 
+
 def _menu_active():
     return (menu_mode or update_mode or pairing_mode or active_setting is not None
             or target_mode or wifi_mode or unpair_mode or logs_mode)
 
 
 def _discard_menu():
-    global menu_mode, remote_panel, update_mode, active_setting, pending_overlay
+    global menu_mode, remote_panel, update_mode, active_setting, pending_overlay, menu_selected, MENU_ITEMS
     global target_mode, unpair_mode, logs_mode
     _cancel_pairing_mode(redraw=False)
     if pairing_mode:
@@ -1702,6 +1762,9 @@ def _discard_menu():
         return False
     update_dialog.reset_selection()
     menu_mode = False
+    state.menu_group = Page.MAIN
+    MENU_ITEMS = MENU_GROUPS[Page.MAIN]
+    menu_selected = 0
     remote_panel = None
     update_mode = False
     unpair_mode = False
@@ -1744,15 +1807,6 @@ def _move_menu_selection(step):
     logging.info("menu: selected item %d: %s", menu_selected, MENU_ITEMS[menu_selected])
     _show_menu_screen()
 
-
-def _menu_select():
-    global menu_selected
-    if not menu_mode:
-        return
-    selected_item = MENU_ITEMS[menu_selected]
-    logging.info("menu: selected item %d: %s", menu_selected, selected_item)
-    # Language submenu entry is handled via Command.LOCALE_ENTER from Arduino.
-    # All other submenu transitions are also driven by Arduino commands.
 
 def _remote_menu(command):
     global remote_panel, current_screen, pending_overlay
@@ -1808,10 +1862,8 @@ def _set_overlay(overlay):
         overlay = overlays.transfer(overlay, label, size=preview_size, usb=storage_location == 1,
                                      on_page=bool(current_screen))
     display.controls.local_only = (
-        current_screen in ("update", "update_confirm", "unpair_confirm") or
-        (current_screen == "menu" and MENU_ITEMS[menu_selected] in (
-            "menu.item.calibrate-motor", "menu.item.start-pairing",
-            "menu.item.firmware-update", "menu.item.factory-reset", "menu.item.setup-wifi", "menu.item.remote"))
+        current_screen in ("update", "update_confirm", "unpair_confirm", "calibrate") or
+        (current_screen == GROUP_PAGES[state.menu_group] and MENU_ITEMS[menu_selected] in LOCAL_ACTIONS)
     )
     if current_screen:
         display.screen(overlay, "Menu" if menu_mode else "Status", menu_page=current_screen if menu_mode else None)
@@ -2805,7 +2857,7 @@ def _panel_page():
                          (setting == "filmend", Page.FILMEND), (remote_panel is not None, Page.REMOTE)):
         if active:
             return page
-    return Page.MAIN
+    return state.menu_group
 
 
 def _read_panel_status() -> Optional[PanelStatus]:
@@ -2814,11 +2866,13 @@ def _read_panel_status() -> Optional[PanelStatus]:
         data = arduino.read_i2c_block_data(arduino_i2c_address, reg, protocol.PANEL_STATUS_SIZE)
     except OSError:
         return None
-    return protocol.decode_panel_status(data, len(BASE_MENU_ITEMS) + 1)
+    panel = protocol.decode_panel_status(data, len(MENU_GROUPS[Page.MAIN]))
+    if panel and panel.page in MENU_GROUPS and panel.row >= len(MENU_GROUPS[panel.page]):
+        return None
+    return panel
 
 
 def _panel_command():
-    global menu_selected
     display.controls.suspend()
     panel = _read_panel_status()
     if not panel:
@@ -2836,9 +2890,11 @@ def _panel_command():
     if panel.event == Command.NEEDS_SETUP.value:
         state.needs_setup = True
         return None
-    if panel.event in (Command.MENU_NEXT.value, Command.MENU_PREV.value):
-        menu_selected = panel.row
-        _show_menu_screen()
+    if panel.event in (Command.MENU_NEXT.value, Command.MENU_PREV.value, Command.MENU_SELECT.value):
+        if panel.page not in MENU_GROUPS or not menu_mode:
+            state.needs_setup = True
+            return None
+        _show_group(Page(panel.page), panel.row)
         return None
     return protocol.panel_reply(panel)
 
@@ -4147,7 +4203,11 @@ def _refresh_display_name():
         name = "Filmkorn"
     if display.name != name:
         display.name = name
+        refresh = current_screen in overlay_cache and current_screen in overlays.SCREEN_DEFINITIONS
         overlay_cache.clear()
+        if refresh:
+            # Shutter changes reuse the cached slide, including its scanner name.
+            show_screen(current_screen)
 
 
 def _check_pairing_file_mtimes() -> None:
@@ -4350,7 +4410,7 @@ def _dispatch_settings(command, received):
     elif command == Command.MENU_NEXT:
         _move_menu_selection(1)
     elif command == Command.MENU_SELECT:
-        _menu_select()
+        pass  # Older sketches follow this with a specific entry command.
     elif command == Command.PAIRING_ENTER:
         logging.info("pairing: received pairing enter command")
         _enter_pairing_mode()

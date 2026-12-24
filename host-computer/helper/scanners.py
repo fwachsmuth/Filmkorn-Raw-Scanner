@@ -98,7 +98,7 @@ def code_instructions(device, label):
         except (ImportError, OSError, ValueError) as exc:
             log.info("manual pairing page (%s, errno=%s)", type(exc).__name__, getattr(exc, "errno", None))
     print(f"  On {name}, hold Stop for two seconds.")
-    print("  Open Settings → SSH / Pairing.\n")
+    print("  Open Settings → Connections → Pair with Mac.\n")
 
 
 def paired(reg, unit):
@@ -321,7 +321,7 @@ def perform(reg, unit, device, args):
         if not path:
             return
         if record.get("preparing"):
-            print("  If asked for a code, open SSH / Pairing on the scanner again.\n")
+            print("  If asked for a code, open Connections → Pair with Mac on the scanner again.\n")
         link.resume(path)
         paired(reg, unit)
     elif action == "destination":
@@ -380,7 +380,7 @@ def main():
                     raise
                 failure(error)
                 if any(record["pending"] for record in reg.records.values()):
-                    print("  Choose Continue pairing to retry. Reopen SSH / Pairing for a fresh code.\n")
+                    print("  Choose Continue pairing. For a new code, reopen Connections → Pair with Mac.\n")
                 if not yes("Return to the scanner list?"):
                     return 1
 

@@ -6,7 +6,7 @@ adapter. Each scanner needs the 1.3 software to appear by ID.
 
 Open Filmkorn Tools → macOS → Pair Filmkorn-Scanner (Mac). The app opens
 Terminal. Choose a scanner by number or use the arrow keys and press Return.
-If you see several unnamed scanners, check the ID under SSH / Pairing.
+If several scanners are unnamed, check the ID under Connections → Pair with Mac.
 
 Paired this scanner with this Mac before 1.3?
 Choose Import a pairing from before 1.3. The app checks the previous SSH
@@ -24,12 +24,12 @@ Adding a scanner
    Give each scanner its own folder, even when both use the same drive.
    Check the path and press Return to accept it.
 3. Look for a code on the selected scanner. If it doesn't appear, hold Stop
-   for two seconds and open Settings → SSH / Pairing. Enter the six digits on
-   the Mac within two minutes. You can see them until you press Return.
+   for two seconds and choose Connections → Pair with Mac. Enter the six
+   digits on the Mac within two minutes. They stay visible until you press Return.
 4. Wait for the scanner to restart and the Mac to confirm pairing.
    Move the Target Switch on the scanner to its upward position.
-   If you changed the scan target in Settings, choose Host Computer or
-   Target Switch there.
+   In Settings → Scan destination, choose Mac or Target switch. On older
+   boards the switch is called GPIO5.
 5. If another scanner needs pairing, choose Y to continue. The app exits
    after the last scanner.
 

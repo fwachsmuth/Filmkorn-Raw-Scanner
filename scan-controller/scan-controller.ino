@@ -202,23 +202,22 @@ enum MenuState : uint8_t {
   MENU_UNPAIR,    // Factory reset submenu
   MENU_LOCALE,    // Language selection submenu
   MENU_FILMEND,   // Film-end sensor submenu
-  MENU_REMOTE     // Private link, physical panel only
+  MENU_REMOTE,    // Private link, physical panel only
+  MENU_TRANSPORT,
+  MENU_MAINTENANCE,
+  MENU_CONNECTIONS,
+  MENU_CALIBRATE
 };
 
-enum MenuItem {
-  MENU_ITEM_LANGUAGE = 0,
-  MENU_ITEM_CALIB_MOTOR = 1,
-  MENU_ITEM_FILMEND = 2,
-  MENU_ITEM_AWB = 3,
-  MENU_ITEM_WIFI = 4,
-  MENU_ITEM_PAIRING = 5,
-  MENU_ITEM_TARGET = 6,
-  MENU_ITEM_UPDATE = 7,
-  MENU_ITEM_LOGS = 8,
-  MENU_ITEM_UNPAIR = 9,
-  MENU_ITEM_REMOTE = 10,
-  MENU_ITEM_COUNT = 11
+// Keep these rows in sync with MENU_GROUPS in scanner.py.
+enum MenuItem : uint8_t {
+  MENU_ITEM_TARGET, MENU_ITEM_AWB, MENU_ITEM_LANGUAGE, MENU_ITEM_TRANSPORT,
+  MENU_ITEM_MAINTENANCE, MENU_ITEM_CONNECTIONS, MENU_ITEM_REMOTE, MENU_ITEM_COUNT
 };
+enum TransportRow : uint8_t { SENSOR_ROW, MOTOR_ROW, TRANSPORT_COUNT };
+enum MaintenanceRow : uint8_t { UPDATE_ROW, LOGS_ROW, RESET_ROW, MAINTENANCE_COUNT };
+enum ConnectionRow : uint8_t { PAIR_ROW, WIFI_ROW, CONNECTIONS_COUNT };
+enum CalibrationRow : uint8_t { CANCEL_ROW, START_ROW, CALIBRATION_COUNT };
 
 
 // Define some global variables
@@ -914,32 +913,68 @@ void readFilmEndSensor(bool present) {
   }
 }
 
-// Only this board can start calibration. The Pi chooses the destination
-// after handling Back, Stop or a confirmation, including a failed save.
+uint8_t groupRows(MenuState page) {
+  switch (page) {
+    case MENU_MAIN: return MENU_ITEM_COUNT;
+    case MENU_TRANSPORT: return TRANSPORT_COUNT;
+    case MENU_MAINTENANCE: return MAINTENANCE_COUNT;
+    case MENU_CONNECTIONS: return CONNECTIONS_COUNT;
+    case MENU_CALIBRATE: return CALIBRATION_COUNT;
+    default: return 0;
+  }
+}
+
+// A group change, including Back, needs an acknowledgement of the new page
+// and row before OK can act on it. Leaf pages retain their parent row.
+Command selectGroup(MenuState page, uint8_t row) {
+  menuState = page;
+  menuSelected = row;
+  return CMD_MENU_SELECT;
+}
+
+Command groupAction(ControlButton key, uint8_t count) {
+  if (key == REV1 || key == FWD1) {
+    menuSelected = (menuSelected + (key == REV1 ? count - 1 : 1)) % count;
+    return key == REV1 ? CMD_MENU_PREV : CMD_MENU_NEXT;
+  }
+  if (key != RUNREV && key != RUNFWD) return CMD_NONE;
+  bool back = key == RUNREV;
+  switch (menuState) {
+    case MENU_MAIN:
+      if (back) return CMD_MENU_EXIT;
+      switch (menuSelected) {
+        case MENU_ITEM_TARGET: return CMD_TARGET_ENTER;
+        case MENU_ITEM_AWB: return CMD_AWB_ENTER;
+        case MENU_ITEM_LANGUAGE: return CMD_LOCALE_ENTER;
+        case MENU_ITEM_TRANSPORT: return selectGroup(MENU_TRANSPORT, SENSOR_ROW);
+        case MENU_ITEM_MAINTENANCE: return selectGroup(MENU_MAINTENANCE, UPDATE_ROW);
+        case MENU_ITEM_CONNECTIONS: return selectGroup(MENU_CONNECTIONS, PAIR_ROW);
+        case MENU_ITEM_REMOTE: return CMD_REMOTE_ENTER;
+        default: return CMD_NONE;
+      }
+    case MENU_TRANSPORT:
+      if (back) return selectGroup(MENU_MAIN, MENU_ITEM_TRANSPORT);
+      if (menuSelected == SENSOR_ROW) return CMD_FILMEND_ENTER;
+      return selectGroup(MENU_CALIBRATE, CANCEL_ROW);
+    case MENU_CALIBRATE:
+      if (!back && menuSelected == START_ROW) return CMD_CALIB_MOTOR_START;
+      return selectGroup(MENU_TRANSPORT, MOTOR_ROW);
+    case MENU_MAINTENANCE:
+      if (back) return selectGroup(MENU_MAIN, MENU_ITEM_MAINTENANCE);
+      if (menuSelected == UPDATE_ROW) return CMD_UPDATE_ENTER;
+      if (menuSelected == LOGS_ROW) return CMD_LOGS_ENTER;
+      return CMD_UNPAIR_ENTER;
+    case MENU_CONNECTIONS:
+      if (back) return selectGroup(MENU_MAIN, MENU_ITEM_CONNECTIONS);
+      return menuSelected == PAIR_ROW ? CMD_PAIRING_ENTER : CMD_WIFI_ENTER;
+    default: return CMD_NONE;
+  }
+}
+
 Command menuAction(ControlButton key) {
   if (key == STOP) return CMD_MENU_EXIT;
-  if (menuState == MENU_MAIN) {
-    if (key == RUNREV) return CMD_MENU_EXIT;
-    if (key == REV1 || key == FWD1) {
-      menuSelected = (menuSelected + (key == REV1 ? MENU_ITEM_COUNT - 1 : 1)) % MENU_ITEM_COUNT;
-      return key == REV1 ? CMD_MENU_PREV : CMD_MENU_NEXT;
-    }
-    if (key != RUNFWD) return CMD_NONE;
-    switch ((MenuItem)menuSelected) {
-      case MENU_ITEM_LANGUAGE: return CMD_LOCALE_ENTER;
-      case MENU_ITEM_CALIB_MOTOR: return CMD_CALIB_MOTOR_START;
-      case MENU_ITEM_FILMEND: return CMD_FILMEND_ENTER;
-      case MENU_ITEM_AWB: return CMD_AWB_ENTER;
-      case MENU_ITEM_WIFI: return CMD_WIFI_ENTER;
-      case MENU_ITEM_PAIRING: return CMD_PAIRING_ENTER;
-      case MENU_ITEM_TARGET: return CMD_TARGET_ENTER;
-      case MENU_ITEM_UPDATE: return CMD_UPDATE_ENTER;
-      case MENU_ITEM_LOGS: return CMD_LOGS_ENTER;
-      case MENU_ITEM_UNPAIR: return CMD_UNPAIR_ENTER;
-      case MENU_ITEM_REMOTE: return CMD_REMOTE_ENTER;
-      default: return CMD_NONE;
-    }
-  }
+  uint8_t count = groupRows(menuState);
+  if (count) return groupAction(key, count);
   if (menuState == MENU_PAIRING) return key == RUNREV ? CMD_PAIRING_CANCEL : CMD_NONE;
   if (menuState == MENU_LOGS) return key == RUNREV ? CMD_LOGS_EXIT : CMD_NONE;
 
@@ -973,7 +1008,7 @@ void handleMenuSystem() {
   prevButton = currentButton;
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
     // Drop keys sampled across a display change. A second arrow may
-    // replace a pending main-menu arrow because the row is absolute.
+    // replace a pending group arrow because the row is absolute.
     if (!armed || revision != panelRevision || menuState == MENU_IDLE) return;
     // Stop can leave a submenu even if its new selection never reached HDMI.
     // Preserve a completed calibration until the Pi has saved its result.
@@ -1262,9 +1297,10 @@ ControlButton remoteButton(bool panelFree) {
   if (key < ZOOM || key > STOP_HOLD || nextPiCmd != CMD_NONE || prevButton != NONE) return NONE;
   if (menuState != MENU_IDLE) {
     if (key == RUNFWD && (menuState == MENU_UPDATE || menuState == MENU_UNPAIR ||
-        (menuState == MENU_MAIN && (menuSelected == MENU_ITEM_CALIB_MOTOR ||
-          menuSelected == MENU_ITEM_UNPAIR || menuSelected == MENU_ITEM_UPDATE ||
-          menuSelected == MENU_ITEM_PAIRING || menuSelected == MENU_ITEM_WIFI || menuSelected == MENU_ITEM_REMOTE)))) return NONE;
+        menuState == MENU_CONNECTIONS || menuState == MENU_CALIBRATE ||
+        (menuState == MENU_MAIN && menuSelected == MENU_ITEM_REMOTE) ||
+        (menuState == MENU_TRANSPORT && menuSelected == MOTOR_ROW) ||
+        (menuState == MENU_MAINTENANCE && menuSelected != LOGS_ROW))) return NONE;
     return key;
   }
   if (motorState != STOPPED || singleStepInProgress) return NONE;
@@ -1395,8 +1431,11 @@ void i2cReceive(int howMany) {
     uint16_t revision;
     memcpy(&session, payload, 4);
     memcpy(&revision, payload + 4, 2);
-    if (session != panelSession || revision != panelRevision || payload[6] > MENU_REMOTE ||
+    if (session != panelSession || revision != panelRevision || payload[6] > MENU_CALIBRATE ||
         payload[7] >= MENU_ITEM_COUNT || (menuState == MENU_IDLE && !panelEvent)) return;
+    uint8_t count = groupRows((MenuState)payload[6]);
+    if (count && payload[7] >= count) return;
+    if (payload[6] == MENU_CALIBRATE && menuState != MENU_CALIBRATE) return;
     if (panelEvent != CMD_NEEDS_SETUP && payload[6] != MENU_IDLE && payload[7] != menuSelected) return;
     menuState = (MenuState)payload[6];
     menuSelected = payload[7];

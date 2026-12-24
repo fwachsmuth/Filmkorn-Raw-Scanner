@@ -49,12 +49,13 @@ def _verify_scanner(endpoint, pin, code):
     except (ValueError, OSError) as exc:
         log.warning("scanner verification failed (%s, errno=%s)", type(exc).__name__, getattr(exc, "errno", None))
         if isinstance(exc, ConnectionRefusedError):
-            raise ValueError("Open SSH / Pairing on the scanner and leave it open while you enter the code.") from None
+            raise ValueError("Open Connections → Pair with Mac on the scanner and leave it open "
+                             "while you enter the code.") from None
         if isinstance(exc, OSError) and exc.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH,
                                                      errno.EPERM, errno.EACCES):
             raise ValueError("This Mac found the scanner but couldn’t reach it. "
                              "Check Ethernet and local network access, then reopen the pairing app.") from None
-        raise ValueError("Couldn’t verify the code. Open SSH / Pairing again for a new code. "
+        raise ValueError("Couldn’t verify the code. Open Connections → Pair with Mac again for a new code. "
                          "Check that the scanner and Mac app are up to date.") from None
     expected = f"{alias(endpoint.id)} {key}\n"
     if pin.exists():
@@ -117,7 +118,7 @@ def _remote(endpoint, command, pin, identity, data=""):
         log.warning("SSH exit %d", result.returncode)
         if result.returncode == 255:
             if bootstrap:
-                raise ValueError("Pairing stopped. Check Ethernet and open SSH / Pairing for a fresh code.")
+                raise ValueError("Pairing stopped. Check Ethernet and open Connections → Pair with Mac for a fresh code.")
             raise LoginError("Cannot verify the scanner over Ethernet. Check the cable and pairing. "
                              "If you replaced the SD card, verify the scanner before pairing again.")
         if command == MONITOR:

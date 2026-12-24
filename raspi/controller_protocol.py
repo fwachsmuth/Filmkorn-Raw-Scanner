@@ -121,6 +121,7 @@ class Command(enum.Enum):
 class Page(enum.IntEnum):
     # MenuState on the controller
     IDLE, MAIN, UPDATE, PAIRING, AWB, TARGET, WIFI, LOGS, UNPAIR, LOCALE, FILMEND, REMOTE = range(12)
+    TRANSPORT, MAINTENANCE, CONNECTIONS, CALIBRATE = range(12, 16)
 
 
 POLL_SIZE = 5

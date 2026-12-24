@@ -38,13 +38,24 @@ Factory reset clears the backup region, pairing, remote link, language, exposure
 
 The controller backs up `.awb_mode` under EEPROM file ID 5. The old values `0`, `1` and `2` all load as On. Changing the setting saves `3` for Off or `2` for On. Older firmware falls back to Daylight when it reads `3`.
 
+### Settings
+
+Hold **Stop** for two seconds. **Scan destination**, **Auto WB in preview** and **Language** show their saved values. A check mark identifies the saved choice as you move the cursor. **Back** returns to the previous row. **Stop** exits Settings.
+
+- **Film transport** contains the film-end sensor and motor calibration. Remove the film before selecting **Start calibration**. The motor starts at full speed.
+- **Maintenance** contains firmware updates, debug log export and factory reset. Both factory reset and motor calibration open with **Cancel** selected.
+- **Connections** contains **Pair with Mac** for Ethernet transfers and **Wi-Fi setup** for network access.
+- **Remote control** is last. Press **Up** once from the first row to reach it.
+
+The controller reports seven main rows. Its group order matches `MENU_GROUPS` in `raspi/scanner.py`. A group transition sends `CMD_MENU_SELECT` with the new page and row. The controller waits for the HDMI acknowledgement before accepting OK. Choice pages retain their parent row. Install the matching controller firmware and Pi code together.
+
 ### Browser monitor and remote control
 
-On the scanner, hold **Stop** for two seconds to open Settings. Press **Up** once to reach **Remote Control**, then **OK**. Scan the QR code with a phone on the same network and bookmark the page. Press **Back** twice on the scanner to return to the preview or status screen. Only the physical buttons work while the QR code is open.
+On the scanner, hold **Stop** for two seconds to open Settings. Press **Up** once to reach **Remote control**, then **OK**. Scan the QR code with a phone on the same network and bookmark the page. Press **Back** twice on the scanner to return to the preview or status screen. Only the physical buttons work while the QR code is open.
 
 Anyone with the link can move film. Keep the bookmark private and use a trusted network. HTTP carries the pictures and key in clear text. The Pi stores the key in `~/.config/filmkorn/remote.key` with owner-only permissions. It survives sleep and reboots. The code uses the Wi-Fi address when available and the Ethernet address otherwise. If the address changes, scan the code again.
 
-To revoke the link, open **Remote Control → Options** on the scanner. **Create new link** replaces the key and **Turn off remote control** removes it. Factory reset also removes the key. Opening **Remote Control** on the scanner turns it on and creates a link if needed.
+To revoke the link, open **Remote control → Options** on the scanner. **Create new link** replaces the key and **Turn off remote control** removes it. Factory reset also removes the key. Opening **Remote control** on the scanner turns it on and creates a link if needed.
 
 For a separate read-only link until the next reboot, run these commands on the idle Pi.
 
@@ -92,7 +103,7 @@ Each scanner sends scans to one Mac. A Mac can receive scans from several scanne
 - Avahi advertises `_filmkorn._tcp` on Ethernet. The Bonjour hostname is `filmkorn-scanner-<16-digit Pi serial>.local`. The Mac identifies each scanner by its full serial number. Pairing, renaming and Test connection copy the friendly name to the scanner. The private HDMI page shows the name, the last six digits of the serial and a large six-digit pairing code.
 - The Mac requires matching service and IPv4 records on a directly routed Ethernet port or wired Internet Sharing bridge. It binds SSH to that interface. The Pi verifies the incoming address and return route. Wi-Fi stays available for the monitor.
 - `host-computer/helper/scanners.py` opens a locked registry in `~/Library/Application Support/Filmkorn Scanner`. The app and command-line helpers share it. Each scanner has a separate SSH identity and host key file under `~/.ssh/filmkorn-scanner/<id>`. Import checks the old host key, SSH login and both public keys before adopting the scanner's saved destination.
-- An idle, unpaired scanner listens on eth0 TCP port 2224 for a request to display a code. The request names the full serial number. The controller must accept the Settings request and confirm the private HDMI page before the Mac receives an acknowledgment. Back or Stop dismisses the page. Manual pairing remains available in Settings.
+- An idle, unpaired scanner listens on eth0 TCP port 2224 for a request to display a code. The request names the full serial number. The controller must accept the Settings request and confirm the private HDMI page before the Mac receives an acknowledgment. Back or Stop dismisses the page. To open the code manually, choose **Settings → Connections → Pair with Mac**.
 - While the pairing page is open, a temporary listener on eth0 port 2223 uses SRP to verify the scanner’s serial and full Ed25519 host key against the displayed code. For an automatic request, the scanner starts its temporary SSH login only after the Mac proves it knows the code. The Mac shows the digits while you type and clears the line when you press Return. It checks any existing pin and gives the code to OpenSSH through a private pipe with strict host key checking. Port 2222 permits only the initial pairing request for up to two minutes. The temporary SSH server uses the scanner’s usual host key and a private copy of the password database in RAM. Existing keys continue to use port 22.
 - The app ships with the upstream `srp` and `six` wheels, including their licenses, for offline use on both platforms. The Mac writes a rotating support log to `~/Library/Logs/Filmkorn Scanner/Pairing.log`. It logs events and error types without command lines, key material, codes or paths.
 - Pair only trusted devices. The paired Mac can run commands as `pi` on the scanner. The scanner can run commands as your Mac user, including outside the scan folder.

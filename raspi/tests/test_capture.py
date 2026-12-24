@@ -241,7 +241,7 @@ class Capture(unittest.TestCase):
     def test_legacy_menu_keeps_the_retired_slot_aligned(self):
         cmd = scanner.Command
         with patch.multiple(scanner, menu_mode=False, menu_selected=0,
-                            MENU_ITEMS=scanner.BASE_MENU_ITEMS, remote_panel=None,
+                            MENU_ITEMS=scanner.MENU_GROUPS[scanner.Page.MAIN], remote_panel=None,
                             _show_menu_screen=MagicMock()):
             for count, last in ((0, "menu.item.factory-reset"), (12, "menu.item.remote")):
                 self.send(cmd.MENU_ENTER, count)
@@ -259,7 +259,7 @@ class Capture(unittest.TestCase):
         display = scanner.display
         display.controls.ready = True
         with patch.multiple(scanner, menu_mode=False, menu_selected=0,
-                            MENU_ITEMS=scanner.BASE_MENU_ITEMS, remote_panel=None), \
+                            MENU_ITEMS=scanner.MENU_GROUPS[scanner.Page.MAIN], remote_panel=None), \
                 patch.object(scanner.overlays, "menu", return_value=np.zeros((8, 8, 4), dtype="u1")), \
                 patch.object(scanner.monitor, "SAVED_CONTROL", self.path.parent / "remote.key"), \
                 patch.object(scanner.monitor, "change_control", return_value="ab" * 32) as change, \
@@ -343,7 +343,7 @@ class Capture(unittest.TestCase):
             self.assertFalse(controls.ready)
             self.send(scanner.Command.SET_INITVALUES, 500)
             scanner.tell_arduino.assert_any_call(scanner.Command.TELL_BOARD_REV)
-            panel = [147, 1, 23, 0, 0, 0, 1, 0, 0, 0, 0, 11, 255]
+            panel = [147, 1, 23, 0, 0, 0, 1, 0, 0, 0, 0, 7, 255]
             scanner.arduino.read_i2c_block_data.return_value = panel + [scanner.protocol.crc8(panel)]
             self.send(scanner.Command.BOARD_REV, ord("F") + (140 << 8), 115)
             self.assertTrue(controls.ready)
@@ -824,7 +824,7 @@ class Capture(unittest.TestCase):
         for flags, token, duty, mode in [(0, 0, 100, 0), (0, 23, 174, 1), (1, 23, 174, 1)]:
             data = list(struct.pack("<BBBBIHH", 142, flags, duty, mode, token, 0, 0))
             replies.append(data + [scanner.protocol.crc8(data)])
-        panel = [147, 1, 23, 0, 0, 0, 0, 0, 0, 0, 82, 11, 255]
+        panel = [147, 1, 23, 0, 0, 0, 0, 0, 0, 0, 82, 7, 255]
         replies.insert(2, panel + [scanner.protocol.crc8(panel)])
         with patch.multiple(scanner, _read_transport_status=read_status, filmend_stored_idx=1,
                             _load_motor_calib=lambda: 174), \
