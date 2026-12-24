@@ -255,7 +255,7 @@ class Maintenance(unittest.TestCase):
 
 
 class ServiceInstallation(unittest.TestCase):
-    def install(self, busy=False):
+    def install(self, busy=False, args=()):
         # Record the installer commands in an isolated shell with no real sudo.
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -268,13 +268,21 @@ class ServiceInstallation(unittest.TestCase):
             (folder / "sudo").write_text('#!/bin/bash\necho "sudo $*"\n')
             (folder / "sudo").chmod(0o700)
             (folder / "dirname").symlink_to("/usr/bin/dirname")
-            return subprocess.run(["/bin/bash", str(script)], text=True, capture_output=True,
+            return subprocess.run(["/bin/bash", str(script), *args], text=True, capture_output=True,
                                   cwd=folder, env={"PATH": str(folder)})
 
     def test_refusal_precedes_any_installer_action(self):
         result = self.install(busy=True)
         self.assertEqual(result.returncode, 75)
         self.assertEqual(result.stdout.strip(), "guard install")
+
+    def test_only_managed_updates_defer_the_boot_file_until_healthy(self):
+        for args in ((), ("--defer-boot",)):
+            result = self.install(args=args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = [line for line in result.stdout.splitlines() if line.startswith("sudo ")]
+            updates = [line for line in calls if line.endswith("/boot_settings.py")]
+            self.assertEqual(updates, [] if args else [calls[-1]])
 
     def test_installer_preserves_active_ramdisk_and_checks_before_restarting(self):
         result = self.install()

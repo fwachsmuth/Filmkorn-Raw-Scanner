@@ -145,5 +145,11 @@ echo "Installing Polkit rule for NetworkManager (WiFi portal)"
 sudo install -m 0644 "${SCRIPT_DIR}/50-filmkorn-network-manager.rules" \
   /etc/polkit-1/rules.d/50-filmkorn-network-manager.rules
 
+# Released 1.0–1.2 updaters finish by calling this script from the new checkout.
+# The managed updater waits for a successful scanner startup instead.
+if [[ ${1:-} != --defer-boot ]]; then
+  sudo python3 -B "${SCRIPT_DIR}/../ota-updating/boot_settings.py"
+fi
+
 echo
 echo "All services installed and restarted where applicable."

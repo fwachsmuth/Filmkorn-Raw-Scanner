@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 docker build -q -t filmkorn-imager pishrink
 docker run --rm -i --entrypoint bash -v "$PWD/pishrink:/scripts:ro" \
+  -v "$PWD/../../../raspi/ota-updating/boot_settings.py:/usr/local/bin/boot_settings.py:ro" \
   --tmpfs /fixture/boot/firmware filmkorn-imager -s <<'TEST'
 set -euo pipefail
 source /scripts/capture.sh
@@ -24,9 +25,9 @@ mkdir -p home/pi/.config/filmkorn/tmp "$profiles" etc/.git/objects etc/ssh home/
   "$app"/{scanner-helpers,systemd} etc/wpa_supplicant usr/share/dbus-1/system.d
 private_state=(
   home/pi/.ssh/filmkorn_{owner.json,transaction.json,quarantine}
-  var/lib/filmkorn/controller/pending.eep var/lib/filmkorn/update/status.json
+  var/lib/filmkorn/controller/pending.eep var/lib/filmkorn/update/status.json var/lib/filmkorn/boot/cmdline.test.bak
 )
-mkdir -p var/lib/filmkorn/{controller,update}
+mkdir -p var/lib/filmkorn/{controller,update,boot}
 for path in "${private_state[@]}"; do
   echo 'private-controller-data' > "$path"
 done

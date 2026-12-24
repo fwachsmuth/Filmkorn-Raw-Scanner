@@ -232,11 +232,17 @@ def install(state):
     restore_wifi(state)
     state["installing"] = True
     save(state, "services")
-    run("bash", "raspi/systemd/install_services.sh", pass_fds=(9,))
+    boot = HOOKS / "boot_settings.py"
+    # The target release supplies the migration. Earlier releases may lack it.
+    defer_boot = boot.is_file()
+    options = ["--defer-boot"] if defer_boot else []
+    run("bash", "raspi/systemd/install_services.sh", *options, pass_fds=(9,))
     verify_storage()
     state["starting"] = True
     save(state, "startup")
     start()
+    if defer_boot:
+        run("python3", "-B", boot)
     save(state, "complete")
 
 

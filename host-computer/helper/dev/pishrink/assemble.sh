@@ -76,14 +76,8 @@ mkdir -p etc/systemd/system/multi-user.target.wants
 ln -sfn ../filmkorn-firstboot.service etc/systemd/system/multi-user.target.wants/filmkorn-firstboot.service
 ln -sfn lsyncd-local-hd.conf "$app/lsyncd.active.conf"
 
-# Late systemd messages on tty1 show through beside the camera preview.
-sed -Ei '1 {
-  s/[[:space:]]*$/ /
-  :remove_status
-  s/(^|[[:blank:]])systemd\.show_status(=[^[:blank:]]*)?[[:blank:]]/\1/
-  t remove_status
-  s/$/systemd.show_status=false/
-}' "$boot/cmdline.txt"
+# Use the same boot settings as an OTA upgrade. Keep diagnostics off stdout.
+python3 -B /usr/local/bin/boot_settings.py --image
 
 # Fresh filesystems exclude deleted files, the old journal and unused sectors.
 truncate -s "$((boot_size * 512))" /boot.fat

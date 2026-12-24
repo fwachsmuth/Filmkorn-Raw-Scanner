@@ -140,7 +140,9 @@ info "Copying files from $HOST..."
     exit 1
   }
   printf '%s %s\n' "$revision" "$digest" > "$metadata"
-  docker run --rm -i --entrypoint bash filmkorn-imager /usr/local/bin/assemble.sh "$digest" > "$partial"
+  docker run --rm -i --entrypoint bash \
+    -v "$REPO_DIR/raspi/ota-updating/boot_settings.py:/usr/local/bin/boot_settings.py:ro" \
+    filmkorn-imager /usr/local/bin/assemble.sh "$digest" > "$partial"
 }
 read -r revision digest < "$metadata"
 info "Scanner checkout $revision, host builder $(git -C "$REPO_DIR" rev-parse HEAD || echo unknown)"

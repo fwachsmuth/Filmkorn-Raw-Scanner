@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -40,6 +41,12 @@ class Upgrade(unittest.TestCase):
         (self.origin / "raspi/systemd" / ota.SCANNER).write_text("Type=notify\n")
         self.before = self.commit("previous")
         self.git("clone", "-q", ".", str(self.repo), origin=True)
+        self.cmdline = root / "cmdline.txt"
+        self.original = b"console=tty1 root=PARTUUID=abc12345-02 rootwait\n"
+        self.cmdline.write_bytes(self.original)
+        self.backups = root / "backups"
+        (self.origin / ota.HOOKS).mkdir()
+        shutil.copy(Path(ota.__file__).with_name("boot_settings.py"), self.origin / ota.HOOKS)
         self.after = self.commit("target")
         self.git("tag", "-a", self.tag, "-m", "annotated", origin=True)
         self.service = root / "services/old.service"
@@ -56,7 +63,7 @@ class Upgrade(unittest.TestCase):
         self.health_reads = 0
         self.running = dict(ActiveState="active", Type="notify", NRestarts="0", InvocationID="new")
         stack.enter_context(patch.multiple(
-            ota, WORK=root / "recovery", git=self.git, run=self.run_command,
+            ota, WORK=root / "recovery", HOOKS=self.repo / ota.HOOKS, git=self.git, run=self.run_command,
             output=self.output, installed_files=lambda: [self.service, self.extra],
             verify_storage=self.storage, wifi_state=self.wifi.get))
         stack.enter_context(patch.object(ota.time, "sleep"))
@@ -95,9 +102,14 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(kwargs["pass_fds"], (9,))
             name = Path(args[0]).stem
             if name == "install_services":
+                self.assertEqual("--defer-boot" in args, (ota.HOOKS / "boot_settings.py").is_file())
                 self.service.write_text("after")
                 self.extra.touch()
             self.step(name)
+        elif command == "python3" and args[-1] == ota.HOOKS / "boot_settings.py":
+            self.step("boot display")
+            self.assertEqual(self.health_reads, 6)
+            runpy.run_path(str(args[-1]))["apply"](self.cmdline, self.backups)
         elif command == "python3":
             self.firmware = self.git("rev-parse", "HEAD")
             self.step("flash" if self.firmware == self.after else "restore firmware")
@@ -144,6 +156,8 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.services[ota.SCANNER], "active")
         self.assertEqual(self.wifi, dict(zip(ota.WIFI, ("enabled", "disabled"))))
         self.assertEqual(self.services[ota.WIFI[0]], "active")
+        self.assertEqual(self.cmdline.read_bytes(), self.original)
+        self.assertFalse(self.backups.exists())
         self.assertFalse(ota.WORK.exists())
 
     def test_version_label_falls_back_to_short_revision_only_without_a_tag(self):
@@ -185,10 +199,19 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(releases.list_tags(self.repo)[0], releases.Release(*release))
         self.assertEqual(self.git("rev-parse", "HEAD"), self.after)
         self.assertEqual(self.firmware, self.after)
+        self.assertEqual(self.cmdline.read_bytes(), self.original.rstrip() + b" systemd.show_status=false\n")
+        backup, = self.backups.iterdir()
+        self.assertEqual(backup.read_bytes(), self.original)
         self.assertEqual(self.service.read_text(), "after")
         self.assertEqual(self.health_reads, 6)
         self.assertEqual(set(self.wifi.values()), {"disabled"})
         self.assertFalse(ota.WORK.exists())
+
+    def test_update_to_a_release_without_boot_settings(self):
+        self.git("tag", "v1.2.9", self.before, origin=True)
+        ota.update("v1.2.9", self.before)
+        self.assertEqual(self.cmdline.read_bytes(), self.original)
+        self.assertNotIn("boot display", self.actions)
 
     def test_moved_deleted_dirty_and_pending_refused_before_stop(self):
         self.git("tag", "-f", self.tag, self.before, origin=True)
