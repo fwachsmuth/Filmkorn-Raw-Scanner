@@ -176,7 +176,7 @@ class Capture(unittest.TestCase):
             scanner._enter_pairing_mode()
             self.assertEqual(screen.call_args.args[:2], ("Super 8", "ABCDEF"))
             self.assertRegex(screen.call_args.args[2], "^[0-9]{6}$")
-            private.assert_called_once_with(screen.return_value)
+            private.assert_called_once_with(screen.return_value, None)
 
     def test_pairing_restart_draws_only_for_active_mac_setup(self):
         layout = struct.pack("=21I", 800, 480, 800, 480, 0, 0, 16, 0,
@@ -2346,6 +2346,55 @@ class Capture(unittest.TestCase):
                 results.append((meter, self.controls.copy(), path.read_bytes()))
         np.testing.assert_array_equal(results[0][0], results[1][0])
         self.assertEqual(results[0][1:], results[1][1:])
+
+    def test_wide_status_and_menu_keep_the_mirror_at_camera_size(self):
+        output = scanner.state.wide_output = MagicMock()
+        with patch.multiple(scanner, overlay_cache={}, menu_mode=False, pairing_mode=False,
+                            wifi_mode=False, remote_panel=None, overlay_supported=True,
+                            last_shutter_value=8000, power_warning_active=False, usb3_warning_active=False):
+            real_screen("ready-to-scan")
+            panel = output.show_panel.call_args.args[0]
+            self.assertEqual(panel.shape, (480, 800, 4))
+            self.assertTrue(panel[478, 445, :3].any())
+            self.assertTrue(scanner.display.overlay[478, 365, :3].any())
+            self.assertFalse(scanner.display.overlay[478, 445, :3].any())
+            scanner.state.notice_text = "Firmware v1.4 available"
+            scanner._render_scan_overlay()
+            self.assertTrue(output.show_panel.call_args.args[0][293:325, :, :3].any())
+            self.assertFalse(panel[293:325, :, :3].any())
+            scanner.menu_mode = True
+            scanner._show_settings_page("menu", ["Scan destination", "Language"], 1)
+            self.assertEqual(scanner.display.overlay.shape, (480, 640, 4))
+            self.assertTrue((output.show_panel.call_args.args[0][125, 32, :3] == [213, 27, 42]).all())
+            self.camera.set_overlay.assert_not_called()
+            output.show_panel.side_effect = RuntimeError("HDMI overlay commit failed")
+            with self.assertLogs(level="ERROR"):
+                scanner._show_settings_page("menu", ["Scan destination", "Language"], 0)
+            self.assertIsNone(scanner.state.wide_output)
+            self.assertIs(self.camera.set_overlay.call_args.args[0], scanner.display.overlay)
+
+    def test_private_wide_retry_and_fallback_stay_local(self):
+        output = scanner.state.wide_output = MagicMock()
+        output.show_panel.side_effect = [RuntimeError("Overlays not supported"), None,
+                                         RuntimeError("HDMI overlay commit failed")]
+        with patch.multiple(scanner, overlay_cache={}, menu_mode=True, pairing_mode=False,
+                            wifi_mode=True, overlay_supported=True, overlay_retry_count=0):
+            scanner._show_private_page(scanner.wifi_setup_overlay, "Filmkorn 4F3A", "RW9KCTP73BFX", scanner._)
+            self.assertIsNotNone(scanner.state.overlay_retry)
+            with patch.object(scanner.time, "monotonic", return_value=float("inf")):
+                scanner._poll_overlay()
+            self.assertIsNone(scanner.state.overlay_retry)
+            self.assertEqual(output.show_panel.call_args.args[0].shape, (480, 800, 4))
+            self.camera.set_overlay.assert_not_called()
+            with self.assertLogs(level="ERROR"):
+                scanner._show_access_screen(["Wi-Fi", "Name"])
+            self.assertEqual(self.camera.set_overlay.call_args.args[0].shape, (480, 640, 4))
+            self.assertEqual(scanner.display.mode, scanner.monitor.WIFI_SCREEN)
+            self.assertIsNone(scanner.display.overlay)
+            self.assertIsNone(scanner.display.frame)
+            self.assertIsNone(scanner.pending_overlay)
+            self.assertIsNone(scanner.state.preview_panel)
+            self.assertEqual(scanner.overlay_cache, {})
 
     def test_wide_preview_moves_only_local_badges_and_histogram(self):
         output = scanner.state.wide_output = MagicMock()

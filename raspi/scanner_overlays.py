@@ -274,7 +274,10 @@ def status(message, translate, *, size, name="Filmkorn", hint=""):
         symbol = _asset("icons/" + icon)
         image.alpha_composite(symbol, ((layout.width - symbol.width) // 2, 122 if body else 162))
     y = (215 if body else 252) if icon else (126 if body else 168)
-    paragraph(draw, title, (layout.margin, y, layout.content, 94 if body else 146),
+    height = 94 if body else 146
+    if layout.wide and message == "insert-film":
+        y, height = 226, 94
+    paragraph(draw, title, (layout.margin, y, layout.content, height),
               41, color=WHITE, bold=True, center=True)
     if body:
         paragraph(draw, body, (layout.margin + 8, y + 94, layout.content - 16, 406 - y - 94), center=True)
@@ -302,7 +305,8 @@ def pairing(label, identifier, code, translate, *, size):
     x = (layout.width - width - 14 - font(22).getlength(suffix)) / 2
     draw.text((x, 154), label, font=face, fill=WHITE, anchor="lm")
     line(draw, x + width + 14, 154, suffix, 134, 22, color=GRAY)
-    line(draw, layout.center, 245, code[:3] + " " + code[3:], layout.content, 106, bold=True, anchor="mm")
+    line(draw, layout.center, 235 if layout.wide else 245, code[:3] + " " + code[3:],
+         layout.content, 106, bold=True, anchor="mm")
     paragraph(draw, translate("pairing.code-hint"), (layout.margin, 308, layout.content, 70), center=True)
     _draw_ethernet(draw, layout.right - 128, 444)
     line(draw, layout.right, 452, "Ethernet", 96, 19, color=GRAY, anchor="rm")
@@ -517,12 +521,13 @@ def scan(base_overlay, *, size, fps, resolution, shutter, locked, flat, version,
 class Panel:
     """Local HDMI canvas. The middle 640 pixels share the camera coordinates."""
 
-    def __init__(self):
-        self.pixels = np.zeros((480, 800, 4), dtype=np.uint8)
+    def __init__(self, pixels=None):
+        self.pixels = pixels if pixels is not None else np.zeros((480, 800, 4), dtype=np.uint8)
         self.left = self.pixels[:, :80]
         self.center = self.pixels[:, 80:720]
         self.right = self.pixels[:, 720:]
-        self.left[:, :, 3] = self.right[:, :, 3] = 255
+        if pixels is None:
+            self.left[:, :, 3] = self.right[:, :, 3] = 255
 
 
 class PreviewPanel(Panel):

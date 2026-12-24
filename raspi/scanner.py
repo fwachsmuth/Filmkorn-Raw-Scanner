@@ -708,6 +708,23 @@ def _(key: str, **kwargs) -> str:
     return text.format(**kwargs) if kwargs else text
 
 
+def _render_page(render, *args, cache_key=None, **kwargs):
+    """Pair the monitor and fallback pixels with an optional native HDMI page."""
+    def draw(size):
+        if cache_key is None:
+            return render(*args, size=size, **kwargs)
+        key = (cache_key, size) if size == overlays.PANEL_SIZE else cache_key
+        if key not in overlay_cache:
+            overlay_cache[key] = render(*args, size=size, **kwargs)
+        return overlay_cache[key]
+
+    if preview_size is None:
+        return None
+    overlay = draw(preview_size)
+    panel = overlays.Panel(draw(overlays.PANEL_SIZE)) if state.wide_output else None
+    return overlay, panel
+
+
 def show_screen(message):
     global current_screen, pending_overlay, last_status_screen, idle_since
     if no_camera:
@@ -727,15 +744,6 @@ def show_screen(message):
                                                "ready-to-scan-net", "no-drive-connected"}:
         last_status_screen = message
         message = "waiting-for-files-to-sync"
-    overlay = overlay_cache.get(message)
-
-    if overlay is None:
-        hint = _("settings.hold") if message in ("insert-film", "ready-to-scan", "ready-to-scan-local",
-                                                "ready-to-scan-net", "no-usb3-drive") else ""
-        overlay = overlays.status(message, _, size=preview_size, name=display.name, hint=hint)
-        if overlay is not None:
-            overlay_cache[message] = overlay
-
     if current_screen != message:
         state.notice_text = ""
     current_screen = message
@@ -745,34 +753,27 @@ def show_screen(message):
         idle_since = None
     if message in STATUS_SCREENS and message != "waiting-for-files-to-sync":
         last_status_screen = message
-    # Keep base overlay as fallback for screens where _render_scan_overlay() exits early.
-    # Don't apply the base first — let _render_scan_overlay() produce the complete overlay
-    # (including shutter badge) as the first thing the camera sees.
-    pending_overlay = overlay
+    # Keep the plain page for "Writing files". Present all other pages with their badges in one pass.
+    hint = _("settings.hold") if message in ("insert-film", "ready-to-scan", "ready-to-scan-local",
+                                            "ready-to-scan-net", "no-usb3-drive") else ""
+    pending_overlay = _render_page(overlays.status, message, _, name=display.name, hint=hint, cache_key=message)
     _render_scan_overlay()
-    # _render_scan_overlay() may return early for some screens (e.g. waiting-for-files-to-sync
-    # when not scanning), leaving pending_overlay as the base screen. Apply it now in that case.
     _apply_overlay_if_ready()
 
 
 def show_update_screen(lines, footer_left=None, footer_right=None, button_labels=None):
     global current_screen, pending_overlay, idle_since, overlay_ready
     overlay_key = "update:" + "|".join(lines) + f"|{footer_left}|{footer_right}|{button_labels}"
-    overlay = None if pairing_mode else overlay_cache.get(overlay_key)
-    if overlay is None:
-        overlay = overlays.update(lines, size=preview_size, footer_left=footer_left,
-                                  footer_right=footer_right, button_labels=button_labels)
-        if not pairing_mode:
-            overlay_cache[overlay_key] = overlay
     current_screen = "update"
     idle_since = None
-    pending_overlay = overlay
     if not preview_started:
         logging.info("Update screen: starting preview for overlay")
         try:
             camera_start()
         except Exception as exc:
             logging.error("Update screen: failed to start preview: %s", exc)
+    pending_overlay = _render_page(overlays.update, lines, footer_left=footer_left, footer_right=footer_right,
+                                   button_labels=button_labels, cache_key=None if pairing_mode or wifi_mode else overlay_key)
     overlay_ready = True
     _apply_overlay_if_ready()
 
@@ -997,8 +998,6 @@ def _save_awb_setting(idx: int) -> bool:
 
 def _show_settings_page(page, labels, selected, *, title=None, note="", start_preview=True, **layout):
     global current_screen, pending_overlay, overlay_ready
-    pending_overlay = overlays.menu(title or _(f"{page}.title"), labels, size=preview_size,
-                                    button_labels=_menu_buttons(), selected=selected, note=note, **layout)
     current_screen = page
     if start_preview and not preview_started:
         try:
@@ -1006,7 +1005,13 @@ def _show_settings_page(page, labels, selected, *, title=None, note="", start_pr
         except Exception as exc:
             logging.error("Failed to start preview for %s: %s", page, exc)
     overlay_ready = True
-    _apply_overlay_if_ready()
+    pixels = _render_page(overlays.menu, title or _(f"{page}.title"), labels,
+                          button_labels=_menu_buttons(), selected=selected, note=note, **layout)
+    if layout.get("private") and pixels:
+        _set_private_overlay(*pixels)
+    else:
+        pending_overlay = pixels
+        _apply_overlay_if_ready()
 
 
 @dataclass
@@ -1191,14 +1196,13 @@ def _show_target_validation_error():
             lines.append(_("target.error.write-hint"))
 
     button_labels = {2: _("btn.back")}
-    overlay = overlays.update(lines, size=preview_size, button_labels=button_labels)
     current_screen = "target_validation_error"
-    pending_overlay = overlay
     if not preview_started:
         try:
             camera_start()
         except Exception as exc:
             logging.error("Target validation error: failed to start preview: %s", exc)
+    pending_overlay = _render_page(overlays.update, lines, button_labels=button_labels)
     overlay_ready = True
     _apply_overlay_if_ready()
 
@@ -1411,7 +1415,7 @@ def _poll_wifi(now):
         if wifi_pending_setup and select.select([process.stdout], [], [], 0)[0]:
             settings, wifi_pending_setup = wifi_pending_setup, None
             if process.stdout.readline() == "READY\n" and wifi_mode and not process.stdin.closed:
-                _set_private_overlay(wifi_setup_overlay(settings["name"], settings["password"], _))
+                _show_private_page(wifi_setup_overlay, settings["name"], settings["password"], _)
         return
     wifi_pending_setup = None
     wifi_portal_process = None
@@ -1436,8 +1440,7 @@ def _show_access_screen(lines):
     global current_screen, pending_overlay
     pending_overlay = None
     current_screen = "pairing" if pairing_mode else "wifi-portal"
-    overlay = overlays.update(lines, size=preview_size, button_labels={2: _("btn.back")}, private=True)
-    _set_private_overlay(overlay)
+    _show_private_page(overlays.update, lines, button_labels={2: _("btn.back")}, private=True)
 
 
 def _enable_pairing_password(code, session):
@@ -1598,7 +1601,7 @@ def _enter_pairing_mode():
         _show_access_screen([_("pairing.failed"), _("pairing.ssh-error")])
         return
     current_screen = "pairing"
-    _set_private_overlay(overlays.pairing(label, unit[-6:].upper(), code, _, size=preview_size))
+    _show_private_page(overlays.pairing, label, unit[-6:].upper(), code, _)
 
 
 def _export_logs() -> str:
@@ -1893,11 +1896,17 @@ def _remote_menu(command):
         remote_panel.confirm()
     else:
         remote_panel.move(1 if command == Command.REMOTE_NEXT else -1)
-    # Keep private pixels out of pending_overlay, the HTTP mirror and its cache.
-    _set_private_overlay(remote_panel.render(_))
+    _show_private_page(remote_panel.render, _)
 
 
-def _set_private_overlay(overlay):
+def _show_private_page(render, *args, **kwargs):
+    # Keep both sizes out of pending_overlay, the HTTP mirror and the public caches.
+    pixels = _render_page(render, *args, **kwargs)
+    if pixels:
+        _set_private_overlay(*pixels)
+
+
+def _set_private_overlay(overlay, panel=None):
     global pending_overlay
     pending_overlay = None
     display.controls.suspend()
@@ -1907,14 +1916,14 @@ def _set_private_overlay(overlay):
         display.screen(mode=monitor.WIFI_SCREEN)
     else:
         display.screen(mode=monitor.PRIVATE_SCREEN)
-    _apply_hdmi(overlay)
+    _apply_hdmi(overlay, panel)
 
 
 def _set_overlay(overlay, panel=None):
     if remote_panel is not None:
         return
     if pairing_mode or wifi_mode:
-        _set_private_overlay(overlay)
+        _set_private_overlay(overlay, panel)
         return
     if state.transfer.draining and preview_size:
         label = str(state.transfer.pending_count or "…")
@@ -1926,9 +1935,12 @@ def _set_overlay(overlay, panel=None):
             pass
         overlay = overlays.transfer(overlay, label, size=preview_size, usb=storage_location == 1,
                                      on_page=bool(current_screen))
-        if panel is not None:
+        if panel is not None and current_screen:
+            panel = overlays.Panel(overlays.transfer(panel.pixels, label, size=overlays.PANEL_SIZE,
+                                                      usb=storage_location == 1, on_page=True))
+        elif panel is not None:
             panel.center[:] = overlays.transfer(panel.center, label, size=preview_size,
-                                                usb=storage_location == 1, on_page=bool(current_screen))
+                                                usb=storage_location == 1)
     display.controls.local_only = (
         current_screen in ("update", "update_confirm", "unpair_confirm", "calibrate") or
         (current_screen == GROUP_PAGES[state.menu_group] and MENU_ITEMS[menu_selected] in LOCAL_ACTIONS)
@@ -1973,7 +1985,8 @@ def _apply_hdmi(overlay, panel=None):
     if overlay_ready and preview_started and overlay_supported:
         try:
             if panel is not None and state.wide_output and _show_panel(panel):
-                state.preview_panel = panel
+                if isinstance(panel, overlays.PreviewPanel):
+                    state.preview_panel = panel
             else:
                 camera.set_overlay(overlay)
         except RuntimeError as exc:
@@ -2016,8 +2029,8 @@ def _apply_overlay_if_ready():
         return
     if pending_overlay is None or shutting_down or sleep_mode or no_camera:
         return
-    overlay, pending_overlay = pending_overlay, None
-    _set_overlay(overlay)
+    pixels, pending_overlay = pending_overlay, None
+    _set_overlay(*pixels)
 
 
 def clear_overlay():
@@ -2073,9 +2086,8 @@ def _show_ethernet_warning():
         _("ethernet.line6"),
     ]
     button_labels = {2: _("btn.back")}
-    overlay = overlays.update(lines, size=preview_size, button_labels=button_labels)
     current_screen = "ethernet-warning"
-    pending_overlay = overlay
+    pending_overlay = _render_page(overlays.update, lines, button_labels=button_labels)
     overlay_ready = True
     _apply_overlay_if_ready()
 
@@ -2100,9 +2112,7 @@ def _render_scan_overlay():
     shutter = None
     if show_shutter and last_shutter_value is not None:
         shutter = _format_shutter_speed(last_shutter_value)
-    pending_overlay = overlays.scan(
-        overlay_cache.get(current_screen) if current_screen else None,
-        size=preview_size,
+    badges = dict(
         fps=last_fps_label if state.scanning else None,
         resolution=last_resolution_label if show_resolution else None,
         shutter=shutter,
@@ -2113,6 +2123,14 @@ def _render_scan_overlay():
         notice=state.notice_text if current_screen in NOTICE_SCREENS and not state.transfer.draining else "",
         usb=storage_location == 1 if is_status else None,
     )
+    base = overlay_cache.get(current_screen) if current_screen else None
+    overlay = overlays.scan(base, size=preview_size, **badges)
+    panel = None
+    if state.wide_output and current_screen and not state.scanning:
+        wide = overlay_cache.get((current_screen, overlays.PANEL_SIZE))
+        if wide is not None:
+            panel = overlays.Panel(overlays.scan(wide, size=overlays.PANEL_SIZE, **badges))
+    pending_overlay = overlay, panel
     _apply_overlay_if_ready()
 
 
@@ -2502,7 +2520,7 @@ def _reconfigure_camera(raw_size, *, temporary=False):
     overlay_ready = True
     overlay_supported = True
     if overlay_snapshot is not None:
-        _set_overlay(overlay_snapshot)
+        _set_overlay(*overlay_snapshot)
     if current_screen:
         show_screen(current_screen)
     elif preview_zoom > 1:

@@ -169,17 +169,25 @@ class Buttons(ControllerFixture):
 
     def test_main_menu_fits_each_language_without_scrolling(self):
         self.patch(pi, _translations={}, current_locale="en", _backup_incomplete=False)
+        output = pi.state.wide_output = MagicMock()
         for language, _ in pi.LOCALE_OPTIONS:
             with self.subTest(language=language):
                 pi._load_locale(language)
                 self.settings()
                 first = pi.display.overlay
+                first_wide = output.show_panel.call_args.args[0]
                 self.assertEqual(len(pi.MENU_ITEMS), 7)
                 for row, y in enumerate((100, 144, 188, 246, 290, 348, 392)):
                     if row:
                         self.press("down")
                     self.main(row)
                     frame = pi.display.overlay
+                    wide = output.show_panel.call_args.args[0]
+                    self.assertEqual(frame.shape, (480, 640, 4))
+                    self.assertEqual(wide.shape, (480, 800, 4))
+                    self.assertEqual(tuple(wide[y, 34, :3]), (213, 27, 42))
+                    self.assertTrue(first_wide[y-14:y+14, 48:320, 0].max() > 200)
+                    np.testing.assert_array_equal(first_wide[426:], wide[426:])
                     self.assertEqual(tuple(frame[y, 26, :3]), (213, 27, 42))
                     self.assertTrue(first[y-14:y+14, 40:300, 0].max() > 200)
                     np.testing.assert_array_equal(first[426:], frame[426:])

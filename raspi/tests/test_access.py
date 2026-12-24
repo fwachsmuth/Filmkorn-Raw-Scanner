@@ -119,7 +119,8 @@ class Access(unittest.TestCase):
             verify.assert_called_once_with(endpoint, "pin", SECRET)
 
     def test_main_loop_owns_expiry_and_back(self):
-        with patch.multiple(scanner, pairing_mode=False, pairing_session=None, pairing_deadline=None,
+        with patch.multiple(scanner, create=True, state=scanner.State(),
+                            pairing_mode=False, pairing_session=None, pairing_deadline=None,
                             menu_mode=True, _show_menu_screen=Mock(), _show_access_screen=Mock()), \
                 patch.object(scanner.scanner_identity, "scanner_id", return_value=A[:16]), \
                 patch.object(scanner.manage, "display_name", return_value="Super 8"), \

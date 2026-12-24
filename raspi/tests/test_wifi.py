@@ -301,7 +301,8 @@ class Onboarding(unittest.TestCase):
             process.stdin = StringIO()
             process.stdout = StringIO(json.dumps(SSID))
             process.poll.return_value = None
-        with patch.multiple(scanner, wifi_mode=True, wifi_selected=0, menu_mode=True, pairing_mode=False,
+        with patch.multiple(scanner, create=True, state=scanner.State(),
+                            wifi_mode=True, wifi_selected=0, menu_mode=True, pairing_mode=False,
                             wifi_portal_process=None, wifi_pending_setup=None, wifi_result_until=None, wifi_result_success=False,
                             _show_menu_screen=Mock(), _save_wifi_network=Mock(), _set_private_overlay=Mock(),
                             display=Mock(), overlay_cache={}, pending_overlay=None, current_screen="wifi"), \
@@ -321,8 +322,8 @@ class Onboarding(unittest.TestCase):
             qr.assert_not_called()
             first.stdout = StringIO("READY\n")
             scanner._poll_access(9)
-            qr.assert_called_once_with(setup["name"], setup["password"], scanner._)
-            scanner._set_private_overlay.assert_called_with(qr.return_value)
+            qr.assert_called_once_with(setup["name"], setup["password"], scanner._, size=scanner.preview_size)
+            scanner._set_private_overlay.assert_called_with(qr.return_value, None)
             self.assertIsNone(scanner.wifi_pending_setup)
             self.assertIsNone(scanner.pending_overlay)
             self.assertEqual(scanner.overlay_cache, {})
