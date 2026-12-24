@@ -116,13 +116,14 @@ SCREEN_DEFINITIONS = {
 }
 
 ASSETS = os.path.join(os.path.dirname(__file__), "controller-screens")
-BLACK = "#0c0c0d"
+BLACK = "#000000"
 RED = "#d51b2a"
 WHITE = "#f5f5f5"
 GRAY = "#bcbcbf"
 RULE = "#39393b"
 FOCUS = "#2b2b2e"
-MARGIN = 24
+CAMERA_SIZE = (640, 480)
+PANEL_SIZE = (800, 480)
 HEADER = 70
 FOOTER = 426
 ROW = 44
@@ -191,24 +192,37 @@ def _asset(name):
     return image
 
 
-def _button_x(slot):
-    return 320 + (slot - 3.5) * 90
+class Layout:
+    """Keep the physical keys at the same pitch on both HDMI layouts."""
+
+    def __init__(self, size):
+        self.wide = size == PANEL_SIZE
+        self.size = PANEL_SIZE if self.wide else CAMERA_SIZE
+        self.width = self.size[0]
+        self.center = self.width // 2
+        self.margin = 32 if self.wide else 24
+        self.right = self.width - self.margin
+        self.content = self.right - self.margin
+        self.logo = self.right - 158
+
+    def button_x(self, slot):
+        return self.center + (slot - 3.5) * 90
 
 
-def page(title, buttons=None, *, private=False, title_right=438):
-    """Use the same 640 × 480 grid on HDMI and in the browser mirror."""
-    image = Image.new("RGBA", (640, 480), BLACK)
+def page(layout, title, buttons=None, *, private=False, version_space=False):
+    image = Image.new("RGBA", layout.size, BLACK)
     draw = ImageDraw.Draw(image)
     for y in (HEADER, FOOTER):
-        draw.line((MARGIN, y, 640 - MARGIN, y), fill=RULE)
-    image.alpha_composite(_asset("logo.png"), (458, 16))
-    x = MARGIN
+        draw.line((layout.margin, y, layout.right, y), fill=RULE)
+    image.alpha_composite(_asset("logo.png"), (layout.logo, 16))
+    x = layout.margin
     if private:
         _draw_padlock(draw, x, 26)
         x += 26
+    title_right = layout.logo - (154 if version_space else 20)
     line(draw, x, 35, title, title_right - x, 30, bold=True)
     for slot, label in (buttons or {}).items():
-        line(draw, _button_x(slot), 452, label, 87, 20, anchor="mm")
+        line(draw, layout.button_x(slot), 452, label, 87, 20, anchor="mm")
     return image, draw
 
 
@@ -253,19 +267,21 @@ def status(message, translate, *, size, name="Filmkorn", hint=""):
     screen = SCREEN_DEFINITIONS.get(message, {})
     title = translate(screen["title_key"]) if screen else message.replace("-", " ").title()
     body = translate(screen["description_key"]) if "description_key" in screen else ""
-    image, draw = page(name, title_right=304)
+    layout = Layout(size)
+    image, draw = page(layout, name, version_space=True)
     icon = screen.get("icon_name")
     if icon:
         symbol = _asset("icons/" + icon)
-        image.alpha_composite(symbol, ((640 - symbol.width) // 2, (122 if body else 162)))
+        image.alpha_composite(symbol, ((layout.width - symbol.width) // 2, 122 if body else 162))
     y = (215 if body else 252) if icon else (126 if body else 168)
-    paragraph(draw, title, (24, y, 592, 94 if body else 146), 41, color=WHITE, bold=True, center=True)
+    paragraph(draw, title, (layout.margin, y, layout.content, 94 if body else 146),
+              41, color=WHITE, bold=True, center=True)
     if body:
-        paragraph(draw, body, (32, y + 94, 576, 406 - y - 94), center=True)
+        paragraph(draw, body, (layout.margin + 8, y + 94, layout.content - 16, 406 - y - 94), center=True)
     if hint:
-        stop = _button_x(4)
+        stop = layout.button_x(4)
         draw.line([(stop, 479), (stop, 456), (stop + 4, 452), (stop + 9, 452)], fill=GRAY, width=2)
-        line(draw, stop + 16, 452, hint, 616 - stop - 16, 19, color=GRAY)
+        line(draw, stop + 16, 452, hint, layout.right - stop - 16, 19, color=GRAY)
     return pixels(image, size)
 
 
@@ -278,32 +294,36 @@ def rgb565(rgba):
 
 def pairing(label, identifier, code, translate, *, size):
     """Keep the one-time code out of the public overlay and text caches."""
-    image, draw = page(translate("pairing.code-title"), {2: translate("btn.back")}, private=True)
-    label, face = fit(label, 410, 29, True)
+    layout = Layout(size)
+    image, draw = page(layout, translate("pairing.code-title"), {2: translate("btn.back")}, private=True)
+    label, face = fit(label, layout.content - 182, 29, True)
     width = face.getlength(label)
-    x = (640 - width - 122) / 2
+    suffix = "·  " + identifier
+    x = (layout.width - width - 14 - font(22).getlength(suffix)) / 2
     draw.text((x, 154), label, font=face, fill=WHITE, anchor="lm")
-    line(draw, x + width + 14, 154, "·  " + identifier, 134, 22, color=GRAY)
-    line(draw, 320, 245, code[:3] + " " + code[3:], 592, 106, bold=True, anchor="mm")
-    paragraph(draw, translate("pairing.code-hint"), (24, 308, 592, 70), center=True)
-    _draw_ethernet(draw, 488, 444)
-    line(draw, 522, 452, "Ethernet", 96, 19, color=GRAY)
+    line(draw, x + width + 14, 154, suffix, 134, 22, color=GRAY)
+    line(draw, layout.center, 245, code[:3] + " " + code[3:], layout.content, 106, bold=True, anchor="mm")
+    paragraph(draw, translate("pairing.code-hint"), (layout.margin, 308, layout.content, 70), center=True)
+    _draw_ethernet(draw, layout.right - 128, 444)
+    line(draw, layout.right, 452, "Ethernet", 96, 19, color=GRAY, anchor="rm")
     return pixels(image, size)
 
 
 def update(lines, *, size, footer_left=None, footer_right=None, button_labels=None, private=False):
     if size is None:
         return None
+    layout = Layout(size)
+    box = (layout.margin + 6, 95, layout.content - 12, 306)
     if any(lines[1:]):
-        image, draw = page(lines[0], button_labels, private=private)
-        paragraph(draw, " ".join(lines[1:]), (30, 95, 580, 306), 26, center=True)
+        image, draw = page(layout, lines[0], button_labels, private=private)
+        paragraph(draw, " ".join(lines[1:]), box, 26, center=True)
     else:
-        image, draw = page("Filmkorn", button_labels, private=private)
-        paragraph(draw, lines[0], (30, 95, 580, 306), 38, center=True, color=WHITE, bold=True)
+        image, draw = page(layout, "Filmkorn", button_labels, private=private)
+        paragraph(draw, lines[0], box, 38, center=True, color=WHITE, bold=True)
     if footer_left:
-        line(draw, 24, 452, footer_left, 282, 20)
+        line(draw, layout.margin, 452, footer_left, layout.content // 2 - 14, 20)
     if footer_right:
-        line(draw, 616, 452, footer_right, 282, 20, anchor="rm")
+        line(draw, layout.right, 452, footer_right, layout.content // 2 - 14, 20, anchor="rm")
     return pixels(image, size)
 
 
@@ -322,10 +342,12 @@ class Highlights(NamedTuple):
     items: tuple[str, ...]
 
 
-def _draw_highlights(draw, highlights, top):
+def _draw_highlights(draw, highlights, top, layout):
+    left = layout.margin + 16
+    width = layout.content - 32
     blocks = []
     for item in highlights.items:
-        lines = wrap(item, font(19), 536)
+        lines = wrap(item, font(19), width - 24)
         if len(lines) > 2:
             lines = [lines[0], lines[1] + "…"]
         blocks.append(lines)
@@ -333,12 +355,12 @@ def _draw_highlights(draw, highlights, top):
     # Keep continuation lines aligned with the text, clear of the bullet.
     height = 32 + 22 * sum(map(len, blocks)) + 6 * (len(blocks) - 1)
     y = top + (FOOTER - top - height) // 2 + 11
-    line(draw, 40, y, highlights.title, 560, 21, bold=True)
+    line(draw, left, y, highlights.title, width, 21, bold=True)
     y += 32
     for lines in blocks:
-        draw.ellipse((43, y - 3, 49, y + 3), fill=GRAY)
+        draw.ellipse((left + 3, y - 3, left + 9, y + 3), fill=GRAY)
         for text in lines:
-            line(draw, 64, y, text, 536, 19, color=GRAY)
+            line(draw, left + 24, y, text, width - 24, 19, color=GRAY)
             y += 22
         y += 6
 
@@ -347,7 +369,9 @@ def menu(title, labels, *, size, button_labels, selected, values=None, note="", 
          groups=(), branches=False, private=False, warning=None, highlights=None):
     if size is None:
         return None
-    image, draw = page(title, button_labels, private=private)
+    layout = Layout(size)
+    image, draw = page(layout, title, button_labels, private=private)
+    left, end = layout.margin, layout.right
     # Keep the rows in place when the cursor moves off the announced version.
     reserved = 184 if highlights else 88 if note else 0
     available = FOOTER - HEADER - 16 - reserved - 14 * len(groups)
@@ -360,28 +384,29 @@ def menu(title, labels, *, size, button_labels, selected, values=None, note="", 
     y = HEADER + 8
     for i in range(first, min(first + visible, len(labels))):
         if i in groups:
-            draw.line((24, y + 7, 616, y + 7), fill=RULE)
+            draw.line((left, y + 7, end, y + 7), fill=RULE)
             y += 14
         focused = selected == i
         if focused:
-            draw.rectangle((24, y, 615, y + height - 1), fill=FOCUS)
-            draw.rectangle((24, y, 29, y + height - 1), fill=RED)
+            draw.rectangle((left, y, end - 1, y + height - 1), fill=FOCUS)
+            draw.rectangle((left, y, left + 5, y + height - 1), fill=RED)
         mid = y + height // 2
-        x, right = 40, 600
+        x, right = left + 16, end - 16
         if i == warning:
             image.alpha_composite(_asset("icons/warning.png").resize((24, 24)), (x, mid - 12))
             x += 34
         if i == checked:
-            draw.line([(580, mid), (586, mid + 6), (598, mid - 7)], fill=WHITE, width=3)
+            draw.line([(right - 20, mid), (right - 14, mid + 6), (right - 2, mid - 7)], fill=WHITE, width=3)
             right -= 34
         elif branches:
-            draw.line([(592, mid - 6), (598, mid), (592, mid + 6)], fill=WHITE if focused else GRAY, width=2)
+            draw.line([(right - 8, mid - 6), (right - 2, mid), (right - 8, mid + 6)],
+                      fill=WHITE if focused else GRAY, width=2)
             right -= 24
         if values and values[i]:
-            value, face = fit(values[i], 255, 20)
+            value, face = fit(values[i], 304 if layout.wide else 255, 21 if layout.wide else 20)
             draw.text((right, mid), value, font=face, anchor="rm", fill=WHITE if focused else GRAY)
             right -= round(face.getlength(value)) + 15
-        points = min(23, height - 6)
+        points = min(24 if layout.wide else 23, height - 6)
         if private:
             line(draw, x, mid, labels[i], right - x, points, bold=focused)
         else:
@@ -391,13 +416,14 @@ def menu(title, labels, *, size, button_labels, selected, values=None, note="", 
     if len(labels) > visible:
         length = FOOTER - HEADER - 16 - reserved
         start = HEADER + 8
-        draw.line((626, start, 626, start + length), width=3, fill=RULE)
-        draw.line((626, start + length * first // len(labels),
-                   626, start + length * (first + visible) // len(labels)), width=3, fill=GRAY)
+        bar = end + 10
+        draw.line((bar, start, bar, start + length), width=3, fill=RULE)
+        draw.line((bar, start + length * first // len(labels),
+                   bar, start + length * (first + visible) // len(labels)), width=3, fill=GRAY)
     if highlights and selected == highlights.row:
-        _draw_highlights(draw, highlights, y)
+        _draw_highlights(draw, highlights, y, layout)
     elif note:
-        paragraph(draw, note, (40, FOOTER - 89, 560, 84), 21)
+        paragraph(draw, note, (left + 16, FOOTER - 89, layout.content - 32, 84), 21)
     return pixels(image, size)
 
 
@@ -426,13 +452,14 @@ def transfer(overlay, label, *, size, usb, on_page=False):
     face = font(20)
     if on_page:
         # Keep the queue visible without covering the page title or the controls.
-        x = 458 if len(label) < 8 else 300
-        draw.rectangle((x, 0, 639, HEADER - 1), fill=BLACK)
+        layout = Layout(size)
+        x = layout.logo if len(label) < 8 else layout.logo - 158
+        draw.rectangle((x, 0, layout.width - 1, HEADER - 1), fill=BLACK)
         if usb:
             _draw_usb(draw, x + 12, 35)
         else:
             _draw_ethernet(draw, x, 26)
-        line(draw, x + 34, 35, label, 582 - x, 19)
+        line(draw, x + 34, 35, label, layout.right - 34 - x, 19)
         return np.asarray(image)
     left, top, right, bottom = draw.textbbox((0, 0), label, font=face)
     # Keep the icon still when the ellipsis changes to a single digit.
@@ -462,7 +489,8 @@ def scan(base_overlay, *, size, fps, resolution, shutter, locked, flat, version,
     if status_page:
         # Status pages reserve the bottom left for capture information.
         draw = ImageDraw.Draw(base_img)
-        x = 24
+        layout = Layout(size)
+        x = layout.margin
         if usb is not None:
             if usb:
                 _draw_usb(draw, x + 10, 452)
@@ -479,10 +507,10 @@ def scan(base_overlay, *, size, fps, resolution, shutter, locked, flat, version,
         if shutter and flat:
             line(draw, x, 452, "FFC ✓", 67, 17, color="#76eb90")
         if version:
-            line(draw, 438, 35, version, 126, 16, color=GRAY, anchor="rm")
+            line(draw, layout.logo - 20, 35, version, 126, 16, color=GRAY, anchor="rm")
         if notice:
             y = 388 if status_page == "insert-film" else 308
-            line(draw, 320, y, notice, 574, 22, color="#b0cfe4", anchor="mm")
+            line(draw, layout.center, y, notice, layout.content - 18, 22, color="#b0cfe4", anchor="mm")
     return np.array(base_img, dtype=np.uint8)
 
 

@@ -47,22 +47,25 @@ def _qr_code(text):
     return Image.fromarray(pixels).resize((side, side), Image.Resampling.NEAREST)
 
 
-def _setup_page(title, qr, buttons):
-    image, draw = ui.page(title, buttons, private=True)
+def _setup_page(title, qr, buttons, size):
+    layout = ui.Layout(size)
+    image, draw = ui.page(layout, title, buttons, private=True)
     # Keep whole QR modules and the four-module white border intact.
-    image.paste(qr, (175 - qr.width // 2, 233 - qr.height // 2))
-    return image, draw
+    cx, cy = (198, 248) if layout.wide else (175, 233)
+    image.paste(qr, (cx - qr.width // 2, cy - qr.height // 2))
+    x = 430 if layout.wide else 344
+    return image, draw, x, layout.right - x
 
 
-def wifi_setup_overlay(name, password, translate):
+def wifi_setup_overlay(name, password, translate, *, size=ui.CAMERA_SIZE):
     """Render the scanner hotspot and its manual fallback for HDMI only."""
     qr = _qr_code(f"WIFI:T:WPA;S:{name};P:{password};;")
-    image, draw = _setup_page(translate("wifi.title"), qr, {2: translate("btn.back")})
-    ui.line(draw, 344, 118, name, 272, 27, bold=True)
-    ui.line(draw, 344, 163, translate("wifi.portal-password"), 272, 19, color=ui.GRAY)
-    ui.line(draw, 344, 194, password, 272, 24, bold=True)
-    ui.paragraph(draw, translate("wifi.portal-hint"), (344, 219, 272, 130), 20)
-    ui.line(draw, 344, 375, "http://192.168.4.1", 272, 22, bold=True)
+    image, draw, x, width = _setup_page(translate("wifi.title"), qr, {2: translate("btn.back")}, size)
+    ui.line(draw, x, 118, name, width, 27, bold=True)
+    ui.line(draw, x, 163, translate("wifi.portal-password"), width, 19, color=ui.GRAY)
+    ui.line(draw, x, 194, password, width, 24, bold=True)
+    ui.paragraph(draw, translate("wifi.portal-hint"), (x, 219, width, 130), 20)
+    ui.line(draw, x, 375, "http://192.168.4.1", width, 22, bold=True)
     return np.array(image)
 
 
@@ -102,20 +105,20 @@ class RemotePanel:
                 logging.exception("Could not change remote access")
                 self.page = "error"
 
-    def render(self, translate):
+    def render(self, translate, *, size=ui.CAMERA_SIZE):
         title = translate("menu.item.remote")
         buttons = {2: translate("btn.back")}
         if self.page == "options":
             buttons.update({3: translate("btn.up"), 5: translate("btn.down"), 6: translate("btn.ok")})
             actions = [translate("remote." + key) for key in ("keep", "new", "off")]
-            return ui.menu(title, actions, selected=self.selection, size=(640, 480), private=True,
+            return ui.menu(title, actions, selected=self.selection, size=size, private=True,
                            note=translate("remote.revoke"), button_labels=buttons)
         if self.page == "code":
             buttons[6] = translate("remote.options")
-            image, draw = _setup_page(title, self.qr, buttons)
-            ui.line(draw, 344, 126, translate("remote.heading"), 272, 26, bold=True)
-            ui.paragraph(draw, translate("remote.scan"), (344, 156, 272, 175), 20)
-            ui.paragraph(draw, translate("remote.private"), (344, 342, 272, 62), 19, color=ui.WHITE)
+            image, draw, x, width = _setup_page(title, self.qr, buttons, size)
+            ui.line(draw, x, 126, translate("remote.heading"), width, 26, bold=True)
+            ui.paragraph(draw, translate("remote.scan"), (x, 156, width, 175), 20)
+            ui.paragraph(draw, translate("remote.private"), (x, 342, width, 62), 19, color=ui.WHITE)
             return np.array(image)
-        return ui.update([title, translate("remote." + self.page)], size=(640, 480),
+        return ui.update([title, translate("remote." + self.page)], size=size,
                          button_labels=buttons, private=True)
