@@ -1,4 +1,6 @@
 {
+  "transfer.one-waiting": "1 fichier en attente",
+  "transfer.waiting": "{count} fichiers en attente",
   "menu.item.transport": "Transport du film",
   "transport.summary": "Moteur et capteur",
   "transport.hint": "Retirez le film avant de calibrer le moteur.",

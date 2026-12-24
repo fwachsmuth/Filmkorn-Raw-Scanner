@@ -1,4 +1,6 @@
 {
+  "transfer.one-waiting": "1 file waiting",
+  "transfer.waiting": "{count} files waiting",
   "menu.item.transport": "Film transport",
   "transport.summary": "Motor & sensor",
   "transport.hint": "Remove the film before you calibrate the motor.",

@@ -450,7 +450,31 @@ def _draw_usb(draw, x, y):
     draw.ellipse((x - 3, y + 5, x + 3, y + 11), fill=ink)
 
 
-def transfer(overlay, label, *, size, usb, on_page=False):
+def transfer_page(message, translate, *, name, version, usb, count, filename):
+    """Keep the filename and pending count separate from the scanner identity."""
+    layout = Layout(PANEL_SIZE)
+    image, draw = page(layout, name, version_space=True)
+    if version:
+        line(draw, layout.logo - 20, 35, version, 126, 16, color=GRAY, anchor="rm")
+    screen = SCREEN_DEFINITIONS["storage-error" if filename else message]
+    symbol = _asset("icons/" + screen["icon_name"])
+    image.alpha_composite(symbol, ((layout.width - symbol.width) // 2, 112 if filename else 148))
+    line(draw, layout.center, 244 if filename else 282, translate(screen["title_key"]),
+         layout.content, 38, bold=True, anchor="mm")
+    if filename:
+        line(draw, layout.center, 302, filename, layout.content, 22, color=GRAY, anchor="mm")
+    if usb:
+        _draw_usb(draw, layout.margin + 12, 452)
+    else:
+        _draw_ethernet(draw, layout.margin, 443)
+    label = "…"
+    if count:
+        label = translate("transfer.one-waiting") if count == 1 else translate("transfer.waiting", count=count)
+    line(draw, layout.margin + 34, 452, label, layout.content - 34, 19, color=GRAY)
+    return np.asarray(image)
+
+
+def transfer(overlay, label, *, size, usb, on_page=False, warning=False):
     image = Image.fromarray(overlay.copy(), "RGBA") if overlay is not None else Image.new("RGBA", size)
     draw = ImageDraw.Draw(image)
     face = font(20)
@@ -463,7 +487,11 @@ def transfer(overlay, label, *, size, usb, on_page=False):
             _draw_usb(draw, x + 12, 35)
         else:
             _draw_ethernet(draw, x, 26)
-        line(draw, x + 34, 35, label, layout.right - 34 - x, 19)
+        right = layout.right
+        if warning:
+            image.alpha_composite(_asset("icons/warning.png").resize((24, 24)), (right - 24, 23))
+            right -= 32
+        line(draw, x + 34, 35, label, right - 34 - x, 19)
         return np.asarray(image)
     left, top, right, bottom = draw.textbbox((0, 0), label, font=face)
     # Keep the icon still when the ellipsis changes to a single digit.
@@ -530,19 +558,30 @@ class Panel:
             self.left[:, :, 3] = self.right[:, :, 3] = 255
 
 
+def _destination_icon(usb):
+    image = Image.new("RGBA", (80, 48), BLACK)
+    draw = ImageDraw.Draw(image)
+    if usb:
+        _draw_usb(draw, 40, 28)
+    else:
+        _draw_ethernet(draw, 28, 19)
+    return np.asarray(image)
+
+
+def _count_label(label):
+    image = Image.new("RGBA", (80, 32), BLACK)
+    if label:
+        line(ImageDraw.Draw(image), 40, 15, label, 76, 22, bold=True, anchor="mm")
+    return np.asarray(image)
+
+
 class ScanPanel(Panel):
     """Keep scan progress clear of the film and redraw each margin independently."""
 
     def __init__(self, *, usb):
         super().__init__()
         self.pending = None
-        image = Image.new("RGBA", (80, 48), BLACK)
-        draw = ImageDraw.Draw(image)
-        if usb:
-            _draw_usb(draw, 40, 28)
-        else:
-            _draw_ethernet(draw, 28, 19)
-        self.right[:48] = np.asarray(image)
+        self.right[:48] = _destination_icon(usb)
 
     def set_fps(self, label):
         image = Image.new("RGBA", (80, 80), BLACK)
@@ -555,10 +594,7 @@ class ScanPanel(Panel):
         if count == self.pending:
             return False
         self.pending = count
-        image = Image.new("RGBA", (80, 32), BLACK)
-        if count is not None:
-            line(ImageDraw.Draw(image), 40, 15, str(count), 76, 22, bold=True, anchor="mm")
-        self.right[48:80] = np.asarray(image)
+        self.right[48:80] = _count_label(str(count) if count is not None else "")
         return True
 
 
@@ -583,6 +619,10 @@ class PreviewPanel(Panel):
         if hint or empty_gate or not short:
             self.center[:] = preview("" if short else text, size=(640, 480), locked=False,
                                      hint=hint, flat=False, empty_gate=empty_gate)
+
+    def show_transfer(self, label, usb):
+        self.left[390:438] = _destination_icon(usb)
+        self.left[438:470] = _count_label(label)
 
     def update_histogram(self, plot):
         if plot is self.histogram:

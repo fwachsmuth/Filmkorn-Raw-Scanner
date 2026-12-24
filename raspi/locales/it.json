@@ -1,4 +1,6 @@
 {
+  "transfer.one-waiting": "1 file in attesa",
+  "transfer.waiting": "{count} file in attesa",
   "menu.item.transport": "Trasporto pellicola",
   "transport.summary": "Motore e sensore",
   "transport.hint": "Rimuovi la pellicola prima di calibrare il motore.",

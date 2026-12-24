@@ -1926,21 +1926,7 @@ def _set_overlay(overlay, panel=None):
         _set_private_overlay(overlay, panel)
         return
     if state.transfer.draining and preview_size:
-        label = str(state.transfer.pending_count or "…")
-        try:
-            pending = scan_transfer.ERROR.read_text().splitlines()
-            if pending:
-                label += f" · {Path(pending[0]).name} · " + _("screen.storage-error.title")
-        except OSError:
-            pass
-        overlay = overlays.transfer(overlay, label, size=preview_size, usb=storage_location == 1,
-                                     on_page=bool(current_screen))
-        if panel is not None and current_screen:
-            panel = overlays.Panel(overlays.transfer(panel.pixels, label, size=overlays.PANEL_SIZE,
-                                                      usb=storage_location == 1, on_page=True))
-        elif panel is not None:
-            panel.center[:] = overlays.transfer(panel.center, label, size=preview_size,
-                                                usb=storage_location == 1)
+        overlay, panel = _with_transfer_progress(overlay, panel)
     display.controls.local_only = (
         current_screen in ("update", "update_confirm", "unpair_confirm", "calibrate") or
         (current_screen == GROUP_PAGES[state.menu_group] and MENU_ITEMS[menu_selected] in LOCAL_ACTIONS)
@@ -1950,6 +1936,36 @@ def _set_overlay(overlay, panel=None):
     else:
         display.screen(overlay, "Scanning" if state.scanning else "Preview")
     _apply_hdmi(overlay, panel)
+
+
+def _with_transfer_progress(overlay, panel):
+    usb = storage_location == 1
+    count = state.transfer.pending_count
+    filename = ""
+    try:
+        pending = scan_transfer.ERROR.read_text().splitlines()
+        if pending:
+            filename = Path(pending[0]).name
+    except OSError:
+        pass
+    short = label = str(count or "…")
+    if filename:
+        label += f" · {filename} · " + _("screen.storage-error.title")
+    overlay = overlays.transfer(overlay, label, size=preview_size, usb=usb, on_page=bool(current_screen))
+    if panel is None:
+        return overlay, None
+    if current_screen in ("waiting-for-files-to-sync", "storage-error"):
+        page = overlays.transfer_page(current_screen, _, name=display.name, version=current_version_label,
+                                      usb=usb, count=count, filename=filename)
+        panel = overlays.Panel(page)
+    elif current_screen:
+        # Preserve a more urgent warning and keep Settings usable while files drain.
+        page = overlays.transfer(panel.pixels, short, size=overlays.PANEL_SIZE, usb=usb,
+                                 on_page=True, warning=bool(filename))
+        panel = overlays.Panel(page)
+    elif isinstance(panel, overlays.PreviewPanel):
+        panel.show_transfer(short, usb)
+    return overlay, panel
 
 
 def _preview_histogram():

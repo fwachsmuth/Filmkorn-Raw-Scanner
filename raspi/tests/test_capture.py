@@ -1333,6 +1333,41 @@ class Capture(unittest.TestCase):
         self.assertFalse(np.array_equal(*icons))
         self.assertFalse(overlay.any())
 
+    def test_wide_transfer_warning_does_not_replace_other_errors_or_change_cached_slides(self):
+        output = scanner.state.wide_output = MagicMock()
+        scanner.state.transfer.draining = True
+        scanner.state.transfer.pending_count = 12
+        error = self.path.parent / "error"
+        with patch.object(scanner.scan_transfer, "ERROR", error), \
+                patch.multiple(scanner, menu_mode=False, overlay_cache={}, current_version_label="v1.3.0",
+                               overlay_supported=True, storage_location=0, power_warning_active=False,
+                               usb3_warning_active=False), \
+                patch.object(scanner.overlays, "transfer_page", wraps=scanner.overlays.transfer_page) as page:
+            real_screen("waiting-for-files-to-sync")
+            waiting = output.show_panel.call_args.args[0]
+            self.assertFalse(waiting[305:320, :, :3].any())
+            error.write_text("Test roll/00003426.dng\nDetails for the log")
+            real_screen("waiting-for-files-to-sync")
+            stalled = output.show_panel.call_args.args[0]
+            self.assertEqual(page.call_args.kwargs["filename"], "00003426.dng")
+            self.assertEqual(page.call_args.kwargs["count"], 12)
+            self.assertTrue(stalled[305:320, :, :3].any())
+            self.assertTrue(stalled[430:, 32:230, :3].any())
+            self.assertEqual(scanner.display.overlay.shape, (480, 640, 4))
+            np.testing.assert_array_equal(stalled[:70], waiting[:70])
+            page.reset_mock()
+            real_screen("transport-error")
+            page.assert_not_called()
+            base = scanner.overlay_cache[("transport-error", scanner.overlays.PANEL_SIZE)]
+            np.testing.assert_array_equal(output.show_panel.call_args.args[0][70:], base[70:])
+            error.unlink()
+            real_screen("waiting-for-files-to-sync")
+            np.testing.assert_array_equal(output.show_panel.call_args.args[0], waiting)
+            scanner._show_preview_badge("1/125s")
+            panel = output.show_panel.call_args.args[0]
+            self.assertTrue(panel[390:, :80, :3].any())
+            self.assertFalse(panel[:, 80:720].any())
+
     def test_camera_error_keeps_pending_count_visible_until_sync_finishes(self):
         state = scanner.state
         frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
