@@ -377,13 +377,16 @@ class EEPROM(unittest.TestCase):
         names = ("EXPOSURE_LOCK_FILE", "AWB_FILE", "TARGET_FILE", "MCU_HEX_HASH_FILE",
                  "WIFI_NETWORKS_FILE", "MOTOR_CALIB_FILE", "FILMEND_FILE", "BOARD_REV_FILE", "LOCALE_FILE")
         prefs = {name: self.path.parent / name for name in names}
+        notice = self.path.parent / "update-notice.json"
+        notice.write_text("{}")
         for path in prefs.values():
             path.write_text("1")
         ssh = self.path.parent / ".ssh"
         marker = ssh / "filmkorn_reset"
         self.memory[:] = b"x" * len(self.memory)
         status = scanner.TransportStatus(0, scanner.MOTOR_CALIB_DEFAULT, 0, 1, 0, 0)
-        with patch.multiple(scanner, **prefs, PAIRING_FILES=[], _transport_write=MagicMock(),
+        with patch.object(scanner.update_notice, "CACHE", notice), \
+                patch.multiple(scanner, **prefs, PAIRING_FILES=[], _transport_write=MagicMock(),
                             _read_transport_status=MagicMock(side_effect=[None, status])), \
                 patch.object(scanner.scanner_identity, "scanner_id", return_value="1"*16), \
                 patch.multiple(scanner.manage, SSH=ssh, LOCK=self.path.parent / "lock",
@@ -404,6 +407,7 @@ class EEPROM(unittest.TestCase):
             self.assertTrue(marker.exists())
             scanner._reset_settings()
             self.assertFalse(marker.exists())
+            self.assertFalse(notice.exists())
             self.assertEqual(self.memory, bytes(len(self.memory)))
             self.assertFalse(any(path.exists() for path in prefs.values()))
 

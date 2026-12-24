@@ -178,6 +178,46 @@ class Upgrade(unittest.TestCase):
                              (releases.Release("1.4.0", self.before), *public))
         self.assertEqual(self.git("tag", "--list"), "")
 
+    def test_announcement_requires_two_tags_on_one_commit_and_reads_the_tag_object(self):
+        notices = scanner.update_notice
+        marker = "notify-" + self.tag
+        with patch.object(notices, "PUBLIC_URL", str(self.origin)), patch.object(notices, "urlopen") as get:
+            self.assertIsNone(notices.latest(self.repo, (1, 2, 0)))
+            self.git("tag", "-a", marker, self.before, "-m", "Wrong commit", origin=True)
+            self.assertIsNone(notices.latest(self.repo, (1, 2, 0)))
+            get.assert_not_called()
+            message = "en: Short notes\nde: Kurze Hinweise"
+            self.git("tag", "-fa", marker, self.tag + "^{commit}", "-m", message, origin=True)
+            sha = self.git("rev-parse", marker, origin=True)
+            annotation = self.git("tag", "-l", marker, "--format=%(contents)", origin=True)
+            get.return_value.__enter__.return_value.read.return_value = json.dumps(
+                dict(sha=sha, tag=marker, message=annotation)).encode()
+            result = notices.latest(self.repo, (1, 2, 0))
+            self.assertEqual(result.release, releases.Release(self.tag, self.after))
+            self.assertEqual(result.notes("de"), "Kurze Hinweise")
+            self.assertEqual(result.notes("it"), "Short notes")
+            get.assert_called_once_with(f"https://api.github.com/repos/{notices.REPOSITORY}/git/tags/{sha}",
+                                        timeout=5)
+            self.assertIsNone(notices.latest(self.repo, (1, 3, 0)))
+            self.assertEqual(releases.version_label(self.origin), self.tag)
+            self.assertEqual(releases.current_tag(self.origin), self.tag)
+            self.assertEqual(releases.list_tags(self.repo, remote=True), (result.release,))
+            self.assertEqual(self.git("tag", "--list"), "")
+            self.git("tag", "-d", marker, origin=True)
+            self.assertIsNone(notices.latest(self.repo, (1, 2, 0)))
+
+    def test_highest_announced_stable_version_wins_even_with_later_unannounced_tags(self):
+        notices = scanner.update_notice
+        for tag in ("v1.9.0", "v1.10.0", "v1.11.0-beta", "1.12.0", "dng-tool-v2.0.0"):
+            self.git("tag", tag, origin=True)
+            self.git("tag", "notify-" + tag, origin=True)
+        self.git("tag", "v1.11.0", origin=True)
+        with patch.object(notices, "PUBLIC_URL", str(self.origin)), patch.object(notices, "urlopen") as get:
+            self.assertEqual(notices.latest(self.repo, (1, 3, 0)),
+                             notices.Notice("v1.10.0", self.after, ""))
+            self.assertIsNone(notices.latest(self.repo, (1, 10, 0)))
+            get.assert_not_called()
+
     def test_choice_reaches_verified_checkout(self):
         with patch.object(releases, "_has_dev_keys", return_value=False), \
                 patch.multiple(scanner, create=True, repo_root=self.repo,

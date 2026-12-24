@@ -476,6 +476,37 @@ class Buttons(ControllerFixture):
         self.assertIsNotNone(pi.shutter_speed)
         self.assertTrue(pi.display.controls.ready)
 
+    def test_notice_follows_idle_screen_without_covering_winding_or_preview(self):
+        self.patch(pi, _translations={}, current_locale="en")
+        pi._load_locale("en")
+        pi.show_screen("ready-to-scan-net")
+        before = pi.display.overlay.copy()
+        since = pi.idle_since
+        notices = pi.state.notices
+        notices.installed = (1, 3, 0)
+        notices.next_check = pi.time.time() + 600
+        notices.current = pi.update_notice.Notice("v1.4.0", "a" * 40, "Short notes")
+        self.press("release")
+        self.assertEqual(pi.state.notice_text, "Firmware v1.4.0 available")
+        self.assertEqual(pi.idle_since, since)
+        np.testing.assert_array_equal(pi.display.overlay, pi.camera.set_overlay.call_args.args[0])
+        self.assertFalse(np.array_equal(before[286:330], pi.display.overlay[286:330]))
+        np.testing.assert_array_equal(before[:286], pi.display.overlay[:286])
+        np.testing.assert_array_equal(before[330:], pi.display.overlay[330:])
+        self.press("back")  # Rewind with the lamp off.
+        self.press("release")
+        self.assertNotEqual(self.board.motor, 0)
+        self.assertFalse(pi.state.notice_text)
+        self.assertEqual(pi.preview_zoom, 0)
+        self.press("stop")
+        pi.state.notice_retry = 0
+        self.press("release")
+        self.assertTrue(pi.state.notice_text)
+        self.press("lamp")
+        self.assertEqual(pi.display.mode, "Preview")
+        self.assertIsNone(pi.current_screen)
+        self.assertFalse(pi.threading.Thread.called)
+
     def test_forward_preview(self):
         self.press("ok")
         self.assertNotEqual(self.board.motor, 0)

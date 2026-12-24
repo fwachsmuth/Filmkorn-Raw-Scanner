@@ -110,6 +110,7 @@ class Command(enum.Enum):
     CONFIGURE = 143
     ARM = 144
     ABORT_SCAN = 145
+    STEP_TIMING = 146
     TOGGLE_EXPOSURE = 74  # Arduino → Pi: long LIGHT with current pot reading
     REMOTE_ENTER = 75
     REMOTE_PREV = 76
@@ -126,6 +127,7 @@ class Page(enum.IntEnum):
 
 POLL_SIZE = 5
 TRANSPORT_STATUS_SIZE = 13
+STEP_TIMING_SIZE = 11
 PANEL_STATUS_SIZE = 14
 _SCAN_COMMANDS = (Command.START_SCAN.value, Command.SHOOT_RAW.value, Command.STOP_SCAN.value)
 
@@ -189,6 +191,12 @@ def decode_transport_status(data) -> Optional[TransportStatus]:
     if crc8(data[:-1]) != data[-1]:
         return None
     return TransportStatus(*struct.unpack("<BBBIHH", bytes(data[1:-1])))
+
+
+def transport_stopped(data):
+    # STEP_TIMING reports both single steps and continuous winding.
+    return (len(data) == STEP_TIMING_SIZE and data[0] == Command.STEP_TIMING.value
+            and crc8(data[:-1]) == data[-1] and not data[1] & 3)
 
 
 def encode_transport(command, token, extra=b""):

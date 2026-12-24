@@ -13,6 +13,7 @@ class UpdateDialog:
     tags: tuple[Release, ...] = ()
     selected: int = 0
     current_tag: Optional[str] = None
+    preferred: Optional[Release] = None
     error: Optional[str] = None
     mailbox: Optional[deque] = None
     choice: Optional[Release] = None
@@ -23,11 +24,14 @@ class UpdateDialog:
         previous = self.tags[self.selected] if self.tags else None
         self.tags = tags
         self.selected = tags.index(previous) if previous in tags else max(0, len(tags) - 1)
+        if self.preferred in tags:
+            self.selected = tags.index(self.preferred)
         # A moved tag invalidates both the prompt and a pending installation.
         if self.choice and self.choice not in tags:
             self.reset_selection()
 
     def move(self, step):
+        self.preferred = None
         if self.confirmation is not None:
             self.confirmation = (self.confirmation + step) % 2
             logging.info("update: confirmation selected %s", "Yes" if self.confirmation else "No")
@@ -37,6 +41,7 @@ class UpdateDialog:
 
     def press_ok(self) -> bool:
         """Return True only when the operator confirms the displayed revision."""
+        self.preferred = None
         if self.confirmation is None:
             if self.tags:
                 self.choice = self.tags[self.selected]

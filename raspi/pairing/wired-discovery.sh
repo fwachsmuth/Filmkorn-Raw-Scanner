@@ -26,7 +26,7 @@ awk -v name="$name" '
 ' "$conf" > "$work/conf"
 
 git_cmd=(git -c safe.directory="$(dirname "$app")" -C "$app")
-version=$("${git_cmd[@]}" describe --tags --exact-match 2>/dev/null ||
+version=$("${git_cmd[@]}" describe --tags --exact-match --exclude='notify-*' 2>/dev/null ||
           "${git_cmd[@]}" rev-parse --short HEAD || echo unknown)
 [[ "$version" =~ ^[a-zA-Z0-9._+-]{1,64}$ ]] || version=unknown
 available=$(sudo -H -u pi python3 -B "$app/pairing/manage.py" available)

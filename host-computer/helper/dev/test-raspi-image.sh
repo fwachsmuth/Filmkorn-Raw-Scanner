@@ -36,7 +36,7 @@ for file in "$profiles/Home Wi-Fi.nmconnection" "$profiles/.hidden" "$profiles/l
   etc/wpa_supplicant/wpa_supplicant.conf boot/firmware/wpa_supplicant.conf; do
   printf '[wifi-security]\npsk=synthetic-test-secret\n' > "$file"
 done
-for file in home/pi/.config/filmkorn/{remote.key,tmp/key} "$app"/{.exposure_lock,.exposure_lock.tmp,.awb_mode,.filmend_mode,.scan_target_mode}; do
+for file in home/pi/.config/filmkorn/{remote.key,tmp/key,update-notice.json} "$app"/{.exposure_lock,.exposure_lock.tmp,.awb_mode,.filmend_mode,.scan_target_mode}; do
   echo 'private-scanner-data' > "$file"
 done
 for file in home/pi/.ssh/id_test home/pi/.bash_history etc/ssh/ssh_host_ed25519_key; do

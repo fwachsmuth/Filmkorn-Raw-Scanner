@@ -49,6 +49,19 @@ Run `host-computer/helper/dev/test-ota.sh` with Docker running, the release tags
 
 The scanner starts with its installed updater. Older versions call the new release's hooks and `raspi/systemd/install_services.sh` after checkout. Put migrations where those versions can reach them. Check that running them twice preserves user settings. For example, new images and upgrades share `raspi/ota-updating/boot_settings.py`. On an existing card it backs up `/boot/firmware/cmdline.txt` under `/var/lib/filmkorn/boot/` before changing the status display for the next boot.
 
+## Announce a scanner update
+
+Pushing `v1.4.0` makes it available under **Settings → Maintenance → Firmware update**. To announce it later, add an annotated tag to the same commit. Write one or two short sentences for the scanner display.
+
+```bash
+git tag -a notify-v1.4.0 'v1.4.0^{commit}' -m 'Wi-Fi reconnects faster after the scanner wakes up.'
+git push --no-follow-tags origin refs/tags/notify-v1.4.0
+```
+
+For translations, use one line per language in the tag message. Start each line with `en:`, `de:`, `es:`, `fr:` or `it:`. The scanner uses English when a translation is missing. A plain message works in every language.
+
+Starting with v1.3.0, scanners check once a day while idle. They show the latest announced stable release if it’s newer than the installed version. Opening **Firmware update** clears the idle notice for that version. The notes stay in **Maintenance**. Removing the announcement tag withdraws the notice at the next successful check.
+
 ## Editing `raspi/` Code
 
 1. Edit files locally under `raspi/`

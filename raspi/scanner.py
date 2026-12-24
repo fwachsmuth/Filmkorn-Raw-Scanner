@@ -39,6 +39,7 @@ import monitor
 from remote_panel import RemotePanel, wifi_setup_overlay
 import scanner_identity
 import scanner_releases as releases
+import update_notice
 from update_dialog import UpdateDialog
 import scanner_overlays as overlays
 import scan_transfer
@@ -219,6 +220,7 @@ current_locale = "en"
 _translations: dict = {}
 
 current_version_label = None
+NOTICE_SCREENS = {"insert-film", "ready-to-scan", "ready-to-scan-local", "ready-to-scan-net"}
 mcu_flash_in_progress = False
 MCU_FLASH_SCRIPT = os.path.join(repo_root, "scan-controller", "bootstrap", "flash-atmega328.sh")
 MCU_HEX_HASH_FILE = os.path.join(os.path.dirname(__file__), ".mcu_hex_hash")
@@ -318,6 +320,9 @@ class State:
         self.transfer = TransferQueue()
         self.needs_setup = False
         self.startup_confirmed = False
+        self.notices = update_notice.UpdateNotices()
+        self.notice_text = ""
+        self.notice_retry = 0
         self.wake_deadline = None
         self.standby_deadline = None
         self.panel = None
@@ -731,6 +736,8 @@ def show_screen(message):
         if overlay is not None:
             overlay_cache[message] = overlay
 
+    if current_screen != message:
+        state.notice_text = ""
     current_screen = message
     if message in {"insert-film", "ready-to-scan", "ready-to-scan-local", "ready-to-scan-net", "no-usb3-drive", "no-drive-connected"}:
         idle_since = time.monotonic()
@@ -774,6 +781,39 @@ def _menu_buttons():
     return {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
 
 
+def _poll_update_notice():
+    if (not state.startup_confirmed or state.needs_setup or state.scanning or state.transfer.draining
+            or state.transfer.pending_count or state.target_probe or preview_zoom or _menu_active()
+            or current_screen not in NOTICE_SCREENS or no_camera or sleep_mode or shutting_down
+            or update_in_progress or power_warning_active or usb3_warning_active):
+        return
+    notices = state.notices
+    now = time.time()
+    due = notices.due(now)
+    if not due and (state.notice_text or not notices.unread):
+        return
+    # A lamp-off rewind can leave the ready screen up. Only query the motor
+    # when a check or a change to the idle display is pending.
+    if time.monotonic() < state.notice_retry:
+        return
+    try:
+        data = arduino.read_i2c_block_data(arduino_i2c_address, Command.STEP_TIMING.value,
+                                           protocol.STEP_TIMING_SIZE)
+        stopped = protocol.transport_stopped(data)
+    except OSError:
+        stopped = False
+    if not stopped:
+        state.notice_retry = time.monotonic() + 1
+        return
+    if due:
+        notices.poll(repo_root, now)
+    text = _("update.notice", tag=notices.current.tag) if notices.unread else ""
+    if text != state.notice_text:
+        state.notice_text = text
+        # Redraw the existing page without restarting its sleep timer.
+        _render_scan_overlay()
+
+
 def _show_update_selection():
     if update_dialog.confirmation is not None and update_dialog.choice:
         choice = update_dialog.choice
@@ -790,7 +830,14 @@ def _show_update_selection():
         return
 
     note = _("update.current", tag=update_dialog.current_tag) if update_dialog.current_tag else ""
-    _show_settings_page("update", [r.tag for r in update_dialog.tags], update_dialog.selected, note=note)
+    notice = state.notices.current
+    values = None
+    if notice and update_dialog.tags[update_dialog.selected] == notice.release:
+        note = notice.notes(current_locale) or note
+        values = [_("update.installed") if r.tag == update_dialog.current_tag else ""
+                  for r in update_dialog.tags]
+    _show_settings_page("update", [r.tag for r in update_dialog.tags], update_dialog.selected,
+                        note=note, values=values)
 
 
 def _enter_update_mode():
@@ -798,7 +845,10 @@ def _enter_update_mode():
     if update_in_progress or update_dialog.deadline or sleep_mode or shutting_down:
         return
     update_mode = True
-    update_dialog = UpdateDialog()
+    notice = state.notices.current
+    update_dialog = UpdateDialog(preferred=notice.release if notice else None)
+    state.notices.mark_seen()
+    state.notice_text = ""
     try:
         update_dialog.set_tags(releases.list_tags(repo_root))
         update_dialog.current_tag = releases.current_tag(repo_root)
@@ -1623,7 +1673,7 @@ def _reset_settings():
         manage.factory_reset()
         subprocess.run(["sudo", "-n", "/usr/bin/python3", str(Path(__file__).parent /
                         "wifi_portal/portal.py"), "reset"], check=True, timeout=60)
-        preferences = (EXPOSURE_LOCK_FILE, AWB_FILE, TARGET_FILE, MCU_HEX_HASH_FILE,
+        preferences = (EXPOSURE_LOCK_FILE, AWB_FILE, TARGET_FILE, MCU_HEX_HASH_FILE, update_notice.CACHE,
                        WIFI_NETWORKS_FILE, MOTOR_CALIB_FILE, FILMEND_FILE, BOARD_REV_FILE, LOCALE_FILE)
         for path in preferences:
             Path(path).unlink(missing_ok=True)
@@ -1718,6 +1768,12 @@ def _show_menu_screen():
         note = _("motor.warning")
     elif group == Page.TRANSPORT:
         note = _("transport.hint")
+    notice = state.notices.current
+    if notice:
+        badge = _("update.available", tag=notice.tag)
+        values["menu.item.maintenance"] = values["menu.item.firmware-update"] = badge
+        if MENU_ITEMS[menu_selected] == "menu.item.firmware-update":
+            note = notice.notes(current_locale) or note
     if "menu.item.filmend-sensor" in MENU_ITEMS:
         values["menu.item.filmend-sensor"] = _(FILMEND_OPTIONS[_load_filmend_setting()][0])
     title = {Page.MAIN: "menu.title", Page.CALIBRATE: "menu.item.calibrate-motor"}.get(group, "menu.item." + page)
@@ -2046,7 +2102,8 @@ def _render_scan_overlay():
         locked=shutter is not None and state.locked_pot is not None,
         flat=shutter is not None and state.flat_dng is not None,
         version=current_version_label if is_status else None,
-        status_page=not state.scanning and current_screen in overlays.SCREEN_DEFINITIONS,
+        status_page=current_screen if not state.scanning and current_screen in overlays.SCREEN_DEFINITIONS else None,
+        notice=state.notice_text if current_screen in NOTICE_SCREENS and not state.transfer.draining else "",
         usb=storage_location == 1 if is_status else None,
     )
     _apply_overlay_if_ready()
@@ -4158,6 +4215,7 @@ def setup():
     _ensure_controller_firmware()
     if (manage.SSH / "filmkorn_reset").exists():
         _reset_settings()
+    state.notices.load(current_version_label)
     if not manage.reconcile():
         logging.warning("No verified host pairing. Network scans are disabled.")
 
@@ -4364,6 +4422,10 @@ def _poll_controller():
     if not state.scanning:
         _poll_download(command == Command.IDLE and received[3] != 2)
     if not state.scanning and command in (Command.IDLE, Command.SET_EXP) and received[3] == 2:
+        if state.notice_text:
+            state.notice_text = ""
+            if current_screen in NOTICE_SCREENS:
+                _render_scan_overlay()
         if time.monotonic() < state.remote_step_until:
             display.advances += 1
         state.remote_step_until = 0
@@ -4379,6 +4441,8 @@ def _poll_controller():
             _exposure_sample(received[1:], idle=True)
         if received[3] != 2:
             _poll_flat()
+            if not state.scanning and state.notices.installed:
+                _poll_update_notice()
         return
     if command == Command.START_SCAN:
         state.start_scan(received[1:])

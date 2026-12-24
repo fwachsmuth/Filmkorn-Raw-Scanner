@@ -414,7 +414,8 @@ def transfer(overlay, label, *, size, usb, on_page=False):
     return np.asarray(image)
 
 
-def scan(base_overlay, *, size, fps, resolution, shutter, locked, flat, version, status_page, usb=None):
+def scan(base_overlay, *, size, fps, resolution, shutter, locked, flat, version, status_page, usb=None,
+         notice=""):
     if base_overlay is not None:
         base_img = Image.fromarray(base_overlay.copy(), "RGBA")
     else:
@@ -445,6 +446,9 @@ def scan(base_overlay, *, size, fps, resolution, shutter, locked, flat, version,
             line(draw, x, 452, "FFC ✓", 67, 17, color="#76eb90")
         if version:
             line(draw, 438, 35, version, 126, 16, color=GRAY, anchor="rm")
+        if notice:
+            y = 388 if status_page == "insert-film" else 308
+            line(draw, 320, y, notice, 574, 22, color="#b0cfe4", anchor="mm")
     return np.array(base_img, dtype=np.uint8)
 
 
