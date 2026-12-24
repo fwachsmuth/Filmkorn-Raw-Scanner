@@ -1985,7 +1985,7 @@ def _apply_hdmi(overlay, panel=None):
     if overlay_ready and preview_started and overlay_supported:
         try:
             if panel is not None and state.wide_output and _show_panel(panel):
-                if isinstance(panel, overlays.PreviewPanel):
+                if isinstance(panel, (overlays.PreviewPanel, overlays.ScanPanel)):
                     state.preview_panel = panel
             else:
                 camera.set_overlay(overlay)
@@ -2033,13 +2033,24 @@ def _apply_overlay_if_ready():
     _set_overlay(*pixels)
 
 
+def _scan_panel():
+    if not state.scanning or not state.wide_output:
+        return None
+    panel = state.preview_panel
+    if not isinstance(panel, overlays.ScanPanel):
+        panel = overlays.ScanPanel(usb=storage_location == 1)
+    if last_fps_label:
+        panel.set_fps(last_fps_label)
+    return panel
+
+
 def clear_overlay():
     global pending_overlay, current_screen
     if no_camera:
         return
     pending_overlay = None
     current_screen = None
-    _set_overlay(None)
+    _set_overlay(None, _scan_panel())
 
 
 def _is_ethernet_up() -> bool:
@@ -2125,11 +2136,11 @@ def _render_scan_overlay():
     )
     base = overlay_cache.get(current_screen) if current_screen else None
     overlay = overlays.scan(base, size=preview_size, **badges)
-    panel = None
-    if state.wide_output and current_screen and not state.scanning:
+    panel = _scan_panel() if not current_screen else None
+    if state.wide_output and current_screen:
         wide = overlay_cache.get((current_screen, overlays.PANEL_SIZE))
         if wide is not None:
-            panel = overlays.Panel(overlays.scan(wide, size=overlays.PANEL_SIZE, **badges))
+            panel = overlays.Panel(wide if state.scanning else overlays.scan(wide, size=overlays.PANEL_SIZE, **badges))
     pending_overlay = overlay, panel
     _apply_overlay_if_ready()
 
@@ -2665,8 +2676,26 @@ def _selected_route():
     return GPIO.input(5) if value == 2 else value
 
 
+def _refresh_scan_count():
+    # Sample only names in this roll's RAM folder on the one-second service tick.
+    # Reading the counter must never change the transfer lock or the drain state.
+    panel = state.preview_panel
+    if not isinstance(panel, overlays.ScanPanel) or not state.roll.path_pattern:
+        return
+    try:
+        names = os.listdir(os.path.dirname(state.roll.path_pattern))
+        count = sum(1 for name in names if scan_transfer.FRAME.fullmatch(name))
+    except OSError:
+        count = None
+    if panel.update_pending(count) and not _show_panel(panel, refresh=True):
+        _apply_hdmi(display.overlay)
+
+
 def _poll_transfer():
-    if state.scanning or sleep_mode or shutting_down:
+    if sleep_mode or shutting_down:
+        return
+    if state.scanning:
+        _refresh_scan_count()
         return
     transfer = state.transfer
     try:

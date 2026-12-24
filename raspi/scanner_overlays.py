@@ -530,6 +530,38 @@ class Panel:
             self.left[:, :, 3] = self.right[:, :, 3] = 255
 
 
+class ScanPanel(Panel):
+    """Keep scan progress clear of the film and redraw each margin independently."""
+
+    def __init__(self, *, usb):
+        super().__init__()
+        self.pending = None
+        image = Image.new("RGBA", (80, 48), BLACK)
+        draw = ImageDraw.Draw(image)
+        if usb:
+            _draw_usb(draw, 40, 28)
+        else:
+            _draw_ethernet(draw, 28, 19)
+        self.right[:48] = np.asarray(image)
+
+    def set_fps(self, label):
+        image = Image.new("RGBA", (80, 80), BLACK)
+        draw = ImageDraw.Draw(image)
+        line(draw, 40, 32, label.removesuffix(" fps"), 76, 25, bold=True, anchor="mm")
+        line(draw, 40, 58, "fps", 76, 18, color=GRAY, anchor="mm")
+        self.left[:80] = np.asarray(image)
+
+    def update_pending(self, count):
+        if count == self.pending:
+            return False
+        self.pending = count
+        image = Image.new("RGBA", (80, 32), BLACK)
+        if count is not None:
+            line(ImageDraw.Draw(image), 40, 15, str(count), 76, 22, bold=True, anchor="mm")
+        self.right[48:80] = np.asarray(image)
+        return True
+
+
 class PreviewPanel(Panel):
     def __init__(self, text, *, locked, hint, flat, empty_gate):
         super().__init__()

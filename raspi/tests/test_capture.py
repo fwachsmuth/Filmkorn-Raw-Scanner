@@ -2448,7 +2448,7 @@ class Capture(unittest.TestCase):
         self.gate_frame()
         self.assertTrue((self.gate_display[-60:, :, :3] != self.gate_display[0, 0, :3]).any())
 
-    def test_wide_preview_leaves_scan_overlays_alone(self):
+    def test_wide_scan_keeps_progress_outside_the_frame_and_stops_metering(self):
         output = scanner.state.wide_output = MagicMock()
         self.send(scanner.Command.SET_EXP, 600)
         self.send(scanner.Command.LAMP_ON)
@@ -2456,15 +2456,65 @@ class Capture(unittest.TestCase):
         scanner.state.set_raws_path = MagicMock()
         self.send(scanner.Command.START_SCAN)
         self.assertTrue(scanner.state.scanning)
-        self.assertIsNone(scanner.state.preview_panel)
+        first = output.show_panel.call_args.args[0]
+        self.assertFalse(first[:, :720, :3].any())
+        self.assertTrue(first[:48, 720:, :3].any())
+        self.assertFalse(first[48:, 720:, :3].any())
         output.show_panel.reset_mock()
-        scanner.update_fps_overlay(2.1)
+        with patch.object(scanner.os, "listdir") as listing:
+            scanner.update_fps_overlay(2.1)
+            scanner.update_fps_overlay(2.1)
+            listing.assert_not_called()
+        output.show_panel.assert_called_once()
+        pixels = output.show_panel.call_args.args[0]
+        self.assertFalse(pixels[:, 80:720].any())
+        self.assertTrue(pixels[:80, :80, :3].any())
+        self.assertFalse(pixels[80:, :, :3].any())
+        mirror = scanner.display.overlay
+        self.assertEqual(mirror.shape, (480, 640, 4))
+        self.assertTrue(mirror[-50:, :130, 3].any())
+        output.show_panel.reset_mock()
         with patch.object(raw_histogram, "measure") as measure:
             self.gate_frame()
             scanner._poll_overlay()
             measure.assert_not_called()
         output.show_panel.assert_not_called()
-        self.assertEqual(self.camera.set_overlay.call_args.args[0].shape, (480, 640, 4))
+        for name in ("00000001.dng", "00000002.dng", "00000003.dng.tmp", scanner.scan_transfer.MARKER):
+            (self.path.parent / name).touch()
+        with patch.object(scanner.state.transfer, "poll") as drain:
+            scanner._poll_transfer()
+            scanner._poll_transfer()
+            drain.assert_not_called()
+        self.assertEqual(scanner.state.preview_panel.pending, 2)
+        output.show_panel.assert_called_once()
+        self.assertIs(scanner.display.overlay, mirror)
+        self.assertTrue(output.show_panel.call_args.args[0][48:80, 720:, :3].any())
+        self.assertFalse(scanner.state.transfer.draining)
+        self.assertEqual(scanner.state.transfer.pending_count, 0)
+        with patch.object(scanner, "overlay_cache", {}):
+            real_screen("waiting-for-files-to-sync")
+            self.assertTrue((output.show_panel.call_args.args[0][:, :, 3] == 255).all())
+            self.assertIsNone(scanner.state.preview_panel)
+            scanner.clear_overlay()
+            resumed = output.show_panel.call_args.args[0]
+            self.assertFalse(resumed[:, 80:720].any())
+            self.assertTrue(resumed[:80, :80, :3].any())
+            scanner.update_fps_overlay(2.1)
+            mirror = scanner.display.overlay
+            scanner._poll_transfer()
+        with patch.object(scanner.os, "listdir", side_effect=OSError):
+            scanner._poll_transfer()
+        self.assertIsNone(scanner.state.preview_panel.pending)
+        self.assertFalse(output.show_panel.call_args.args[0][48:80, 720:, :3].any())
+        output.show_panel.side_effect = RuntimeError("HDMI overlay commit failed")
+        with self.assertLogs(level="ERROR"):
+            scanner._poll_transfer()
+        self.assertIs(self.camera.set_overlay.call_args.args[0], mirror)
+        self.assertIsNone(scanner.state.preview_panel)
+        self.assertIsNone(scanner.state.wide_output)
+        with patch.object(scanner.os, "listdir") as listing:
+            scanner._poll_transfer()
+            listing.assert_not_called()
 
     def test_scan_keeps_preview_colours_without_metering(self):
         self.send(scanner.Command.SET_EXP, 600)
