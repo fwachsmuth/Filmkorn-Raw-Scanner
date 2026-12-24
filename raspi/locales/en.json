@@ -15,7 +15,7 @@
   "target.usb": "USB drive",
   "target.switch": "Target switch",
   "target.mac-hint": "Send scans to the paired Mac over Ethernet.",
-  "settings.hold": "Settings · Hold Stop for 2 s",
+  "settings.hold": "Hold ◼ for Settings",
   "awb.hint": "Auto white balance affects the preview only. The DNG files stay the same.",
   "remote.heading": "Scan the code",
   "settings.write-error": "Could not save this setting.",

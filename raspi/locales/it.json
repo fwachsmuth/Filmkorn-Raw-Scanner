@@ -15,7 +15,7 @@
   "target.usb": "Unità USB",
   "target.switch": "Selettore",
   "target.mac-hint": "Invia le scansioni al Mac abbinato via Ethernet.",
-  "settings.hold": "Impostazioni · Tieni Stop 2 s",
+  "settings.hold": "Tieni ◼ per le impostazioni",
   "awb.hint": "Il bilanciamento automatico modifica solo l’anteprima. I DNG restano invariati.",
   "remote.heading": "Inquadra il codice",
   "settings.write-error": "Impossibile salvare questa impostazione.",

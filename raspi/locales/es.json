@@ -15,7 +15,7 @@
   "target.usb": "Unidad USB",
   "target.switch": "Interruptor",
   "target.mac-hint": "Envía los escaneos al Mac enlazado por Ethernet.",
-  "settings.hold": "Ajustes · Mantén Stop 2 s",
+  "settings.hold": "Mantén ◼ para Ajustes",
   "awb.hint": "El balance automático solo afecta a la vista previa. Los DNG no cambian.",
   "remote.heading": "Escanea el código",
   "settings.write-error": "No se pudo guardar el ajuste.",

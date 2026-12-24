@@ -15,7 +15,7 @@
   "target.usb": "Disque USB",
   "target.switch": "Sélecteur",
   "target.mac-hint": "Envoyez les scans au Mac jumelé par Ethernet.",
-  "settings.hold": "Réglages · Maintenir Stop 2 s",
+  "settings.hold": "Maintenir ◼ pour Paramètres",
   "awb.hint": "La balance automatique des blancs ne change que l’aperçu. Les DNG restent inchangés.",
   "remote.heading": "Scannez le code",
   "settings.write-error": "Enregistrement du réglage impossible.",

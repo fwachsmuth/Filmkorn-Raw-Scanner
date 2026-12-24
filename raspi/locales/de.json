@@ -15,7 +15,7 @@
   "target.usb": "USB-Laufwerk",
   "target.switch": "Zielschalter",
   "target.mac-hint": "Scans über Ethernet an den gekoppelten Mac senden.",
-  "settings.hold": "Einstellungen · Stop 2 s halten",
+  "settings.hold": "◼ halten für Einstellungen",
   "awb.hint": "Der automatische Weißabgleich gilt nur für die Vorschau. Die DNGs bleiben unverändert.",
   "remote.heading": "Code scannen",
   "settings.write-error": "Einstellung nicht gespeichert.",

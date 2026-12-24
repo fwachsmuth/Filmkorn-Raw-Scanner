@@ -188,6 +188,10 @@ def _asset(name):
     return image
 
 
+def _button_x(slot):
+    return 320 + (slot - 3.5) * 90
+
+
 def page(title, buttons=None, *, private=False, title_right=438):
     """Use the same 640 × 480 grid on HDMI and in the browser mirror."""
     image = Image.new("RGBA", (640, 480), BLACK)
@@ -201,7 +205,7 @@ def page(title, buttons=None, *, private=False, title_right=438):
         x += 26
     line(draw, x, 35, title, title_right - x, 30, bold=True)
     for slot, label in (buttons or {}).items():
-        line(draw, 320 + (slot - 3.5) * 90, 452, label, 87, 20, anchor="mm")
+        line(draw, _button_x(slot), 452, label, 87, 20, anchor="mm")
     return image, draw
 
 
@@ -256,7 +260,9 @@ def status(message, translate, *, size, name="Filmkorn", hint=""):
     if body:
         paragraph(draw, body, (32, y + 94, 576, 406 - y - 94), center=True)
     if hint:
-        line(draw, 616, 452, hint, 300, 19, anchor="rm", color=GRAY)
+        stop = _button_x(4)
+        draw.line([(stop, 479), (stop, 456), (stop + 4, 452), (stop + 9, 452)], fill=GRAY, width=2)
+        line(draw, stop + 16, 452, hint, 616 - stop - 16, 19, color=GRAY)
     return pixels(image, size)
 
 
