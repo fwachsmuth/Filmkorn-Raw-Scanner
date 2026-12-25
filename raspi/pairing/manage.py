@@ -653,12 +653,30 @@ def dispatch(operation, request):
         if (original != COMMAND + " " + operation or operation not in ("status", "commit", "cancel")
                 or (not _pending(identifier) and not (SSH / JOURNAL).exists())):
             raise ValueError("Start pairing again on the scanner.")
+    elif operation == "status" and set(request) == {"id", "host_key"}:
+        # A lost commit reply can leave the Mac's transfer key expired while
+        # frames are queued. Let the same Mac confirm the committed pairing.
+        with _locked(fcntl.LOCK_SH):
+            if not (SSH / JOURNAL).exists() and is_paired():
+                state = _status(identifier)
+                if (state["control_key"] == request["host_key"] and
+                        _pending(identifier).get("host_key") != request["host_key"]):
+                    return state
     with idle():
         SSH.mkdir(mode=0o700, exist_ok=True)
         if not _reconcile(identifier):
             raise ValueError("This card belongs to another scanner. Reset the pairing on the scanner.")
-        if not forced and operation in ("status", "test"):
-            _adopt_existing(identifier, request.get("legacy_key"))
+        if not forced and operation == "status" and "legacy_key" in request:
+            state = _status(identifier)
+            if _key(request["legacy_key"]) != state["control_key"]:
+                raise ValueError("The old Mac control key does not match.")
+            if state["pending"] or any(request.get(field) != state[field]
+                                       for field in ("destination", "user_host", "public_key")):
+                raise ValueError("Pairing details changed. Import again with the latest Mac pairing app.")
+            _adopt_existing(identifier, request["legacy_key"])
+            if not is_paired():
+                raise ValueError("Could not verify the old pairing.")
+            return state
         if operation == "status" and "begin_change" not in request:
             staged = forced or ("host_key" in request and
                                 _key(request["host_key"]) == _pending(identifier).get("host_key"))

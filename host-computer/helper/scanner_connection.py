@@ -163,10 +163,21 @@ class Connection:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "known_hosts"
             path.write_text(f"{alias(self.id)} {pins[0]}\n")
-            status = _call(self.endpoint, "status", path, self.reg.legacy_key, legacy_key=_public(key))
+            status = _call(self.endpoint, "status", path, self.reg.legacy_key)
         if _public(key) != status["control_key"]:
             raise ValueError("The Mac key does not match the previous pairing.")
-        return self.reg.migrate(status, pins[0], user_host, label)
+        # Reserve the folder and check the transfer key before enabling scans.
+        record = self.reg.begin_migration(status, pins[0], user_host, label)
+        return self._finish_import(record)
+
+    def _finish_import(self, record):
+        state = self.call("status", legacy_key=_public(self.reg.ensure_key(self.id)),
+                          public_key=record["public_key"], user_host=record["user_host"],
+                          destination=record["destination"])
+        self._verify(state)
+        if state["destination"] != record["destination"]:
+            raise ValueError("The scan folder changed during import. Check the pairing.")
+        return self.reg.finish(self.id)
 
     def pair(self, user_host, destination, label, rsync_path, server_key):
         if self.id in self.reg.records:
@@ -234,6 +245,8 @@ class Connection:
         if self.reg.records[self.id].get("preparing"):
             return self._prepare(self.reg.records[self.id], rsync_path, retry=True)
         record = self.reg.resume(self.id)
+        if record["legacy"]:
+            return self._finish_import(record)
         status = self.call("status", host_key=_public(self.reg.ensure_key(self.id)))
         self._verify(status, pending=status["pending"])
         if status["pending"]:

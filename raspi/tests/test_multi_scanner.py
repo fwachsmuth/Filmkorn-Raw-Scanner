@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from contextlib import ExitStack, redirect_stdout
+import fcntl
 import io
 import json
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -184,6 +186,44 @@ class TwoScanners(unittest.TestCase):
             self.devices[B].change_destination(str(new), RSYNC)
         self.assertEqual(self.devices[A].test()["destination"], str(new))
 
+    def test_continue_after_commit_reply_lost_with_frames_waiting(self):
+        self.drop = True
+        with self.assertRaises(ConnectionError):
+            self.pair(A)
+        expiry = self.reg.records[A]["expires"]
+        root = self.root / A
+        frame = root / "ramdisk/00000001.dng"
+        frame.write_bytes(b"waiting")
+        with (root / "lock").open("a") as scan, patch.object(time, "time", return_value=expiry + 15):
+            fcntl.flock(scan, fcntl.LOCK_SH)
+            self.assertIn("expiry-time", self.reg.authorized.read_text())
+            self.assertFalse(self.devices[A].resume(RSYNC)["pending"])
+            self.assertNotIn("expiry-time", self.reg.authorized.read_text())
+            for change in (self.devices[A].unpair, self.devices[A].test,
+                           lambda: self.devices[A].change_destination(str(self.folders[B]), RSYNC)):
+                with self.assertRaisesRegex(ValueError, "busy"):
+                    change()
+        self.assertEqual(frame.read_bytes(), b"waiting")
+        with self.assertRaisesRegex(ValueError, "transferring"):
+            self.devices[A].unpair()
+
+    def test_temporary_grant_uses_mac_time_and_never_replaces_a_permanent_grant(self):
+        now = int(time.time())
+        scanner_clock = Namespace(time=lambda: now - 7200, strftime=time.strftime, gmtime=time.gmtime)
+        self.drop = True
+        with patch.object(manage, "time", scanner_clock), patch.object(time, "time", return_value=now), \
+                self.assertRaises(ConnectionError):
+            self.pair(A)
+        expected = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(now + 600))
+        self.assertIn(f'expiry-time="{expected}"', self.reg.authorized.read_text())
+        with patch.object(self.reg, "_save", side_effect=OSError), self.assertRaises(OSError):
+            self.reg.finish(A)
+        active = self.reg.authorized.read_bytes()
+        self.assertNotIn(b"expiry-time", active)
+        with patch.object(connection, "_remote", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+            self.devices[A].resume(RSYNC)
+        self.assertEqual(self.reg.authorized.read_bytes(), active)
+
     def test_retry_while_first_commit_is_still_in_probe(self):
         self.pair(A)
         self.pair(B)
@@ -247,7 +287,7 @@ class TwoScanners(unittest.TestCase):
         self.assertEqual(self.devices[A].change_destination(replacement, RSYNC)["destination"],
                          replacement)
 
-    def test_import_120_pairing_from_mac_menu(self):
+    def legacy_pairing(self):
         root = self.root / A
         ssh = root / ".ssh"
         ssh.mkdir()
@@ -261,6 +301,52 @@ class TwoScanners(unittest.TestCase):
         (root / ".user_and_host").write_text(MAC + "\n")
         for name in (".scan_destination", ".host_path"):
             (root / name).write_text(str(self.folders[A]) + "\n")
+        return root, ssh
+
+    def test_rejected_import_keeps_the_legacy_scanner_inactive(self):
+        root, ssh = self.legacy_pairing()
+        # A lost reply on 1.2 can leave the Mac's folder setting out of date.
+        (self.reg.root / ".paired").touch()
+        (self.reg.root / ".scan_destination").write_text(str(self.folders[B]))
+        self.devices[B].pair(MAC, str(self.folders[A]), B, RSYNC, self.server)
+        with self.assertRaisesRegex(ValueError, "already uses"):
+            self.devices[A].import_existing(MAC, A)
+        self.assertNotIn(A, self.reg.records)
+        self.assertFalse((ssh / manage.OWNER).exists())
+        self.assertEqual(self.devices[B].test()["destination"], str(self.folders[A]))
+
+    def test_forget_interrupted_import_removes_only_the_verified_legacy_grant(self):
+        root, ssh = self.legacy_pairing()
+        self.pair(B)
+        other = self.reg.authorized.read_text().splitlines(keepends=True)[0]
+        self.assertIn(B, other)
+        write = registry._write
+
+        def interrupt(path, data):
+            if path == self.reg.authorized:
+                raise OSError("Interrupted before updating the transfer key")
+            write(path, data)
+
+        with patch.object(registry, "_write", interrupt), self.assertRaises(OSError):
+            self.devices[A].import_existing(MAC, A)
+        self.assertTrue(self.reg.records[A]["pending"])
+        self.assertFalse((ssh / manage.OWNER).exists())
+        self.reg.forget(A)
+        self.assertEqual(self.reg.authorized.read_text(), other)
+        self.assertFalse(self.devices[B].test()["pending"])
+
+    def test_resume_legacy_import_after_mac_saved_the_folder(self):
+        root, ssh = self.legacy_pairing()
+        with patch.object(self.devices[A], "call", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+            self.devices[A].import_existing(MAC, A)
+        self.assertFalse((ssh / manage.OWNER).exists())
+        with self.assertRaisesRegex(ValueError, "already uses"):
+            self.reg.check_destination(B, self.folders[A])
+        self.assertFalse(self.devices[A].resume(RSYNC)["pending"])
+        self.assertTrue((ssh / manage.OWNER).exists())
+
+    def test_import_120_pairing_from_mac_menu(self):
+        root, ssh = self.legacy_pairing()
         with patch.multiple(manage, APP=root, SSH=ssh, LOCK=root / "lock", HOST_KEY=root / "host.pub",
                             scanner_id=lambda: A):
             self.assertTrue(manage.reconcile())

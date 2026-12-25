@@ -82,7 +82,8 @@ def _authorized(data, record, remove=False):
     key = _public(record["public_key"]).encode()
     entry = key + b" pi@" + alias(record["id"]).encode()
     legacy = key + b" pi@filmkorn-scanner"
-    managed = entry if record["legacy"] else b"restrict " + entry
+    permanent = entry if record["legacy"] else b"restrict " + entry
+    managed = permanent
     temporary = re.compile(rb'restrict,expiry-time="[0-9]{14}Z" ' + re.escape(entry))
     if record["pending"] and not record["legacy"]:
         stamp = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(record["expires"]))
@@ -91,11 +92,11 @@ def _authorized(data, record, remove=False):
     found = False
     for line in data.splitlines(keepends=True):
         content = line.rstrip(b"\r\n")
-        if (content == managed or (not record["legacy"] and
-                (temporary.fullmatch(content) or content == b"restrict " + entry))
-                or (not remove and record["legacy"] and content == legacy)):
+        if (content == permanent or (not record["legacy"] and temporary.fullmatch(content))
+                or (record["legacy"] and content == legacy and (not remove or record["pending"]))):
             if not remove and not found:
-                result.append(managed + b"\n")
+                # The final registry write can fail after the key is already permanent.
+                result.append((permanent if content == permanent else managed) + b"\n")
             found = True
         elif not remove and not content.lstrip().startswith(b"#") and key.split()[1] in content.split():
             raise ValueError("The scanner key already has a different entry in authorized_keys.")
@@ -290,13 +291,14 @@ class Registry:
         self._save({**self.records, scanner_id: record})
         return record
 
-    def _install(self, status, host_key, label, legacy=False):
+    def _install(self, status, host_key, label, legacy=False, *, expires=None):
         if status.get("protocol") != 1:
             raise ValueError("The scanner uses an unsupported pairing protocol.")
         record = {field: status.get(field) for field in ("id", "user_host", "destination", "public_key")}
         record.update(host_key=_public(host_key), label=label, pending=True, legacy=legacy)
         if not legacy:
-            record["expires"] = status.get("expires", int(time.time()) + 600)
+            # A scanner on a direct cable may not have network time yet.
+            record["expires"] = int(time.time()) + 600 if expires is None else expires
         self._validate(record)
         scanner_id = record["id"]
         online = not legacy and scanner_id not in self.records
@@ -349,7 +351,7 @@ class Registry:
         if not record["pending"]:
             raise ValueError("This scanner is already paired.")
         return self._install(dict(record, protocol=1), record["host_key"],
-                             record["label"], record["legacy"])
+                             record["label"], record["legacy"], expires=record.get("expires"))
 
     def finish(self, scanner_id):
         record = dict(self.records[scanner_id], pending=False)
@@ -443,11 +445,10 @@ class Registry:
     def legacy_matches(self, host_key):
         return self.legacy_key.is_file() and self.legacy_pins() == [_public(host_key)]
 
-    def migrate(self, status, host_key, user_host, label):
+    def begin_migration(self, status, host_key, user_host, label):
         """Call only after a pinned SSH login with the old Mac key."""
         if (status.get("pending") or status.get("user_host") != user_host or
                 not self.legacy_matches(host_key)):
             raise ValueError("Cannot match the old pairing to this Mac and scanner.")
         # Both copies of .scan_destination can be stale. Use the scanner's value.
-        record = self._install(status, host_key, label, legacy=True)
-        return self.finish(record["id"])
+        return self._install(status, host_key, label, legacy=True)

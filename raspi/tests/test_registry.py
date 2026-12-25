@@ -301,7 +301,7 @@ class Pairings(unittest.TestCase):
                                  (dict(self.status[A], public_key=self.hosts[B]), self.hosts[A]),
                                  (dict(self.status[A], pending=True), self.hosts[A])):
                 with self.assertRaises(ValueError):
-                    reg.migrate(status, host, MAC, "Super 8")
+                    reg.begin_migration(status, host, MAC, "Super 8")
             self.assertEqual(reg.authorized.read_bytes(), before)
             self.assertFalse(reg.key(A).exists())
             self.assertFalse(reg.records)
@@ -319,8 +319,10 @@ class Pairings(unittest.TestCase):
                      (reg.legacy_key, reg.legacy_hosts, self.source / ".scan_destination",
                       reg.root / ".scan_destination", self.source / ".paired", reg.root / ".paired")}
             offline = self.home / "Current scans"
-            record = reg.migrate(dict(self.status[A], destination=str(offline)), self.hosts[A],
-                                 MAC, "Super 8")
+            record = reg.begin_migration(dict(self.status[A], destination=str(offline)), self.hosts[A],
+                                         MAC, "Super 8")
+            self.assertTrue(record["pending"])
+            reg.finish(A)
             self.assertEqual(record["destination"], str(offline))
             self.assertFalse(offline.exists())
             self.assertEqual(reg.key(A).read_bytes(), reg.legacy_key.read_bytes())
