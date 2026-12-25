@@ -111,6 +111,7 @@ last_sleep_button_state = 1
 last_sleep_button_change = 0.0
 sleep_button_armed = True
 idle_since = None
+SLEEP_TIMEOUT_S = 15 * 60
 SCAN_IDLE_TIMEOUT = 3.0  # seconds of continuous IDLE during scan before re-sending READY
 shutter_speed = None
 preview_zoom = 0  # Lamp off
@@ -325,6 +326,7 @@ class State:
         self.notice_retry = 0
         self.wake_deadline = None
         self.standby_deadline = None
+        self.preview_idle_since = None
         self.panel = None
         self.displayed_panel = None
         self.menu_group = Page.MAIN
@@ -782,6 +784,15 @@ def _menu_buttons():
     return {2: _("btn.back"), 3: _("btn.up"), 5: _("btn.down"), 6: _("btn.ok")}
 
 
+def _transport_stopped() -> Optional[bool]:
+    try:
+        data = arduino.read_i2c_block_data(arduino_i2c_address, Command.STEP_TIMING.value,
+                                           protocol.STEP_TIMING_SIZE)
+        return protocol.transport_stopped(data)
+    except OSError:
+        return None
+
+
 def _poll_update_notice():
     if (not state.startup_confirmed or state.needs_setup or state.scanning or state.transfer.draining
             or state.transfer.pending_count or state.target_probe or preview_zoom or _menu_active()
@@ -797,13 +808,7 @@ def _poll_update_notice():
     # when a check or a change to the idle display is pending.
     if time.monotonic() < state.notice_retry:
         return
-    try:
-        data = arduino.read_i2c_block_data(arduino_i2c_address, Command.STEP_TIMING.value,
-                                           protocol.STEP_TIMING_SIZE)
-        stopped = protocol.transport_stopped(data)
-    except OSError:
-        stopped = False
-    if not stopped:
+    if not _transport_stopped():
         state.notice_retry = time.monotonic() + 1
         return
     if due:
@@ -3681,6 +3686,7 @@ def _show_preview(zoom):
     state.exposure_notice_until = 0
     camera_start()
     preview_zoom = zoom
+    state.preview_idle_since = None
     if zoom == 1 and shutter_speed is None:
         tell_arduino(Command.TELL_INITVALUES)
     _apply_zoom()
@@ -4492,6 +4498,7 @@ def _poll_controller():
     if not state.scanning:
         _poll_download(command == Command.IDLE and received[3] != 2)
     if not state.scanning and command in (Command.IDLE, Command.SET_EXP) and received[3] == 2:
+        state.preview_idle_since = None
         if state.notice_text:
             state.notice_text = ""
             if current_screen in NOTICE_SCREENS:
@@ -4705,6 +4712,27 @@ def _dispatch_camera(command, received):
     action(received[1:])
 
 
+def _poll_preview_sleep(now):
+    if (shutting_down or state.needs_setup or mcu_flash_in_progress
+            or _menu_active() or power_warning_active):
+        state.preview_idle_since = None
+        return
+    # The motion flag fires once, even for a long rewind. Check the motor
+    # until it stops and once more before switching off the controller.
+    if state.preview_idle_since is not None and (
+            now - state.preview_idle_since < SLEEP_TIMEOUT_S or state.transfer.draining or state.target_probe):
+        return
+    stopped = _transport_stopped()
+    if stopped is None:
+        return
+    if not stopped:
+        state.preview_idle_since = None
+    elif state.preview_idle_since is None:
+        state.preview_idle_since = now
+    else:
+        _enter_sleep_mode()
+
+
 class ServiceCycle:
     """Run one pass of the scanner service on the controller thread."""
 
@@ -4725,6 +4753,7 @@ class ServiceCycle:
         if (
             not state.scanning
             and not shutting_down
+            and not preview_zoom
             and (
                 current_screen in {
                     "insert-film",
@@ -4743,7 +4772,7 @@ class ServiceCycle:
                 idle_since = now
             if (
                 idle_since is not None
-                and (now - idle_since) >= 900.0
+                and (now - idle_since) >= SLEEP_TIMEOUT_S
                 and current_screen != "too-much-power"
             ):
                 _enter_sleep_mode()
@@ -4761,6 +4790,12 @@ class ServiceCycle:
             _refresh_pairing_requests(paired)
             sync_usb_resources(paired)
         loop()
+        # Process a step or START queued at the deadline before powering down.
+        if preview_zoom and not state.scanning:
+            _poll_preview_sleep(now)
+            if sleep_mode:
+                time.sleep(0.1)
+                return True
         if update_mode or update_dialog.mailbox is not None or update_process is not None:
             _poll_update()
         _send_remote_button()

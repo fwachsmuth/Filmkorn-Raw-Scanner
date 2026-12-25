@@ -193,10 +193,12 @@ def decode_transport_status(data) -> Optional[TransportStatus]:
     return TransportStatus(*struct.unpack("<BBBIHH", bytes(data[1:-1])))
 
 
-def transport_stopped(data):
+def transport_stopped(data) -> Optional[bool]:
     # STEP_TIMING reports both single steps and continuous winding.
-    return (len(data) == STEP_TIMING_SIZE and data[0] == Command.STEP_TIMING.value
-            and crc8(data[:-1]) == data[-1] and not data[1] & 3)
+    if (len(data) != STEP_TIMING_SIZE or data[0] != Command.STEP_TIMING.value
+            or crc8(data[:-1]) != data[-1]):
+        return None
+    return not data[1] & 3
 
 
 def encode_transport(command, token, extra=b""):

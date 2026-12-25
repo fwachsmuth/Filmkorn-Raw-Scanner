@@ -159,6 +159,11 @@ void paired() {
       if (a == -1) {
         pins[FILM_END_PIN] = b;
         panel();
+      } else if (a == -2) {
+        CHECK(eye);
+        delay(b * TIMER0_PRESCALER_SCALE);
+        eye();
+        braked();
       } else panel(a,b);
     } else {
       Wire.index = 0;

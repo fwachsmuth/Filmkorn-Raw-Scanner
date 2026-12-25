@@ -98,6 +98,8 @@ The Pi polls the controller over I2C. A `CMD_PANEL_EVENT` (83) tells the Pi to r
 
 **Sleep and wake.** Press Power to put the scanner to sleep. Any panel button can wake it. Release the button and press again to use it. Holding Scan or Stop through wake cannot start a scan or open Settings.
 
+If you leave preview on, the scanner turns off the lamp and goes to sleep after 15 minutes with the transport stopped. A single step in either direction restarts the timer. After winding, the timer starts when the motor stops.
+
 Power grounds the I²C clock, so the Pi cycles controller power on GPIO16 to enter standby. The controller boots with the motor braked and the lamp and fan off. It waits for all buttons to come up, then remembers a press until the Pi configures it again. The Pi checks panel status every 100 ms while Power is released. Session zero reports `CMD_STANDBY` (84) or `CMD_WAKE` (85). If the controller still has an active session or stops responding for two seconds, the Pi cuts controller power. Power and the private remote can still wake the scanner.
 
 For an empty-gate reference, the Pi also reads `CMD_TRANSPORT_STATUS` (142). Bit 7 of the flags confirms the gate stayed empty with the lamp on and the transport stopped since the previous status read. The controller remembers interruptions even if another command replaces the film notification. A missing or invalid reply cancels the measurement. Older firmware leaves this bit clear, so scans proceed without an automatic reference.

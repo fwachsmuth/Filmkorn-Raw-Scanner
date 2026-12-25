@@ -52,6 +52,9 @@ class Board:
         for _ in range(samples):
             self.transfer(0, -1, int(present))
 
+    def finish_step(self):
+        self.transfer(0, -2, 80)  # Eye pulse after 80 ms.
+
     def key(self, name, *, hold=False):
         a, b = {"up": (50, 0), "back": (140, 0), "down": (0, 310), "ok": (0, 140),
                 "scan": (0, 50), "zoom": (310, 0),
@@ -838,6 +841,94 @@ class Buttons(ControllerFixture):
             self.press("release")
         self.idle()
         self.assertFalse(pi.state.scanning or self.board.steps)
+
+    def preview_cycle(self):
+        self.patch(pi, _check_roll_conflict=MagicMock(), _poll_transfer=MagicMock(),
+                   _poll_target=MagicMock(), _is_paired=lambda: True, sync_usb_resources=MagicMock(),
+                   _check_usb_power_warning=MagicMock(), _select_resolution=MagicMock())
+        pi.GPIO.input.return_value = 1
+        service = pi.ServiceCycle()
+
+        def step(now, key="release"):
+            self.board.key(key)
+            with patch.object(pi.time, "monotonic", return_value=now):
+                self.assertTrue(service.step(now))
+
+        return step
+
+    def test_lamp_preview_gets_a_full_idle_timeout_and_powers_down(self):
+        step = self.preview_cycle()
+        pi.idle_since = 1
+        step(900, "lamp")
+        self.assertTrue(pi._read_transport_status().lit)
+        self.assertIsNone(pi.current_screen)
+        step(1799.9)
+        self.assertFalse(pi.sleep_mode)
+        step(1800)
+        self.assertTrue(pi.sleep_mode)
+        self.assertEqual(pi.preview_zoom, 0)
+        self.assertEqual(pi.GPIO.output.call_args_list, [
+            call(pi.UC_POWER_GPIO, pi.GPIO.LOW), call(pi.UC_POWER_GPIO, pi.GPIO.HIGH)])
+        self.reset_board()
+        self.assertFalse(pi._read_transport_status().lit)
+        self.assertEqual(pi._read_panel_status().event, pi.Command.STANDBY.value)
+
+    def test_single_steps_between_polls_restart_the_preview_timeout(self):
+        step = self.preview_cycle()
+        step(10, "lamp")
+        for now, key in ((909, "down"), (1808, "up")):
+            self.board.key(key)
+            self.board.finish_step()
+            step(now)
+            step(now + 1)
+            self.assertFalse(pi.sleep_mode)
+            self.assertTrue(pi._read_transport_status().lit)
+        step(2707.9)
+        self.assertFalse(pi.sleep_mode)
+        step(2708)
+        self.assertTrue(pi.sleep_mode)
+
+    def test_preview_sleep_waits_for_the_last_transfer(self):
+        step = self.preview_cycle()
+        step(10, "lamp")
+        pi.state.transfer.draining = True
+        pi.show_screen("waiting-for-files-to-sync")
+        step(910)
+        self.assertFalse(pi.sleep_mode)
+        pi.state.transfer.draining = False
+        step(911)
+        self.assertTrue(pi.sleep_mode)
+
+    def test_preview_retries_a_missing_stop_confirmation_without_restarting_timeout(self):
+        step = self.preview_cycle()
+        step(10, "lamp")
+        read = self.board.read_i2c_block_data
+
+        def missed_status(address, register, size):
+            if register == pi.Command.STEP_TIMING.value:
+                raise OSError()
+            return read(address, register, size)
+
+        with patch.object(self.board, "read_i2c_block_data", missed_status):
+            step(910)
+            self.assertFalse(pi.sleep_mode)
+        step(910.1)
+        self.assertTrue(pi.sleep_mode)
+
+    def test_zoom_preview_waits_a_full_timeout_after_winding_stops(self):
+        step = self.preview_cycle()
+        step(10, "zoom")
+        self.assertEqual(pi.preview_zoom, 3)
+        step(910, "back")  # Start rewinding on the poll that would put the scanner to sleep.
+        step(1811)
+        self.assertNotEqual(self.board.motor, 0)
+        self.assertFalse(pi.sleep_mode)
+        step(1820, "stop")
+        self.assertEqual(self.board.motor, 0)
+        step(2719.9)
+        self.assertFalse(pi.sleep_mode)
+        step(2720)
+        self.assertTrue(pi.sleep_mode)
 
     def test_idle_timeout_and_missing_standby_keep_power_wake(self):
         pi.GPIO.input.return_value = 1
