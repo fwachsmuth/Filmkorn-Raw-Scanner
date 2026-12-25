@@ -11,6 +11,7 @@ class ServiceCycle(unittest.TestCase):
     def test_controller_ack_precedes_remote_and_periodic_work_keeps_its_cadence(self):
         events = MagicMock()
         events.button.return_value = False
+        events.stopped.return_value = True
         events.switch.return_value = 1
         service = pi.ServiceCycle()
 
@@ -26,6 +27,7 @@ class ServiceCycle(unittest.TestCase):
                             _check_roll_conflict=events.conflict, _poll_transfer=events.transfer,
                             _poll_target=events.target, sync_usb_resources=events.resources,
                             _poll_overlay=events.overlay, _poll_controller=events.controller,
+                            _transport_stopped=events.stopped,
                             _ack_panel=events.ack, _poll_update=events.update,
                             _send_remote_button=events.remote, _check_usb_power_warning=events.power,
                             _check_usb3_speed_warning=events.speed, _select_resolution=events.resolution,
@@ -34,7 +36,7 @@ class ServiceCycle(unittest.TestCase):
             panel = [call.overlay(), call.controller(), call.ack()]
             checks = [call.remote(), call.power(), call.speed()]
             resolution = [call.switch(17), call.resolution(1)]
-            step(.49, [call.button(.49), *panel, *checks, call.pause(.1)])
+            step(.49, [call.button(.49), *panel, call.stopped(), *checks, call.pause(.1)])
             step(.5, [call.button(.5), *panel, *checks, *resolution, call.pause(.1)])
             pi.update_mode = True
             step(1, [call.button(1), call.conflict(), call.transfer(), call.target(1),

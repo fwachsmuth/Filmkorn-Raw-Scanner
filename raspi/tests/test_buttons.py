@@ -548,6 +548,28 @@ class Buttons(ControllerFixture):
         self.press("release")
         self.assertEqual(self.board.motor, 0)
 
+    def test_remote_stop_retries_a_lost_write_but_a_step_never_repeats(self):
+        self.press("back")
+        self.assertNotEqual(self.board.motor, 0)
+        write = self.board.write_i2c_block_data
+
+        def lose_first(*args):
+            if bus.call_count == 1:
+                raise OSError(errno.EIO, "lost")
+            return write(*args)
+
+        with patch.object(self.board, "write_i2c_block_data", side_effect=lose_first) as bus:
+            with self.assertLogs(level="WARNING"):
+                self.remote("stop")
+            self.assertEqual(bus.call_count, 2)
+            self.assertEqual(self.board.motor, 0)
+            bus.reset_mock()
+            controls, context = pi.display.controls, pi.display.context
+            self.assertTrue(controls.press("step", controls.ticket(context), context))
+            with self.assertLogs(level="WARNING"):
+                self.assertFalse(pi._send_remote_button())
+            self.assertEqual(bus.call_count, 1)
+
     def test_drive_removed_in_settings(self):
         pi.storage_location = 1
         self.patch(pi, _usb_checked=lambda: False, _get_mount_device=lambda _: "/dev/sda",
@@ -997,10 +1019,9 @@ class Buttons(ControllerFixture):
         self.assertTrue(pi.sleep_mode)
 
     def test_idle_timeout_and_missing_standby_keep_power_wake(self):
-        pi.GPIO.input.return_value = 1
+        step = self.preview_cycle()
         pi.idle_since = 1
-        with patch.object(pi.time, "monotonic", return_value=901):
-            self.assertTrue(pi.ServiceCycle().step(901))
+        step(901)
         self.assertTrue(pi.sleep_mode)
         self.reset_board()
         with patch.object(self.board, "read_i2c_block_data", side_effect=OSError()):
@@ -1014,6 +1035,33 @@ class Buttons(ControllerFixture):
         self.assertTrue(pi._poll_sleep_button(904.1))
         self.assertFalse(pi.sleep_mode)
         pi.GPIO.output.assert_called_with(pi.UC_POWER_GPIO, pi.GPIO.HIGH)
+
+    def test_rewind_without_preview_restarts_timeout_after_stop(self):
+        step = self.preview_cycle()
+        pi.idle_since = 1
+        step(901, "back")
+        step(1802)
+        self.assertFalse(pi.sleep_mode)
+        self.assertNotEqual(self.board.motor, 0)
+        self.assertEqual(pi.preview_zoom, 0)
+        step(1803, "stop")
+        step(2702.9)
+        self.assertFalse(pi.sleep_mode)
+        step(2703)
+        self.assertTrue(pi.sleep_mode)
+
+    def test_status_sleep_checks_motor_even_if_movement_report_was_lost(self):
+        step = self.preview_cycle()
+        self.board.film(False, 70)
+        step(10)
+        self.assertEqual(pi.current_screen, "insert-film")
+        self.board.key("ok")
+        self.board.key("release")
+        self.assertEqual(pi.ask_arduino()[3], 2)
+        step(910)
+        self.assertFalse(pi.sleep_mode)
+        self.assertNotEqual(self.board.motor, 0)
+        self.assertEqual(pi.preview_zoom, 0)
 
     def test_still_configured_controller_is_powered_off(self):
         pi.GPIO.input.return_value = 1

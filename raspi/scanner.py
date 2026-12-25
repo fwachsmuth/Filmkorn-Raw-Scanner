@@ -225,6 +225,7 @@ _translations: dict = {}
 
 current_version_label = None
 NOTICE_SCREENS = {"insert-film", "ready-to-scan", "ready-to-scan-local", "ready-to-scan-net"}
+IDLE_SCREENS = NOTICE_SCREENS | {"no-usb3-drive", "no-drive-connected"}
 mcu_flash_in_progress = False
 MCU_FLASH_SCRIPT = os.path.join(repo_root, "scan-controller", "bootstrap", "flash-atmega328.sh")
 MCU_HEX_HASH_FILE = os.path.join(os.path.dirname(__file__), ".mcu_hex_hash")
@@ -758,7 +759,7 @@ def show_screen(message):
     if current_screen != message:
         state.notice_text = ""
     current_screen = message
-    if message in {"insert-film", "ready-to-scan", "ready-to-scan-local", "ready-to-scan-net", "no-usb3-drive", "no-drive-connected"}:
+    if message in IDLE_SCREENS:
         idle_since = time.monotonic()
     else:
         idle_since = None
@@ -4265,17 +4266,22 @@ def _send_remote_button(stop_only=False):
         button = monitor.BUTTONS["stop"]
     if button is None or sleep_mode or shutting_down or mcu_flash_in_progress or state.needs_setup:
         return False
-    try:
-        # A failed write may already have reached the controller. Never repeat a step.
-        arduino.write_i2c_block_data(arduino_i2c_address, Command.REMOTE_BUTTON.value,
-                                     [button, button ^ 0xff])
-        # The controller reports the same motion flag for a step and continuous winding.
-        step = button in (monitor.BUTTONS["back"], monitor.BUTTONS["step"])
-        state.remote_step_until = time.monotonic() + 0.6 if step else 0
-        return True
-    except OSError as exc:
-        logging.warning("Remote button write failed: %s", exc)
+    # A failed write may have arrived. Only Stop is safe to repeat here.
+    # Scans already retry Stop before sending the next READY.
+    attempts = 2 if button == monitor.BUTTONS["stop"] and not state.scanning else 1
+    for _ in range(attempts):
+        try:
+            arduino.write_i2c_block_data(arduino_i2c_address, Command.REMOTE_BUTTON.value,
+                                         [button, button ^ 0xff])
+            break
+        except OSError as exc:
+            logging.warning("Remote button write failed: %s", exc)
+    else:
         return False
+    # The controller reports the same motion flag for a step and continuous winding.
+    step = button in (monitor.BUTTONS["back"], monitor.BUTTONS["step"])
+    state.remote_step_until = time.monotonic() + 0.6 if step else 0
+    return True
 
 
 def say_ready():
@@ -4551,6 +4557,7 @@ def loop():
 
 
 def _poll_controller():
+    global idle_since
     if mcu_flash_in_progress:
         time.sleep(0.05)
         return
@@ -4616,6 +4623,7 @@ def _poll_controller():
     if not state.scanning:
         _poll_download(command == Command.IDLE and received[3] != 2)
     if not state.scanning and command in (Command.IDLE, Command.SET_EXP) and received[3] == 2:
+        idle_since = None
         state.preview_idle_since = None
         if state.notice_text:
             state.notice_text = ""
@@ -4834,25 +4842,29 @@ def _dispatch_camera(command, received):
     action(received[1:])
 
 
-def _poll_preview_sleep(now):
+def _poll_idle_sleep(now):
+    global idle_since
     if (shutting_down or state.needs_setup or mcu_flash_in_progress
             or _menu_active() or power_warning_active):
         state.preview_idle_since = None
         return
+    if not preview_zoom and current_screen not in IDLE_SCREENS:
+        return
     # The motion flag fires once, even for a long rewind. Check the motor
     # until it stops and once more before switching off the controller.
-    if state.preview_idle_since is not None and (
-            now - state.preview_idle_since < SLEEP_TIMEOUT_S or state.transfer.draining or state.target_probe):
+    since = state.preview_idle_since if preview_zoom else idle_since
+    if since is not None and (
+            now - since < SLEEP_TIMEOUT_S or state.transfer.draining or state.target_probe):
         return
     stopped = _transport_stopped()
     if stopped is None:
         return
-    if not stopped:
-        state.preview_idle_since = None
-    elif state.preview_idle_since is None:
-        state.preview_idle_since = now
-    else:
+    if stopped and since is not None:
         _enter_sleep_mode()
+    elif preview_zoom:
+        state.preview_idle_since = now if stopped else None
+    else:
+        idle_since = now if stopped else None
 
 
 class ServiceCycle:
@@ -4872,25 +4884,9 @@ class ServiceCycle:
             if sleep_mode:
                 time.sleep(0.1)
                 return True
-        if (
-            not state.scanning
-            and not shutting_down
-            and not preview_zoom
-            and (
-                current_screen in {
-                    "insert-film",
-                    "ready-to-scan",
-                    "ready-to-scan-local",
-                    "ready-to-scan-net",
-                    "no-drive-connected",
-                    "too-much-power",
-                    "no-usb3-drive",
-                    "no-camera-connected",
-                }
-                or pairing_mode
-            )
-        ):
-            if current_screen in {"no-drive-connected", "no-camera-connected"} and idle_since is None:
+        if (not state.scanning and not shutting_down and not preview_zoom
+                and (current_screen == "no-camera-connected" or pairing_mode)):
+            if current_screen == "no-camera-connected" and idle_since is None:
                 idle_since = now
             if (
                 idle_since is not None
@@ -4913,8 +4909,8 @@ class ServiceCycle:
             _refresh_usb_resources(paired)
         loop()
         # Process a step or START queued at the deadline before powering down.
-        if preview_zoom and not state.scanning:
-            _poll_preview_sleep(now)
+        if not state.scanning and not no_camera:
+            _poll_idle_sleep(now)
             if sleep_mode:
                 time.sleep(0.1)
                 return True

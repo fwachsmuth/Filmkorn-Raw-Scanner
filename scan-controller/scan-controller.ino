@@ -728,8 +728,7 @@ void loop() {
         case RUNREV:
           gateInterrupted = true;
           transportMoved = true;
-          if (motorState == FWD && !stopBriefly()) break;
-          motorState = REV;
+          if (!beginWinding(REV)) break;
           Serial.print(F("Motor: << at Speed "));
           Serial.println(fps18MotorPower);
           motorRev();
@@ -759,12 +758,11 @@ void loop() {
         case RUNFWD:
           gateInterrupted = true;
           transportMoved = true;
-          if (motorState == REV && !stopBriefly()) break;
           if (motorState != FWD) {
             resetFilmDetection();
             lightOnFilm = !lampMode;
           }
-          motorState = FWD;
+          if (!beginWinding(FWD)) break;
           Serial.print(F("Motor: >> at Speed "));
           Serial.println(fps18MotorPower);
           motorFwd();
@@ -1136,11 +1134,17 @@ void stopMotor() {
   Serial.println(F("Motor: Stop"));
 }
 
-bool stopBriefly() {
-  // This makes direct direction changes less harsh
-  stopMotor();
-  Serial.println(F("(Briefly...)"));
-  return waitForMotor(250);
+bool beginWinding(MotorState direction) {
+  if (motorState != STOPPED && motorState != direction) {
+    stopMotor();
+    if (!waitForMotor(250)) return false;
+  }
+  // The Pi can reconfigure the controller during the direction change.
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    if (!armed || panelEvent || abortPending || remotePending == STOP) return false;
+    motorState = direction;
+  }
+  return true;
 }
 
 void setLampMode(bool mode) {
@@ -1286,10 +1290,8 @@ ControlButton remoteButton(bool panelFree) {
   }
   if (!code || menuState == MENU_REMOTE || menuState == MENU_WIFI ||
       menuState == MENU_PAIRING || menuState == MENU_SSH) return NONE;
-  if (code == REMOTE_RELEASE) {
-    if (remoteRun) stopMotor();
-    return NONE;
-  }
+  // A simultaneous panel press must not reverse the motor as we brake.
+  if (code == REMOTE_RELEASE) return remoteRun ? STOP : NONE;
   if (code == STOP && menuState == MENU_IDLE) return STOP;
   if (!panelFree || isScanning || filmEjectAdvances ||
       (uint32_t)(millis() - received) > 400 * TIMER0_PRESCALER_SCALE) return NONE;

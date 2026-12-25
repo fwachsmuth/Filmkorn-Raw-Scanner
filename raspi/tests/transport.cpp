@@ -12,8 +12,8 @@ using byte = uint8_t;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
 enum { LOW, HIGH, OUTPUT, INPUT, FALLING, A0 = 14, A1, A2, A3, A4, A5, A6, A7 };
 int MCUSR, TCCR0B, EIFR, pins[24], adc[24], steps;
-uint32_t ticks, stopAt, ackAt, filmAt;
-bool remoteStop, pulses;
+uint32_t ticks, stopAt, ackAt, filmAt, configureAt;
+bool remoteStop, pulses, armAfterConfigure;
 void (*eye)();
 
 void pinMode(int, int) {}
@@ -69,6 +69,11 @@ void packet(Command command, uint32_t token, uint16_t extra = 0) {
 
 void delay(unsigned long duration) {
   ticks += duration;
+  if (configureAt && ticks >= configureAt) {
+    configureAt = 0;
+    packet(CMD_CONFIGURE, 2000, 100);
+    if (armAfterConfigure) packet(CMD_ARM, 2000);
+  }
   if (filmAt && ticks >= filmAt) {
     pins[FILM_END_PIN] = HIGH;
     filmAt = 0;
@@ -528,6 +533,26 @@ int main(int argc, char **argv) {
     stopAt = ticks + 50 * 64;
     panel(0, 140);
     braked();
+  } else if (!std::strcmp(test, "reverse-setup") || !std::strcmp(test, "reverse-arm")) {
+    armAfterConfigure = !std::strcmp(test, "reverse-arm");
+    panel(140);
+    panel();
+    CHECK(motorState == REV);
+    configureAt = ticks + 100 * 64;
+    panel(0, 140);
+    CHECK(panelEvent == CMD_NEEDS_SETUP && armed == armAfterConfigure);
+    braked();
+  } else if (!std::strcmp(test, "release-reverse")) {
+    send({CMD_REMOTE_BUTTON, RUNREV, uint8_t(~RUNREV)});
+    panel();
+    panel();
+    CHECK(motorState == REV && remoteRun);
+    send({CMD_REMOTE_BUTTON, REMOTE_RELEASE, uint8_t(~REMOTE_RELEASE)});
+    panel(0, 140);
+    braked();
+    panel();
+    panel(0, 140);
+    CHECK(motorState == FWD && !remoteRun);
   } else if (!std::strcmp(test, "calibration")) {
     motorMinDuty = 174;
     for (int when : {20, 150, 360, 4000}) {

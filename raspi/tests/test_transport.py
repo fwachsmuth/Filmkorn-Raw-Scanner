@@ -40,6 +40,7 @@ class Transport(ControllerFixture):
         for case in ("standby", "eeprom-bounds", "empty-gate", "wind-light", "wind-remote", "wind-scan",
                      "threshold", "first-edge", "partial-abort", "partial-timeout",
                      "direction-change", "held-stop", "ramp", "reverse", "calibration", "menu-reject",
+                     "reverse-setup", "reverse-arm", "release-reverse",
                      "threading", "inverted", "disabled", "film-wrap", "short-roll", "scan-bounce", "scan-return",
                      "tail", "tail-return", "return-at-stop", "return-at-eject",
                      "eject", "wrap", "debounce", "eeprom", "normal", "early", "missed",
