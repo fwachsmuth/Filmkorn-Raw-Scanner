@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 
@@ -78,13 +79,27 @@ def apply(path, backups):
     print("Systemd status messages will be hidden on the next boot.", file=sys.stderr)
 
 
+def _restore_sd_boot():
+    # Older wake scripts could leave the boot partition unmounted before OTA.
+    # Only start the automatic mount from a standard scanner SD card.
+    root = Path("/dev/mmcblk0p2")
+    if not root.is_block_device() or root.stat().st_rdev != Path("/").stat().st_dev:
+        return False
+    entry = subprocess.run(
+        ["findmnt", "-rn", "--fstab", "--evaluate", "--mountpoint", BOOT, "-o", "SOURCE,FSTYPE,OPTIONS"],
+        capture_output=True, text=True, timeout=5, check=True)
+    if entry.stdout.split() != ["/dev/mmcblk0p1", "vfat", "defaults"]:
+        return False
+    subprocess.run(["systemctl", "start", "boot-firmware.mount"], timeout=15, check=True)
+    return BOOT.is_mount() and BOOT.stat().st_dev == Path("/dev/mmcblk0p1").stat().st_rdev
+
+
 def migrate():
-    # An unmounted or custom boot partition should never block a scanner update.
     try:
-        if not BOOT.is_mount():
+        if not BOOT.is_mount() and not _restore_sd_boot():
             raise ValueError(f"{BOOT} is not mounted")
         apply(BOOT / "cmdline.txt", BACKUPS)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Warning: Could not configure the boot display. {error}", file=sys.stderr)
 
 

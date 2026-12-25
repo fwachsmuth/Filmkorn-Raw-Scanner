@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 python3 -B -m unittest discover -s raspi/tests -p 'test_ota*.py'
 python3 -B -m unittest discover -s raspi/tests -p test_update_storage.py
+python3 -B -m unittest discover -s raspi/tests -p test_usb_mount.py
 
 dev="$PWD/host-computer/helper/dev"
 bash "$dev/test-raspi-image.sh"

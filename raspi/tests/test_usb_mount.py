@@ -19,6 +19,28 @@ class Mount(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
+    def test_wake_only_restarts_scan_drive_mounts_when_needed(self):
+        script = (ROOT / "scanner-helpers/filmkorn-wake.sh").read_text()
+        script = script.replace("/sys/", str(self.root) + "/")
+        block = self.root / "block"
+        block.mkdir()
+        for name in ("mmcblk0", "mmcblk0p1", "mmcblk0p2", "loop0", "nvme0n1", "sda1"):
+            (block / name).touch()
+        stubs = """
+mountpoint() { [[ "$*" == "-q /mnt/usb" && $mounted == yes ]]; }
+systemctl() { echo "$*"; }
+udevadm() { echo "unexpected udev event: $*"; }
+"""
+        for mounted, disks in (("no", []), ("no", ["sda", "sdb"]), ("yes", [])):
+            for name in disks:
+                (block / name).touch()
+            result = subprocess.run(["/bin/bash", "-c", stubs + script], check=True,
+                                    env={"PATH": str(self.root), "mounted": mounted},
+                                    capture_output=True, text=True)
+            calls = [line for line in result.stdout.splitlines() if not line.startswith("[filmkorn-wake]")]
+            self.assertEqual(calls, [f"--no-block restart usb-mount-largest@{name}.service" for name in disks]
+                             + ["start filmkorn-lsyncd.service filmkorn-scanner.service"])
+
     def test_only_the_owner_can_remove_a_mount(self):
         script = (ROOT / "scanner-helpers/mount-largest-usb.sh").read_text()
         script = script.replace("/run/", str(self.root) + "/")

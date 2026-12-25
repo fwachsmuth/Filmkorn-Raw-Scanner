@@ -4,9 +4,10 @@ from contextlib import redirect_stderr
 import importlib.util
 import io
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 spec = importlib.util.spec_from_file_location(
@@ -26,12 +27,51 @@ class BootSettings(unittest.TestCase):
         self.original = b'console=tty1 root=PARTUUID=abc-02 rootwait\r\n'
         self.path.write_bytes(self.original)
 
-    def migrate(self, mounted=True):
+    def migrate(self, mounted=True, restored=False):
         log = io.StringIO()
         with patch.multiple(boot, BOOT=self.path.parent, BACKUPS=self.backups), \
-                patch.object(Path, "is_mount", return_value=mounted), redirect_stderr(log):
+                patch.object(Path, "is_mount", side_effect=[mounted, restored]), redirect_stderr(log):
             boot.migrate()
         return log.getvalue()
+
+    def sd_card(self):
+        root = Mock()
+        root.stat.return_value.st_rdev = Path("/").stat().st_dev
+        firmware = Mock()
+        firmware.stat.return_value.st_rdev = self.path.stat().st_dev
+        devices = {"/dev/mmcblk0p2": root, "/dev/mmcblk0p1": firmware}
+        self.enterContext(patch.object(boot, "Path", side_effect=lambda name: devices.get(name, Path(name))))
+        return root, firmware
+
+    def test_restore_standard_sd_boot_after_an_older_wake(self):
+        self.sd_card()
+        with patch.object(boot.subprocess, "run") as run:
+            run.return_value.stdout = "/dev/mmcblk0p1 vfat defaults\n"
+            self.assertIn("next boot", self.migrate(mounted=False, restored=True))
+            self.assertEqual(run.call_args.args[0], ["systemctl", "start", "boot-firmware.mount"])
+            self.assertEqual(self.path.read_bytes(), self.original.rstrip() + b" systemd.show_status=false\n")
+            saved, = self.backups.iterdir()
+            self.assertEqual(saved.read_bytes(), self.original)
+
+    def test_custom_or_failed_boot_mount_never_writes_to_the_root_filesystem(self):
+        root, firmware = self.sd_card()
+        with patch.object(boot.subprocess, "run") as run:
+            root.is_block_device.return_value = False
+            self.assertIn("not mounted", self.migrate(False))
+            run.assert_not_called()
+            root.is_block_device.return_value = True
+            for entry in ("/dev/sda1 vfat defaults", "/dev/mmcblk0p1 vfat noauto"):
+                run.return_value.stdout = entry
+                self.assertIn("not mounted", self.migrate(False))
+                self.assertEqual(run.call_args.args[0][0], "findmnt")
+            run.return_value.stdout = "/dev/mmcblk0p1 vfat defaults"
+            self.assertIn("not mounted", self.migrate(False))
+            firmware.stat.return_value.st_rdev += 1
+            self.assertIn("not mounted", self.migrate(mounted=False, restored=True))
+            run.side_effect = [run.return_value, subprocess.TimeoutExpired("systemctl", 15)]
+            self.assertIn("Warning", self.migrate(False))
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.backups.exists())
 
     def test_duplicates_quotes_and_init_arguments(self):
         line = (b'systemd.show_status\troot=/dev/mmcblk0p2 systemd.show_status=auto '

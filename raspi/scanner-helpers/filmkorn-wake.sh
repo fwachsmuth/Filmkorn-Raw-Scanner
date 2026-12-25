@@ -34,10 +34,15 @@ for backlight in /sys/class/backlight/*; do
   fi
 done
 
-log "Triggering udev remove/add for block devices"
-udevadm trigger --subsystem-match=block --action=remove || true
-udevadm trigger --subsystem-match=block --action=add || true
-udevadm settle || true
+# Sleep unmounts the scan drive but leaves its oneshot service active.
+# Replaying device removal for every disk also unmounts /boot/firmware.
+if ! mountpoint -q /mnt/usb; then
+  for disk in /sys/block/sd[a-z]; do
+    [[ -e "$disk" ]] || continue
+    log "Checking scan drive ${disk##*/}"
+    systemctl --no-block restart "usb-mount-largest@${disk##*/}.service" || true
+  done
+fi
 
 log "Starting lsyncd and scanner services"
 systemctl start filmkorn-lsyncd.service filmkorn-scanner.service || true
