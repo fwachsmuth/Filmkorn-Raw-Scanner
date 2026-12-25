@@ -1,9 +1,11 @@
 #!/usr/bin/python3
-"""Offer one short-lived, Ethernet-only SSH command to an unpaired Mac."""
+"""Isolate Mac pairing and local maintenance logins from the normal SSH service."""
 
 import fcntl
+import ipaddress
 import os
 from pathlib import Path
+import pwd
 import re
 import socket
 import subprocess
@@ -19,6 +21,7 @@ OLD_MARKER = Path("/var/lib/filmkorn/otp_expires_at")
 OLD_CONFIG = Path("/etc/ssh/sshd_config.d/filmkorn-password.conf")
 HOST_KEY = "/etc/ssh/ssh_host_ed25519_key"
 PREPARE = "/usr/bin/python3 /home/pi/Filmkorn-Raw-Scanner/raspi/pairing/manage.py prepare"
+SSH_PORT = 2225
 
 
 def run(*args, data=None):
@@ -65,12 +68,25 @@ def revoke(expected=None):
     SESSION.unlink()
 
 
-def activate(session, code):
+def activate(session, code, endpoint=None):
     name = unit(session)
+    if endpoint is None:
+        if not re.fullmatch("[0-9]{6}", code):
+            raise ValueError("Invalid pairing code")
+        lifetime = "--property=RuntimeMaxSec=120s"
+        listener = ["listen", session]
+    else:
+        interface, address = endpoint
+        if interface not in ("eth0", "wlan0") or not re.fullmatch("[0-9]{10}", code):
+            raise ValueError("Invalid SSH access request")
+        ip = ipaddress.IPv4Address(address)
+        if ip.is_unspecified or ip.is_multicast or ip.is_loopback:
+            raise ValueError("Invalid SSH address")
+        # The scanner watches this directory until systemd removes it on logout.
+        lifetime = f"--property=RuntimeDirectory=filmkorn-ssh-{session}"
+        listener = ["listen-ssh", session, interface, str(ip)]
     revoke()
     retire_legacy()
-    if not re.fullmatch("[0-9]{6}", code):
-        raise ValueError("Invalid pairing code")
     # Only the temporary daemon sees this password. A failed launch cannot
     # enable password login on port 22, on the console or after reboot.
     with tempfile.TemporaryDirectory(dir=RUN) as temp:
@@ -87,42 +103,92 @@ def activate(session, code):
         try:
             run("systemd-run", "--quiet", "--collect", "--unit=" + name,
                 "--service-type=notify", "--property=TimeoutStartSec=5s",
-                "--property=RuntimeMaxSec=120s", "--property=TimeoutStopSec=1s",
+                lifetime, "--property=TimeoutStopSec=1s",
                 "--property=KillMode=control-group", "--property=BindsTo=filmkorn-scanner.service",
                 "--property=After=filmkorn-scanner.service",
                 f"--property=BindReadOnlyPaths={shadow}:/etc/shadow",
-                f"--setenv=FILMKORN_SHADOW={shadow}", HELPER, "listen", session)
+                f"--setenv=FILMKORN_SHADOW={shadow}", HELPER, *listener)
         except BaseException:
             revoke(session)
             raise
 
 
-def sshd(session):
+def sshd(session, *, shell=False):
     unit(session)
     command = ["/usr/sbin/sshd", "-f", "/dev/null", "-h", HOST_KEY]
+    if shell:
+        options = ("PermitTTY yes", "MaxAuthTries 3", "ClientAliveInterval 15", "ClientAliveCountMax 3",
+                   f"ForceCommand {HELPER} shell {session}")
+    else:
+        options = ("PermitTTY no", "MaxAuthTries 1", f"ForceCommand FILMKORN_OTP_SESSION={session} {PREPARE}")
     for option in ("UsePAM no", "AllowUsers pi", "PermitRootLogin no", "AuthenticationMethods password",
                    "PasswordAuthentication yes", "PermitEmptyPasswords no", "PubkeyAuthentication no",
-                   "KbdInteractiveAuthentication no", "DisableForwarding yes", "PermitTTY no",
-                   "PermitUserRC no", "MaxAuthTries 1", "MaxSessions 1", "LoginGraceTime 120",
-                   f"ForceCommand FILMKORN_OTP_SESSION={session} {PREPARE}"):
+                   "KbdInteractiveAuthentication no", "DisableForwarding yes", "PermitUserRC no",
+                   "MaxSessions 1", "LoginGraceTime 120", *options):
         command.extend(["-o", option])
     return command
 
 
-def listen(session):
+def login_marker(session):
+    unit(session)
+    return RUN / f"filmkorn-ssh-{session}" / "connected"
+
+
+def shell(session):
+    # sshd runs this as pi after authentication. Hide the password on HDMI.
+    account = pwd.getpwnam("pi")
+    if os.getuid() != account.pw_uid or os.geteuid() != account.pw_uid:
+        raise RuntimeError("Only pi may open a temporary shell")
+    login_marker(session).write_text("1")
+    program = account.pw_shell
+    if "SSH_ORIGINAL_COMMAND" in os.environ:
+        os.execl(program, program, "-c", os.environ["SSH_ORIGINAL_COMMAND"])
+    os.execl(program, "-" + Path(program).name)
+
+
+def serve_shell(server, command, marker):
+    # Allow one connection. Starting a handshake must not restart the clock.
+    deadline = time.monotonic() + 120
+    server.settimeout(120)
+    try:
+        connection, _peer = server.accept()
+    except TimeoutError:
+        return
+    server.close()
+    with connection, subprocess.Popen([*command, "-i"], stdin=connection, stdout=connection) as child:
+        try:
+            child.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            if not marker.stat().st_size:
+                child.kill()
+            # systemd stops the whole group on Back, Stop or scanner shutdown.
+            child.wait()
+
+
+def listen(session, endpoint=None):
     # Refuse to use the host password database if mount isolation is unavailable.
     if not os.path.samefile(os.environ["FILMKORN_SHADOW"], "/etc/shadow"):
         raise RuntimeError("The temporary password is unavailable")
-    command = sshd(session)
+    command = sshd(session, shell=endpoint is not None)
     run(*command, "-t")
+    if endpoint is None:
+        interface, address, port = "eth0", "0.0.0.0", 2222
+    else:
+        interface, address = endpoint
+        port = SSH_PORT
+        marker = login_marker(session)
+        marker.touch(mode=0o644, exist_ok=False)
+        os.chown(marker, pwd.getpwnam("pi").pw_uid, -1)
     with socket.socket() as server:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"eth0\0")
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\0")
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind(("0.0.0.0", 2222))
+        server.bind((address, port))
         server.listen(1)
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
-            address = os.environ["NOTIFY_SOCKET"]
-            notify.sendto(b"READY=1", "\0" + address[1:] if address.startswith("@") else address)
+            path = os.environ["NOTIFY_SOCKET"]
+            notify.sendto(b"READY=1", "\0" + path[1:] if path.startswith("@") else path)
+        if endpoint is not None:
+            return serve_shell(server, command, marker)
         # One login at a time. systemd enforces the deadline even during login.
         for _ in range(5):
             connection, _peer = server.accept()
@@ -133,14 +199,20 @@ def listen(session):
             time.sleep(1)
 
 
-def main(action, session=None):
-    if action == "listen":
-        listen(session)
-        return
+def main(action, session=None, *endpoint):
+    if action == "shell":
+        return shell(session)
+    if action == "listen-ssh":
+        return listen(session, endpoint)
+    if action == "listen" and not endpoint:
+        return listen(session)
     with (RUN / "filmkorn-otp.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if action == "activate":
             activate(session, sys.stdin.readline(8).rstrip("\n"))
+        elif action == "ssh":
+            activate(session, sys.stdin.readline(12).rstrip("\n"), endpoint)
+            print(SSH_PORT)
         elif action == "revoke":
             revoke(session)
         elif action in ("boot", "migrate"):

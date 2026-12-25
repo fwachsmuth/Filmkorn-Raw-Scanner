@@ -103,6 +103,7 @@
   <section aria-label="Scanner display"><img id="jpeg" alt=""><img id="png" alt="">
     <p hidden data-mode="Remote setup">Press Back twice on the scanner to start using the remote.</p>
     <p hidden data-mode="Pair on the scanner">The pairing code appears only on the scanner display.</p>
+    <p hidden data-mode="Temporary SSH access">Use the buttons on the scanner to manage SSH access.</p>
     <p hidden data-mode="Set up Wi-Fi on the scanner">Follow the Wi-Fi instructions on the scanner display. The remote may disconnect during setup.</p>
     <button id="wake" hidden>Wake scanner</button>
   </section>
@@ -126,12 +127,13 @@ const german = navigator.language.startsWith('de');
 const tr = (en, de) => german ? de : en;
 const modes = {Preview:'Vorschau', Scanning:'Scan läuft', Status:'Status', Asleep:'Ruhezustand',
   Menu:'Menü', Starting:'Start', 'Remote setup':'Fernsteuerung', 'Pair on the scanner':'Kopplung',
-  'Set up Wi-Fi on the scanner':'WLAN'};
+  'Set up Wi-Fi on the scanner':'WLAN', 'Temporary SSH access':'Temporärer SSH-Zugang'};
 if (german) {
   document.documentElement.lang = 'de';
   document.querySelector('#holds').children[0].textContent = 'Halten für Belichtung';
   document.querySelector('#holds').children[1].textContent = 'Halten für Einstellungen';
   const notices = ['Am Scanner zweimal Zurück drücken.', 'Der Code ist nur am Scanner sichtbar.',
+    'Den SSH-Zugang steuerst du mit den Tasten am Scanner.',
     'Folge den Hinweisen am Scanner. Beim Einrichten kann die Verbindung abbrechen.'];
   document.querySelectorAll('section p[data-mode]').forEach((el,i) => el.textContent = notices[i]);
 }

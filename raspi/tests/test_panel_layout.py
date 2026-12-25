@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -46,6 +47,29 @@ class PanelLayout(unittest.TestCase):
         for block in (status[290:330], pairing[190:300]):
             columns = np.flatnonzero(block[:, :, :3].any(axis=(0, 2)))
             self.assertAlmostEqual((columns[0] + columns[-1]) / 2, 400, delta=5)
+
+    def test_ssh_shows_complete_host_and_fingerprint_then_hides_password(self):
+        access = SimpleNamespace(hostname="W" * 63, interface="eth0", address="192.0.2.10",
+                                 command="ssh -p 2225 pi@192.0.2.10", fingerprint="SHA256:" + "W" * 43,
+                                 connected=False, error="")
+        for path in (RASPI / "locales").glob("*.json"):
+            translate = json.loads(path.read_text()).__getitem__
+            for size in (ui.CAMERA_SIZE, ui.PANEL_SIZE):
+                with self.subTest(locale=path.stem, size=size), \
+                        patch.object(ui.ImageDraw.ImageDraw, "text", autospec=True) as draw:
+                    access.connected = False
+                    ui.ssh(access, "0123456789", translate, size=size)
+                    text = "".join(call.args[2] for call in draw.call_args_list)
+                    for part in (access.hostname, access.address, access.command, access.fingerprint,
+                                 "0123456789", translate("ssh.password")):
+                        self.assertIn(part, text)
+                    draw.reset_mock()
+                    access.connected = True
+                    ui.ssh(access, "0123456789", translate, size=size)
+                    text = "".join(call.args[2] for call in draw.call_args_list)
+                    self.assertIn(access.hostname, text)
+                    self.assertIn(access.address, text)
+                    self.assertNotIn("0123456789", text)
 
     def test_wide_release_notes_use_the_space_between_the_list_and_keys(self):
         labels = ["v1.4.0", "v1.3.0", "v1.2.0", "v1.1.0", "v1.0.0"]

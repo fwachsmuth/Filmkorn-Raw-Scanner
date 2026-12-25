@@ -366,7 +366,7 @@ class Buttons(ControllerFixture):
 
     def test_group_back_and_wrap_restore_the_exact_row(self):
         for row, page, last in ((3, pi.Page.TRANSPORT, 1), (4, pi.Page.MAINTENANCE, 2),
-                                (5, pi.Page.CONNECTIONS, 1)):
+                                (5, pi.Page.CONNECTIONS, 2)):
             with self.subTest(page=page):
                 self.settings(row)
                 self.press("ok")
@@ -451,7 +451,7 @@ class Buttons(ControllerFixture):
     def test_reject_stale_main_count_and_out_of_range_group_rows(self):
         packet = self.board.read_i2c_block_data(42, pi.Command.PANEL_STATUS.value, pi.protocol.PANEL_STATUS_SIZE)
         with patch.object(self.board, "read_i2c_block_data", return_value=packet):
-            for page, count, row in ((pi.Page.MAIN, 11, 0), (pi.Page.CONNECTIONS, 7, 2),
+            for page, count, row in ((pi.Page.MAIN, 11, 0), (pi.Page.CONNECTIONS, 7, 3),
                                      (pi.Page.CALIBRATE, 7, 2), (pi.Page.MAINTENANCE, 7, 3)):
                 packet[8], packet[9], packet[11] = page, row, count
                 packet[-1] = pi.protocol.crc8(packet[:-1])
@@ -624,6 +624,75 @@ class Buttons(ControllerFixture):
             save.assert_called_once_with(255)
         self.assertGreater(self.board.ticks - before, 3000 * 64)
         self.assertEqual(self.board.motor, 0)
+
+    def test_only_physical_ok_opens_ssh_and_back_revokes_it(self):
+        self.settings(5, 2)
+        controls = pi.display.controls
+        self.assertFalse(controls.press("forward", controls.ticket(pi.display.context), pi.display.context))
+        with patch.object(pi.temporary_ssh, "Access") as access, \
+                patch.object(pi.overlays, "ssh", return_value=self.private) as paint:
+            pi._dispatch_settings(pi.Command.SSH_ENTER, [])
+            self.board.write_i2c_block_data(42, 140, [71, 184])  # Remote OK
+            self.press("release")
+            access.assert_not_called()
+            self.group(pi.Page.CONNECTIONS, 2)
+            login = access.return_value
+            login.start.return_value = "0123456789"
+            login.poll.return_value = None
+            self.board.fault = "lost"
+            self.press("ok")
+            self.board.fault = None
+            self.press("release")
+            login.start.assert_called_once()
+            self.assertEqual(self.board.mode, pi.Page.SSH)
+            self.assertEqual(pi.display.mode, pi.monitor.SSH_SCREEN)
+            self.assertEqual(pi.state.displayed_panel, (pi.Page.SSH, 2))
+            self.assertFalse(controls.ready)
+            self.assertIsNone(pi.display.overlay)
+            self.assertIsNone(pi.pending_overlay)
+            self.assertFalse(pi.pairing_mode)
+            self.assertFalse(any("0123456789" in str(key) for key in pi.overlay_cache))
+            snapshot = json.loads(pi.display.snapshot({}, control=True))
+            self.assertFalse({"ticket", "stopOnly"} & snapshot.keys())
+            self.assertNotIn("0123456789", str(snapshot))
+            paint.assert_called_once_with(login, "0123456789", pi._, size=pi.preview_size)
+            self.board.write_i2c_block_data(42, 140, [67, 188])  # Remote Back
+            self.press("release")
+            login.stop.assert_not_called()
+            login.poll.return_value = "redraw"
+            pi.loop()
+            paint.assert_called_with(login, None, pi._, size=pi.preview_size)
+            login.poll.return_value = None
+            self.press("back")
+            login.stop.assert_called_once()
+            self.assertIsNone(pi.state.ssh)
+            self.group(pi.Page.CONNECTIONS, 2)
+
+    def test_ssh_expiry_stop_and_failed_revocation(self):
+        with patch.object(pi.temporary_ssh, "Access") as access, \
+                patch.object(pi.overlays, "ssh", return_value=self.private):
+            login = access.return_value
+            self.settings(5, 2)
+            self.press("ok")
+            login.poll.return_value = "close"
+            pi.loop()
+            self.group(pi.Page.CONNECTIONS, 2)
+            login.stop.assert_called_once()
+            login.poll.return_value = None
+            self.press("ok")
+            login.stop.side_effect = [False, True, True]
+            with self.assertLogs(level="ERROR"):
+                self.press("stop")
+            self.assertEqual(self.board.mode, pi.Page.SSH)
+            self.assertFalse(pi.display.controls.ready)
+            login.poll.return_value = "close"
+            pi.loop()
+            self.group(pi.Page.CONNECTIONS, 2)
+            login.poll.return_value = None
+            self.press("ok")
+            self.press("stop")
+            self.idle()
+            self.assertEqual(login.stop.call_count, 4)
 
     def test_wired_pairing_opens_private_page_with_transport_stopped(self):
         requests = MagicMock(waiting=False, deadline=pi.time.monotonic() + 2)

@@ -340,6 +340,35 @@ def pairing(label, identifier, code, translate, *, size):
     return pixels(image, size)
 
 
+def ssh(access, password, translate, *, size):
+    layout = Layout(size)
+    image, draw = page(layout, translate("menu.item.ssh"), {2: translate("btn.back")}, private=True)
+    x, width = layout.center, layout.content
+    def identifier(text, y, points, *, bold=False, color=WHITE):
+        # Never abbreviate a hostname or fingerprint with an ellipsis.
+        label, face = fit(text, width, points, bold)
+        if label == text:
+            draw.text((x, y), label, font=face, fill=color, anchor="mm")
+        else:
+            mid = len(text) // 2
+            for offset, part in ((-11, text[:mid]), (11, text[mid:])):
+                line(draw, x, y + offset, part, width, 16, bold=bold, color=color, anchor="mm")
+
+    identifier(access.hostname, 107, 25, bold=True)
+    if access.address:
+        network = "Ethernet" if access.interface == "eth0" else "Wi-Fi"
+        line(draw, x, 145, f"{network}  ·  {access.address}", width, 23, color=GRAY, anchor="mm")
+    if access.error or access.connected:
+        paragraph(draw, translate(access.error or "ssh.connected"), (layout.margin, 175, width, 185),
+                  26, center=True, color=WHITE)
+    elif password:
+        line(draw, x, 202, access.command, width, 30, bold=True, anchor="mm")
+        line(draw, x, 265, translate("ssh.password"), width, 22, color=GRAY, anchor="mm")
+        line(draw, x, 319, password, width, 59, bold=True, anchor="mm")
+        identifier(access.fingerprint, 393, 18, color=GRAY)
+    return pixels(image, size)
+
+
 def update(lines, *, size, footer_left=None, footer_right=None, button_labels=None, private=False):
     if size is None:
         return None

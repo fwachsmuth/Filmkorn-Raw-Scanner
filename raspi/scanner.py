@@ -36,6 +36,7 @@ from usb_resources import sync_host_resources, sync_usb_resources
 import controller_protocol as protocol
 from controller_protocol import Command, Page, PanelStatus, TransportStatus
 import monitor
+import temporary_ssh
 from remote_panel import RemotePanel, wifi_setup_overlay
 import scanner_identity
 import scanner_releases as releases
@@ -188,7 +189,7 @@ MENU_GROUPS = {
                 "menu.item.transport", "menu.item.maintenance", "menu.item.connections", "menu.item.remote"),
     Page.TRANSPORT: ("menu.item.filmend-sensor", "menu.item.calibrate-motor"),
     Page.MAINTENANCE: ("menu.item.firmware-update", "menu.item.create-debug-log", "menu.item.factory-reset"),
-    Page.CONNECTIONS: ("menu.item.start-pairing", "menu.item.setup-wifi"),
+    Page.CONNECTIONS: ("menu.item.start-pairing", "menu.item.setup-wifi", "menu.item.ssh"),
     Page.CALIBRATE: ("btn.cancel", "motor.start"),
 }
 GROUP_PAGES = {
@@ -197,7 +198,7 @@ GROUP_PAGES = {
 }
 LOCAL_ACTIONS = {
     "menu.item.calibrate-motor", "menu.item.start-pairing", "menu.item.firmware-update",
-    "menu.item.factory-reset", "menu.item.setup-wifi", "menu.item.remote",
+    "menu.item.factory-reset", "menu.item.setup-wifi", "menu.item.remote", "menu.item.ssh",
 }
 MENU_ITEMS = MENU_GROUPS[Page.MAIN]
 
@@ -332,6 +333,7 @@ class State:
         self.panel = None
         self.displayed_panel = None
         self.menu_group = Page.MAIN
+        self.ssh = None
         self.setup_request = None
         self.overlay_retry = None
         self.wide_output = None
@@ -1490,9 +1492,52 @@ def _cancel_pairing_mode(redraw=True):
             show_ready_to_scan()
 
 
+def _show_ssh(password=None):
+    global current_screen
+    current_screen = "ssh"
+    _show_private_page(overlays.ssh, state.ssh, password, _)
+
+
+def _enter_ssh():
+    panel = state.panel
+    if (not menu_mode or not panel or panel.event != Command.SSH_ENTER.value
+            or panel.page != Page.CONNECTIONS or state.displayed_panel != (panel.page, panel.row)
+            or _panel_page() != Page.CONNECTIONS or MENU_ITEMS[menu_selected] != "menu.item.ssh"
+            or state.scanning or shutting_down or no_camera or not overlay_supported):
+        return
+    state.ssh = temporary_ssh.Access()
+    password = None
+    try:
+        password = state.ssh.start()
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError):
+        logging.error("Could not start temporary SSH access")
+        if state.ssh.stop():
+            state.ssh.error = "ssh.failed"
+    _show_ssh(password)
+
+
+def _cancel_ssh(redraw=True):
+    if not state.ssh:
+        return
+    if not state.ssh.stop():
+        logging.error("Could not stop temporary SSH access")
+        if not shutting_down:
+            _show_ssh()
+        return
+    state.ssh = None
+    if redraw:
+        _show_menu_screen()
+
+
 def _poll_access(now):
     global pairing_session
     _poll_wifi(now)
+    if state.ssh:
+        action = state.ssh.poll(now)
+        if action == "close" or not overlay_supported:
+            _cancel_ssh()
+        elif action == "redraw":
+            _show_ssh()
     if pairing_mode and pairing_deadline is not None and now >= pairing_deadline:
         _cancel_pairing_mode()
     elif (pairing_automatic and pairing_display and pairing_display.deferred_code
@@ -1779,8 +1824,8 @@ def _show_menu_screen():
         layout.update(groups=(2,), warning=2)
         note = _(("maintenance.update", "maintenance.logs", "unpair.detail")[menu_selected])
     elif group == Page.CONNECTIONS:
-        values["menu.item.start-pairing"] = "Ethernet · SSH"
-        note = _("connections.hint")
+        values["menu.item.start-pairing"] = "Ethernet"
+        note = _("ssh.hint" if MENU_ITEMS[menu_selected] == "menu.item.ssh" else "connections.hint")
     elif group == Page.CALIBRATE:
         note = _("motor.warning")
     elif group == Page.TRANSPORT:
@@ -1832,7 +1877,8 @@ def _discard_menu():
     global menu_mode, remote_panel, update_mode, active_setting, pending_overlay, menu_selected, MENU_ITEMS
     global target_mode, unpair_mode, logs_mode
     _cancel_pairing_mode(redraw=False)
-    if pairing_mode:
+    _cancel_ssh(redraw=False)
+    if pairing_mode or state.ssh:
         # Keep the error visible until the loop can verify revocation.
         return False
     update_dialog.reset_selection()
@@ -1917,7 +1963,9 @@ def _set_private_overlay(overlay, panel=None):
     global pending_overlay
     pending_overlay = None
     display.controls.suspend()
-    if pairing_mode:
+    if state.ssh:
+        display.screen(mode=monitor.SSH_SCREEN)
+    elif pairing_mode:
         display.screen(mode=monitor.PAIRING_SCREEN)
     elif wifi_mode:
         display.screen(mode=monitor.WIFI_SCREEN)
@@ -1929,7 +1977,7 @@ def _set_private_overlay(overlay, panel=None):
 def _set_overlay(overlay, panel=None):
     if remote_panel is not None:
         return
-    if pairing_mode or wifi_mode:
+    if pairing_mode or wifi_mode or state.ssh:
         _set_private_overlay(overlay, panel)
         return
     if state.transfer.draining and preview_size:
@@ -2024,7 +2072,7 @@ def _apply_hdmi(overlay, panel=None):
             page = _panel_page()
             if overlay is not None or page == Page.IDLE:
                 state.displayed_panel = (page, menu_selected if menu_mode else 0)
-            if not (pairing_mode or wifi_mode or remote_panel):
+            if not (pairing_mode or wifi_mode or remote_panel or state.ssh):
                 if not state.panel or (not state.panel.event and page == state.panel.page):
                     display.controls.suspended = False
             return
@@ -3011,7 +3059,7 @@ def _panel_page():
     if not menu_mode:
         return Page.IDLE
     setting = active_setting.page if active_setting else None
-    for active, page in ((update_mode, Page.UPDATE), (pairing_mode, Page.PAIRING),
+    for active, page in ((update_mode, Page.UPDATE), (pairing_mode, Page.PAIRING), (state.ssh, Page.SSH),
                          (setting == "awb", Page.AWB), (target_mode, Page.TARGET),
                          (wifi_mode, Page.WIFI), (logs_mode, Page.LOGS),
                          (unpair_mode, Page.UNPAIR), (setting == "locale", Page.LOCALE),
@@ -3082,7 +3130,7 @@ def _ack_panel():
                 result.revision != ((panel.revision + 1) & 0xffff) or (result.page, result.row) != (page, row)):
             return
         state.panel = result
-        display.controls.suspended = page in (Page.REMOTE, Page.PAIRING, Page.WIFI)
+        display.controls.suspended = page in (Page.REMOTE, Page.PAIRING, Page.WIFI, Page.SSH)
 
 
 def _legacy_exit(command):
@@ -4609,6 +4657,10 @@ def _dispatch_settings(command, received):
         _enter_pairing_mode()
     elif command == Command.PAIRING_CANCEL:
         _cancel_pairing_mode()
+    elif command == Command.SSH_ENTER:
+        _enter_ssh()
+    elif command == Command.SSH_CANCEL:
+        _cancel_ssh()
     elif command == Command.LOGS_ENTER:
         _enter_logs_mode()
     elif command == Command.UNPAIR_ENTER:
@@ -4857,6 +4909,7 @@ if __name__ == '__main__':
         shutting_down = True
         _start_shutdown_timer()
         _cancel_pairing_mode(redraw=False)
+        _cancel_ssh(redraw=False)
         if pairing_requests is not None:
             pairing_requests.close()
         _wifi_cancel(redraw=False)

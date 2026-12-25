@@ -26,7 +26,8 @@ ADDRESS = ("0.0.0.0", 8777)
 PRIVATE_SCREEN = "Remote setup"
 PAIRING_SCREEN = "Pair on the scanner"
 WIFI_SCREEN = "Set up Wi-Fi on the scanner"
-PRIVATE_SCREENS = (PRIVATE_SCREEN, PAIRING_SCREEN, WIFI_SCREEN)
+SSH_SCREEN = "Temporary SSH access"
+PRIVATE_SCREENS = (PRIVATE_SCREEN, PAIRING_SCREEN, WIFI_SCREEN, SSH_SCREEN)
 
 # ControlButton values in scan-controller.ino. The menu bit prevents a late
 # navigation press from moving film after someone exits settings at the panel.

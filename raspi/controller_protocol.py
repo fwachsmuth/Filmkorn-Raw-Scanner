@@ -103,6 +103,8 @@ class Command(enum.Enum):
     PANEL_EVENT = 83
     STANDBY = 84
     WAKE = 85
+    SSH_ENTER = 86
+    SSH_CANCEL = 87
     PANEL_STATUS = 147
     PANEL_ACK = 148
     READY_FRAME = 141
@@ -123,6 +125,7 @@ class Page(enum.IntEnum):
     # MenuState on the controller
     IDLE, MAIN, UPDATE, PAIRING, AWB, TARGET, WIFI, LOGS, UNPAIR, LOCALE, FILMEND, REMOTE = range(12)
     TRANSPORT, MAINTENANCE, CONNECTIONS, CALIBRATE = range(12, 16)
+    SSH = 16
 
 
 POLL_SIZE = 5

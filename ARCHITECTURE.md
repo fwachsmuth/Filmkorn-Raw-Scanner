@@ -52,10 +52,20 @@ Hold **Stop** for two seconds. **Scan destination**, **Auto WB in preview** and 
 
 - **Film transport** contains the film-end sensor and motor calibration. Remove the film before selecting **Start calibration**. The motor starts at full speed.
 - **Maintenance** contains firmware updates, debug log export and factory reset. Both factory reset and motor calibration open with **Cancel** selected.
-- **Connections** contains **Pair with Mac** for Ethernet transfers and **Wi-Fi setup** for network access.
+- **Connections** contains **Pair with Mac**, **Wi-Fi setup** and **Temporary SSH access**.
 - **Remote control** is last. Press **Up** once from the first row to reach it.
 
 The controller reports seven main rows. Its group order matches `MENU_GROUPS` in `raspi/scanner.py`. A group transition sends `CMD_MENU_SELECT` with the new page and row. The controller waits for the HDMI acknowledgement before accepting OK. Choice pages retain their parent row. Install the matching controller firmware and Pi code together.
+
+### Temporary SSH access
+
+On a trusted network, open **Settings → Connections → Temporary SSH access** with the scanner buttons. You can sign in as `pi` from any computer with an SSH client. No Mac pairing is required.
+
+The scanner shows its current hostname, network interface, IPv4 address and SSH command on HDMI. It uses Ethernet if available and Wi-Fi otherwise. Run the command shown, for example `ssh -p 2225 pi@192.168.1.42`. If SSH asks you to trust the host, compare the SHA256 fingerprint with the one on the scanner before entering the ten-digit password.
+
+You have two minutes to sign in. The listener accepts one connection. If you disconnect or the login fails, reopen the screen for a new password. After login the password disappears. Your shell stays open until you log out, press **Back** or **Stop** on the scanner, or the scanner service stops.
+
+The temporary server binds only to the displayed interface and address. It uses a private password file in RAM. The regular SSH service on port 22 and the Mac pairing command on port 2222 keep their own access rules.
 
 ### Browser monitor and remote control
 
@@ -151,7 +161,7 @@ If the folder or a frame conflicts, the scanner stops and keeps pending frames i
 | `filmkorn-sleep` | oneshot | Triggered by scanner.py to power down non-essential hardware for idle sleep |
 | `filmkorn-wake` | oneshot | Triggered on wake to restore hardware state |
 | `filmkorn-otp-schedule` | oneshot | Locks any temporary password left by older scanner software before SSH starts |
-| `filmkorn-otp-<session>` | transient | Accepts a pairing request over Ethernet for up to two minutes |
+| `filmkorn-otp-<session>` | transient | Handles either wired Mac pairing or one temporary SSH login |
 | `filmkorn-wifi@<session>` | oneshot | Runs Wi-Fi setup and restores wlan0 after cancellation or failure |
 | `usb-mount-largest@` | oneshot | Udev-triggered: mounts the largest partition of a plugged-in USB drive to `/mnt/usb` |
 | `usb-umount@` | oneshot | Compatibility unit for older installations. Current udev rules use `usb-mount-largest@` and its `ExecStop` on removal. |

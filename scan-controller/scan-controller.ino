@@ -174,6 +174,8 @@ enum Command : uint8_t
   CMD_PANEL_EVENT      = 83,
   CMD_STANDBY          = 84,
   CMD_WAKE             = 85,
+  CMD_SSH_ENTER        = 86,
+  CMD_SSH_CANCEL       = 87,
   CMD_PANEL_STATUS     = 147,
   CMD_PANEL_ACK        = 148
 };
@@ -206,7 +208,8 @@ enum MenuState : uint8_t {
   MENU_TRANSPORT,
   MENU_MAINTENANCE,
   MENU_CONNECTIONS,
-  MENU_CALIBRATE
+  MENU_CALIBRATE,
+  MENU_SSH
 };
 
 // Keep these rows in sync with MENU_GROUPS in scanner.py.
@@ -216,7 +219,7 @@ enum MenuItem : uint8_t {
 };
 enum TransportRow : uint8_t { SENSOR_ROW, MOTOR_ROW, TRANSPORT_COUNT };
 enum MaintenanceRow : uint8_t { UPDATE_ROW, LOGS_ROW, RESET_ROW, MAINTENANCE_COUNT };
-enum ConnectionRow : uint8_t { PAIR_ROW, WIFI_ROW, CONNECTIONS_COUNT };
+enum ConnectionRow : uint8_t { PAIR_ROW, WIFI_ROW, SSH_ROW, CONNECTIONS_COUNT };
 enum CalibrationRow : uint8_t { CANCEL_ROW, START_ROW, CALIBRATION_COUNT };
 
 
@@ -966,6 +969,7 @@ Command groupAction(ControlButton key, uint8_t count) {
       return CMD_UNPAIR_ENTER;
     case MENU_CONNECTIONS:
       if (back) return selectGroup(MENU_MAIN, MENU_ITEM_CONNECTIONS);
+      if (menuSelected == SSH_ROW) return CMD_SSH_ENTER;
       return menuSelected == PAIR_ROW ? CMD_PAIRING_ENTER : CMD_WIFI_ENTER;
     default: return CMD_NONE;
   }
@@ -976,6 +980,7 @@ Command menuAction(ControlButton key) {
   uint8_t count = groupRows(menuState);
   if (count) return groupAction(key, count);
   if (menuState == MENU_PAIRING) return key == RUNREV ? CMD_PAIRING_CANCEL : CMD_NONE;
+  if (menuState == MENU_SSH) return key == RUNREV ? CMD_SSH_CANCEL : CMD_NONE;
   if (menuState == MENU_LOGS) return key == RUNREV ? CMD_LOGS_EXIT : CMD_NONE;
 
   // Each selection page has consecutive Prev, Next, Confirm and Cancel codes.
@@ -1279,7 +1284,8 @@ ControlButton remoteButton(bool panelFree) {
     received = remoteReceived;
     remotePending = 0;
   }
-  if (!code || menuState == MENU_REMOTE || menuState == MENU_WIFI || menuState == MENU_PAIRING) return NONE;
+  if (!code || menuState == MENU_REMOTE || menuState == MENU_WIFI ||
+      menuState == MENU_PAIRING || menuState == MENU_SSH) return NONE;
   if (code == REMOTE_RELEASE) {
     if (remoteRun) stopMotor();
     return NONE;
@@ -1431,7 +1437,7 @@ void i2cReceive(int howMany) {
     uint16_t revision;
     memcpy(&session, payload, 4);
     memcpy(&revision, payload + 4, 2);
-    if (session != panelSession || revision != panelRevision || payload[6] > MENU_CALIBRATE ||
+    if (session != panelSession || revision != panelRevision || payload[6] > MENU_SSH ||
         payload[7] >= MENU_ITEM_COUNT || (menuState == MENU_IDLE && !panelEvent)) return;
     uint8_t count = groupRows((MenuState)payload[6]);
     if (count && payload[7] >= count) return;
