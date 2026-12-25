@@ -446,8 +446,9 @@ function updatePanel(view) {
   buttons.forEach((b, i) => {
     const name = b.dataset.key;
     const label = menu ? menuLabels[i] : names[i];
+    const caption = menu && name === 'back' ? '▲' : menu && name === 'step' ? '▼' : label;
     const text = b.querySelector('span');
-    if (text.textContent !== label) text.textContent = label;
+    if (text.textContent !== caption) text.textContent = caption;
     b.title = menu ? label || names[i] : titles[i];
     b.setAttribute('aria-label', b.title);
     if (!menu && (name === 'reverse' || name === 'forward')) {

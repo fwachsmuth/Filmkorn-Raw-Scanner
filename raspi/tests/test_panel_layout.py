@@ -19,7 +19,7 @@ class PanelLayout(unittest.TestCase):
         for width, left in ((640, 24), (800, 32)):
             size = width, 480
             centers = [width // 2 + offset for offset in (-135, -45, 45, 135, 225)]
-            labels = {slot: "I" for slot in (2, 3, 5, 6)}
+            labels = {2: "Back", 3: "Up", 5: "Down", 6: "OK"}
             menu = ui.menu("Settings", ["One", "Two"], selected=0, size=size, button_labels=labels)
             self.assertEqual(menu.shape, (480, width, 4))
             self.assertTrue((menu[:, :, 3] == 255).all())
@@ -29,6 +29,10 @@ class PanelLayout(unittest.TestCase):
             for slot in labels:
                 x = centers[slot - 2]
                 self.assertTrue(menu[440:465, x - 2:x + 3, :3].any())
+            up, down = centers[1], centers[3]
+            arrow = menu[440:465, up - 40:up + 41, :3]
+            np.testing.assert_array_equal(arrow[::-1], menu[440:465, down - 40:down + 41, :3])
+            self.assertLess(arrow[:12].sum(), arrow[13:].sum())
             slide = ui.status("insert-film", str, size=size, hint="Hold ■ for Settings")
             self.assertTrue(slide[478, centers[2], :3].any())
             self.assertFalse(slide[478, :centers[2] - 1, :3].any())

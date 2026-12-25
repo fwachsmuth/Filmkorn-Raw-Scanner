@@ -222,7 +222,13 @@ def page(layout, title, buttons=None, *, private=False, version_space=False):
     title_right = layout.logo - (154 if version_space else 20)
     line(draw, x, 35, title, title_right - x, 30, bold=True)
     for slot, label in (buttons or {}).items():
-        line(draw, layout.button_x(slot), 452, label, 87, 20, anchor="mm")
+        x = layout.button_x(slot)
+        if slot in (3, 5) and label:
+            # Draw the two navigation keys as exact reflections around the footer center.
+            dy = 7 if slot == 3 else -7
+            draw.polygon([(x, 452 - dy), (x - 9, 452 + dy), (x + 9, 452 + dy)], fill=WHITE)
+        else:
+            line(draw, x, 452, label, 87, 20, anchor="mm")
     return image, draw
 
 
