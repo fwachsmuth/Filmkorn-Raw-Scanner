@@ -4,6 +4,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -38,11 +39,27 @@ _last_mount = None
 _retry_at = 0.0
 
 
+def _scanner_guides(folder):
+    # Refresh the latest edition only. Earlier copies may have readers' notes.
+    editions = {}
+    for guide in folder.glob("Filmkorn Scanner *.pdf"):
+        match = re.fullmatch(r"Filmkorn Scanner (\d+\.\d+\.\d+) - (User Guide|Bedienungsanleitung)\.pdf", guide.name)
+        if match:
+            version = tuple(map(int, match[1].split(".")))
+            editions.setdefault(version, {})[match[2]] = guide
+    for version in sorted(editions, reverse=True):
+        if len(editions[version]) == 2:
+            yield from sorted(editions[version].values())
+            return
+
+
 def _resources(repo, drive, paired):
     host = repo / "host-computer"
     helper = host / "helper"
     tools = helper / "tools"
     yield tools / "Filmkorn Decoder/Read Me.html", TOOLS / "Read Me.html"
+    for guide in _scanner_guides(tools / "guides"):
+        yield guide, TOOLS / guide.name
     for folder, suffix in ((MAC, "pkg"), (WINDOWS, "msi")):
         name = "Filmkorn Decoder Installer." + suffix
         yield tools / "Filmkorn Decoder" / name, folder / name

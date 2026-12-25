@@ -87,6 +87,7 @@ class Resources(unittest.TestCase):
             tools, parts = map(Path, command[-3:-1])
             self.assertEqual(tools.name, "Filmkorn Tools")
             self.assertTrue((tools / "Read Me.html").is_file())
+            self.check_guides(tools)
             self.assertTrue((tools / "macOS" / self.pkg.name).is_file())
             self.assertTrue((tools / "macOS" / usb.PAIR / "Contents/Resources/install/helper/scanners.py").is_file())
             self.assertTrue(list(parts.rglob("*.stl")))
@@ -96,6 +97,38 @@ class Resources(unittest.TestCase):
                 patch.object(usb.subprocess, "run", side_effect=transfer) as run, self.assertLogs(level="WARNING"):
             usb.sync_host_resources("me@mac.local", "/Volumes/Scan Drive")
         run.assert_called_once()
+
+    def check_guides(self, tools):
+        source = usb.ROOT / "host-computer/helper/tools/guides"
+        files = list(usb._scanner_guides(source))
+        self.assertEqual(len(files), 2)
+        version = files[0].name.split(" - ")[0]
+        self.assertRegex(version, r"^Filmkorn Scanner \d+\.\d+\.\d+$")
+        for title in ("User Guide", "Bedienungsanleitung"):
+            name = f"{version} - {title}.pdf"
+            self.assertTrue((tools / name).read_bytes().startswith(b"%PDF-"))
+            self.assertEqual(usb._digest(tools / name), usb._digest(source / name))
+
+    def test_only_the_newest_guide_edition_is_distributed(self):
+        for version in ("1.9.0", "1.10.0"):
+            for title in ("User Guide", "Bedienungsanleitung"):
+                (self.drive / f"Filmkorn Scanner {version} - {title}.pdf").touch()
+        (self.drive / "Filmkorn Scanner 1.11.0 - Notes.pdf").touch()
+        (self.drive / "Filmkorn Scanner 1.11.0 - User Guide.pdf").touch()
+        self.assertEqual(list(usb._scanner_guides(self.drive)), sorted(self.drive.glob("*1.10.0*")))
+
+    def test_scanner_guides_follow_updates_without_removing_older_editions(self):
+        tools = self.drive / usb.TOOLS
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, False))
+        self.check_guides(tools)
+        current = next(tools.glob("* - User Guide.pdf"))
+        self.assertFalse(current.is_symlink())
+        current.write_bytes(b"earlier revision")
+        old = tools / "Filmkorn Scanner 1.2.0 - User Guide.pdf"
+        old.write_bytes(b"annotated")
+        self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
+        self.check_guides(tools)
+        self.assertEqual(old.read_bytes(), b"annotated")
 
     def test_paired_drive_and_ota(self):
         self.assertTrue(usb._sync(usb.ROOT, self.drive, True))
@@ -136,6 +169,9 @@ class Resources(unittest.TestCase):
         legacy = self.drive / "Filmkorn"
         (self.drive / usb.TOOLS).rename(legacy)
         (legacy / "Read Me.html").unlink()
+        # The old Filmkorn folder predates the scanner guides.
+        for guide in legacy.glob("*.pdf"):
+            guide.unlink()
         with patch.object(usb, "_install", side_effect=OSError("full drive")), self.assertLogs(level="WARNING"):
             self.assertFalse(usb._sync(usb.ROOT, self.drive, True))
         old = legacy / "Windows" / self.msi.name

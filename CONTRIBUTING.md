@@ -41,6 +41,20 @@ It copies your dev key to the Raspi, fixes permissions, seeds GitHub's host key 
 
 You can also run `raspi/dev/enable-git-write.sh` directly on the Raspi if you ever need to re-apply it.
 
+## Update the scanner guides
+
+Whenever you change either user guide or a screenshot, commit the wiki edits first. Keep the firmware version near the top of both guides in sync. The PDF filenames and headers use that version.
+
+On the Mac, keep the wiki checkout in `../Filmkorn-Raw-Scanner.wiki`. With Chrome and Node.js 22.12 or later installed, run these commands from the scanner repo. Replace `guides-1.3` with the wiki branch or commit you just edited.
+
+```bash
+cd host-computer/helper/dev/guides
+npm ci
+npm run build -- guides-1.3
+```
+
+Check the page breaks and screenshots in both PDFs under `host-computer/helper/tools/guides`. Commit them together in the scanner repo. The next scanner update copies the newest edition into **Filmkorn Tools** on USB drives and paired Macs. Corrections to the same edition replace both PDFs. Older editions stay on the drive.
+
 ## Check OTA compatibility
 
 Before pushing, add an `OTA:` line to the commit message or pull request description. Explain how an existing scanner gets the change, how you tested it and whether it needs a reboot. If the change only affects a new SD card, explain why. GitHub warns when this note is missing and runs the tests either way.

@@ -1,0 +1,60 @@
+@page {
+  size: A4;
+  margin: 15mm 17mm 19mm;
+  @bottom-left {
+    content: var(--name);
+    font: 9pt "Helvetica Neue", Arial, sans-serif;
+    color: #606568;
+  }
+  @bottom-right {
+    content: counter(page) "   /   " counter(pages);
+    font: 500 9.5pt "Helvetica Neue", Arial, sans-serif;
+    color: #ac3424;
+  }
+}
+* { box-sizing: border-box; }
+:root { --red: #ac3424; --ink: #242526; --line: #d8d9da; }
+body { margin: 0; color: var(--ink); font: 11pt/1.43 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; }
+header { display: flex; justify-content: space-between; border-top: 3pt solid var(--red); padding-top: 12pt; font-size: .94em; }
+header b { letter-spacing: .065em; text-transform: uppercase; }
+header span { color: var(--red); font-weight: 550; }
+h1, h2, h3 { line-height: 1.2; letter-spacing: -.025em; break-after: avoid; }
+h1 { font-size: 30pt; margin: .66em 0; }
+h2 { font-size: 1.58em; margin: 0 0 .7em; break-before: page; }
+h3 { font-size: 1.2em; margin: 1.1em 0 .5em; }
+:is(#resolution, #auflösung, #before-threading-the-film, #vor-dem-einfädeln, #wlan-setup) {
+  break-before: auto; border-top: 1px solid var(--line); padding-top: .55em; margin-top: .75em;
+}
+:is(#pairing, #pairing--kopplung) { break-before: page; margin-top: 0; font-size: 1.58em; }
+a { color: #185479; text-decoration-thickness: .7pt; text-underline-offset: .15em; }
+p { margin: .65em 0; orphans: 3; widows: 3; }
+img { display: block; max-width: 100%; max-height: 257pt; margin: .8em auto; border-radius: 3pt; box-shadow: 0 0 0 1px #1416181c; }
+p:has(img) { break-inside: avoid; }
+p:has(img) + p:has(> em:only-child) { break-before: avoid; text-align: center; font-size: .92em; }
+img[src*="settings-"] { max-height: 180pt; }
+img[src*="meter"], img[src$="exposure.png"] { max-height: 162pt; }
+img[src*="pairing-"] { max-height: 188pt; }
+img[src*="pair-code-"], img[src*="destination-"] { max-height: 135pt; }
+ul, ol { padding-left: 1.4em; }
+li { margin: .35em 0; break-inside: avoid; }
+ol > li { padding-left: .2em; margin: .45em 0; }
+ol > li::marker { color: var(--red); font-weight: 650; }
+main > ul:first-of-type { font-size: 11.5pt; line-height: 1.68; }
+main > ul:first-of-type a::after {
+  content: attr(data-page);
+  float: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+section:has(> :is(#setup, #einrichtung, #your-first-reel, #die-erste-rolle, #resolution, #auflösung, #before-threading-the-film, #vor-dem-einfädeln, #sharing, #freigaben, #pairing, #pairing--kopplung)) {
+  font-size: 10.5pt;
+  line-height: 1.36;
+}
+img[src$="exFAT.png"] { max-height: 300pt; }
+code { font-size: .92em; background: #f2f3f5; border-radius: 3pt; padding: .08em .2em; }
+table { border-collapse: collapse; font-size: .96em; margin: 1.3em 0; }
+tr { break-inside: avoid; }
+td, th { border-bottom: 1px solid var(--line); padding: .72em; vertical-align: top; text-align: left; }
+th { background: #f2f3f5; }
+td:first-child { width: 27%; font-weight: 600; }
+hr { border: none; border-top: 1px solid var(--line); margin: 1.3em 0; }

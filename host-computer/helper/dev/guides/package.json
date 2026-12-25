@@ -1,0 +1,10 @@
+{
+  "name": "filmkorn-scanner-guides",
+  "private": true,
+  "scripts": { "build": "node build.cjs" },
+  "dependencies": {
+    "marked": "17.0.5",
+    "pdf-lib": "1.17.1",
+    "playwright-core": "1.62.1"
+  }
+}
