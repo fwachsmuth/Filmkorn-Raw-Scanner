@@ -96,7 +96,8 @@ class BootSettings(unittest.TestCase):
         self.assertEqual(list(self.backups.iterdir()), [saved])
 
     def test_unmounted_missing_linked_or_unrecognized_file_is_untouched(self):
-        self.assertIn("not mounted", self.migrate(mounted=False))
+        with patch.object(boot, "_restore_sd_boot", return_value=False):
+            self.assertIn("not mounted", self.migrate(mounted=False))
         target = self.path.with_name("custom")
         self.path.rename(target)
         self.assertIn("Warning", self.migrate())
