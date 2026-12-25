@@ -25,6 +25,11 @@ if [[ $(systemctl show --property=ActiveState --value filmkorn-scanner.service) 
     exit 1
 fi
 
+# Older installers first see this release after checkout.
+if [[ -z ${FILMKORN_UPDATE_DISPLAY:-} ]]; then
+    python3 -B raspi/update_progress.py prepare || true
+fi
+
 # --- WiFi Captive Portal Dependencies ---
 # Install packages required for the WiFi setup captive portal feature
 
@@ -55,6 +60,10 @@ if [ ${#PACKAGES_TO_INSTALL[@]} -gt 0 ]; then
     log "preflight: packages installed successfully"
 else
     log "preflight: WiFi portal packages already installed"
+fi
+
+if [[ -z ${FILMKORN_UPDATE_DISPLAY:-} ]]; then
+    python3 -B raspi/update_progress.py controller || true
 fi
 
 # A legacy updater supplies no arguments and does its own unconditional

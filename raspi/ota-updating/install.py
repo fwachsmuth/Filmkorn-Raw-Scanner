@@ -11,6 +11,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from update_progress import Progress
+
 
 SCANNER = "filmkorn-scanner.service"
 SYNC = "filmkorn-lsyncd.service"
@@ -176,7 +179,7 @@ def restore_wifi(state, rollback=False):
             raise RuntimeError(f"Cannot restore {unit}")
 
 
-def rollback(state):
+def rollback(state, progress):
     save(state, "rollback")
     if state.get("starting"):
         stop()
@@ -184,6 +187,7 @@ def rollback(state):
         if not state.get("checkout") and active(SCANNER) == "active":
             return  # Failed stop. Nothing has been installed.
         raise RuntimeError("Cannot confirm scanner shutdown")
+    progress.show("rollback", animate=False)
     if state.get("checkout"):
         if git("rev-parse", "HEAD") != state["previous"] or state.get("branch"):
             git("checkout", "--no-overwrite-ignore", state["branch"] or state["previous"])
@@ -203,9 +207,10 @@ def rollback(state):
     start()
 
 
-def install(state):
+def install(state, progress):
     save(state, "stop")
     stop()
+    progress.show("prepare")
     verify_storage()
     clean()
     if git("rev-parse", "HEAD") != state["previous"]:
@@ -219,16 +224,19 @@ def install(state):
         git("update-ref", "refs/tags/" + state["tag"], state["new_tag"], state["old_tag"])
         state["tag_changed"] = True
     save(state, "preflight")
-    run("bash", HOOKS / "preflight.sh", "--managed", pass_fds=(9,))
+    hook_env = dict(os.environ, FILMKORN_UPDATE_DISPLAY="1")
+    run("bash", HOOKS / "preflight.sh", "--managed", pass_fds=(9,), env=hook_env)
     mask_wifi(state)
     verify_storage()
     if active(SCANNER) != "inactive":
         raise RuntimeError("Scanner restarted before programming")
     state["programming"] = True
     save(state, "controller")
+    progress.show("controller")
     run(*FIRMWARE)
     save(state, "postflight")
-    run("bash", HOOKS / "postflight.sh", "--managed", pass_fds=(9,))
+    run("bash", HOOKS / "postflight.sh", "--managed", pass_fds=(9,), env=hook_env)
+    progress.show("services")
     restore_wifi(state)
     state["installing"] = True
     save(state, "services")
@@ -240,6 +248,7 @@ def install(state):
     verify_storage()
     state["starting"] = True
     save(state, "startup")
+    progress.show("startup", animate=False)
     start()
     if defer_boot:
         run("python3", "-B", boot)
@@ -266,12 +275,14 @@ def update(tag, revision):
     except Exception:
         shutil.rmtree(WORK)
         raise
+    progress = Progress()
     try:
-        install(state)
+        install(state, progress)
     except Exception as exc:
+        progress.stop()
         state["failure"] = f'{state["stage"]}: {exc}'
         errors = []
-        for fn in (lambda: restore_wifi(state, rollback=True), lambda: rollback(state)):
+        for fn in (lambda: restore_wifi(state, rollback=True), lambda: rollback(state, progress)):
             try:
                 fn()
             except Exception as error:
@@ -279,6 +290,11 @@ def update(tag, revision):
         if errors:
             state["errors"] = errors
             save(state, "recovery required")
+            try:
+                if active(SCANNER) == "inactive":
+                    progress.show("recovery", animate=False)
+            except (OSError, subprocess.SubprocessError):
+                pass  # Keep the original recovery error if systemd is unavailable.
             raise RuntimeError(f"Recovery required. Check {WORK}. {errors}") from exc
         save(state, "rolled back")
         shutil.rmtree(WORK)

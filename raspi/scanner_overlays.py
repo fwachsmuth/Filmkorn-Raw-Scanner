@@ -301,6 +301,27 @@ def rgb565(rgba):
     return pixels.astype("<u2", copy=False).tobytes()
 
 
+def update_progress(title, message, warning, step, total, tick, *, size):
+    layout = Layout(size)
+    image, draw = page(layout, title)
+    line(draw, layout.center, 213 if step else 244, message, layout.content, 38, bold=True, anchor="mm")
+    if step:
+        # Each segment represents one operation. Only the active one moves.
+        pitch = layout.content // (total + 1)
+        left = layout.center - pitch * total // 2
+        for index in range(1, total + 1):
+            x = left + (index - 1) * pitch + 4
+            color = WHITE if index < step else RED if index == step else RULE
+            draw.rectangle((x, 277, x + pitch - 9, 288), fill=color)
+            if index == step and tick is not None:
+                offset = (pitch - 8) * (4 - abs(tick % 8 - 4)) // 5
+                draw.rectangle((x + offset, 277, x + offset + (pitch - 8) // 5 - 1, 288),
+                               fill="#ff7983")
+        line(draw, layout.right, 452, f"{step} / {total}", 84, 21, anchor="rm")
+    line(draw, layout.margin, 452, warning, layout.content - 96, 21, color=GRAY)
+    return pixels(image, size)
+
+
 def pairing(label, identifier, code, translate, *, size):
     """Keep the one-time code out of the public overlay and text caches."""
     layout = Layout(size)

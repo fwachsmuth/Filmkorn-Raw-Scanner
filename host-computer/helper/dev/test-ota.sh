@@ -48,6 +48,7 @@ python3() {
   case "$*" in
     -) cat > /dev/null ;;
     *raspi/controller_firmware.py*) : ;;
+    *raspi/update_progress.py*) echo "$3" >> /display-stages ;;
     *) /usr/bin/python3 "$@" ;;
   esac
 }
@@ -56,6 +57,7 @@ logger() { :; }
 dpkg() { echo "ii  $2"; }
 export -f git sudo python3 systemctl logger dpkg
 bash /old-update.sh v1.3.0
+printf 'prepare\ncontroller\nservices\n' | cmp - /display-stages
 cd /
 source /capture.sh
 verify_services

@@ -67,7 +67,14 @@ class Upgrade(unittest.TestCase):
             output=self.output, installed_files=lambda: [self.service, self.extra],
             verify_storage=self.storage, wifi_state=self.wifi.get))
         stack.enter_context(patch.object(ota.time, "sleep"))
+        self.progress = stack.enter_context(patch.object(ota, "Progress")).return_value
+        self.progress.show.side_effect = self.show_progress
         self.log = stack.enter_context(patch("sys.stdout", new_callable=io.StringIO))
+
+    def show_progress(self, stage, *, animate=True):
+        self.assertEqual(self.services[ota.SCANNER], "inactive")
+        self.assertEqual(animate, stage in ("prepare", "controller", "services"))
+        self.step("display " + stage)
 
     def git(self, *args, origin=False):
         if "fetch" in args:
@@ -105,6 +112,8 @@ class Upgrade(unittest.TestCase):
                 self.assertEqual("--defer-boot" in args, (ota.HOOKS / "boot_settings.py").is_file())
                 self.service.write_text("after")
                 self.extra.touch()
+            else:
+                self.assertEqual(kwargs["env"]["FILMKORN_UPDATE_DISPLAY"], "1")
             self.step(name)
         elif command == "python3" and args[-1] == ota.HOOKS / "boot_settings.py":
             self.step("boot display")
@@ -244,6 +253,9 @@ class Upgrade(unittest.TestCase):
         backup, = self.backups.iterdir()
         self.assertEqual(backup.read_bytes(), self.original)
         self.assertEqual(self.service.read_text(), "after")
+        steps = ["stop", "display prepare", "checkout", "preflight", "display controller", "flash",
+                 "postflight", "display services", "install_services", "display startup", "start"]
+        self.assertEqual([action for action in self.actions if action in steps], steps)
         self.assertEqual(self.health_reads, 6)
         self.assertEqual(set(self.wifi.values()), {"disabled"})
         self.assertFalse(ota.WORK.exists())
@@ -284,6 +296,10 @@ class Upgrade(unittest.TestCase):
                     ota.update(self.tag, self.after)
                 self.assertIn(failure, self.actions)
                 self.assertNotIn(forbidden, self.actions)
+                if failure in ("fetch", "stop"):
+                    self.assertFalse(any(action.startswith("display ") for action in self.actions))
+                else:
+                    self.assertIn("start", self.actions[self.actions.index("display rollback") + 1:])
                 self.assert_restored()
 
     def test_failed_restore_leaves_persistent_recovery_record_and_stops(self):
@@ -292,6 +308,7 @@ class Upgrade(unittest.TestCase):
             ota.update(self.tag, self.after)
         record = json.loads((ota.WORK / "status.json").read_text())
         self.assertEqual(record["stage"], "recovery required")
+        self.assertEqual(self.actions[-1], "display recovery")
         self.assertIn("services", record["failure"])
         self.assertEqual(record["previous"], self.before)
         self.assertNotIn("start", self.actions)

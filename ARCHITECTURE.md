@@ -160,6 +160,8 @@ If the folder or a frame conflicts, the scanner stops and keeps pending frames i
 
 The confirmation screen shows the tag and commit. Back cancels the five-second warning. The scanner checks the transfer queue at confirmation and again before launch. The installer holds the exclusive scan lock, verifies the fetched commit and refuses local changes. It stops the scanner before checkout. The RAM disk stays mounted.
 
+While the scanner service is stopped, the installer shows the current update step on the HDMI console. Older installers first show progress when the new checkout runs `preflight.sh`. During an update restart, the scanner service redraws the last step until the camera takes over. The console uses RGB565 at 800 × 480 or 640 × 480 and falls back to text on other displays.
+
 The programmer reads the connected ATmega328P at each startup. Before a chip erase it saves EEPROM under `/var/lib/filmkorn/controller`, programs EESAVE if needed and reads back the fuse. A failed read or changed EEPROM stops startup. Keep `pending.eep` if recovery is needed.
 
 The scanner reports readiness to systemd after the controller accepts the settings and acknowledges the initial display. With no camera it reports degraded operation and keeps motion disabled. The updater then checks that the scanner and transfer services stay up. On failure the installer restores the previous checkout, firmware and installed service files. If recovery fails, inspect `/var/lib/filmkorn/update/status.json` and the saved files alongside it before another update.
