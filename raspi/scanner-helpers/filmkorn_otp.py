@@ -50,13 +50,23 @@ def unit(session):
     return f"filmkorn-otp-{session}.service"
 
 
-def revoke(expected=None):
+def revoke(expected=None, *, keep_shell=False):
     if not SESSION.exists():
         return
     session = SESSION.read_text()
     if expected is not None and session != expected:
         return
     name = unit(session)
+    if keep_shell:
+        # serve_shell closes the listening socket before starting sshd. Once
+        # signed in, the client can finish even if another login is offered.
+        try:
+            connected = login_marker(session).stat().st_size > 0
+        except FileNotFoundError:
+            connected = False
+        if connected:
+            SESSION.unlink()
+            return
 
     def inactive():
         return run("systemctl", "show", "-p", "ActiveState", "--value", name) in ("inactive", "failed")
@@ -161,7 +171,7 @@ def serve_shell(server, command, marker):
         except subprocess.TimeoutExpired:
             if not marker.stat().st_size:
                 child.kill()
-            # systemd stops the whole group on Back, Stop or scanner shutdown.
+            # An authenticated shell lasts until logout or scanner service shutdown.
             child.wait()
 
 
@@ -213,6 +223,8 @@ def main(action, session=None, *endpoint):
         elif action == "ssh":
             activate(session, sys.stdin.readline(12).rstrip("\n"), endpoint)
             print(SSH_PORT)
+        elif action == "dismiss-ssh" and session:
+            revoke(session, keep_shell=True)
         elif action == "revoke":
             revoke(session)
         elif action in ("boot", "migrate"):

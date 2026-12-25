@@ -64,10 +64,11 @@ class Access:
         if not connected and now >= self.deadline:
             return "close"
 
-    def stop(self):
+    def close(self):
+        """Cancel an unused login or leave an authenticated shell running."""
         if self.session:
             try:
-                manage._revoke_otp(self.session)
+                manage._run("sudo", "-n", manage.OTP_HELPER, "dismiss-ssh", self.session)
             except (OSError, subprocess.SubprocessError):
                 self.error = "ssh.revoke-error"
                 self.retry_at = time.monotonic() + 2

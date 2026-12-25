@@ -15,7 +15,7 @@
   "menu.item.ssh": "Accesso SSH temporaneo",
   "ssh.hint": "Chi ha la password può controllare lo scanner. Attiva SSH solo su una rete fidata.",
   "ssh.password": "Password monouso · Accedi entro 2 minuti",
-  "ssh.connected": "Sessione SSH attiva. Premi Indietro o Stop per disconnetterti.",
+  "ssh.connected": "Sessione SSH attiva. Puoi uscire dalle impostazioni. Per disconnetterti, digita exit nel terminale.",
   "ssh.offline": "Collega il cavo Ethernet o configura il Wi-Fi, poi riapri questa schermata.",
   "ssh.failed": "Impossibile avviare SSH. Controlla la rete e riprova.",
   "ssh.revoke-error": "Impossibile chiudere SSH. Nuovo tentativo…",

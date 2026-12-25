@@ -625,7 +625,7 @@ class Buttons(ControllerFixture):
         self.assertGreater(self.board.ticks - before, 3000 * 64)
         self.assertEqual(self.board.motor, 0)
 
-    def test_only_physical_ok_opens_ssh_and_back_revokes_it(self):
+    def test_only_physical_ok_opens_ssh_and_back_dismisses_the_screen(self):
         self.settings(5, 2)
         controls = pi.display.controls
         self.assertFalse(controls.press("forward", controls.ticket(pi.display.context), pi.display.context))
@@ -658,13 +658,13 @@ class Buttons(ControllerFixture):
             paint.assert_called_once_with(login, "0123456789", pi._, size=pi.preview_size)
             self.board.write_i2c_block_data(42, 140, [67, 188])  # Remote Back
             self.press("release")
-            login.stop.assert_not_called()
+            login.close.assert_not_called()
             login.poll.return_value = "redraw"
             pi.loop()
             paint.assert_called_with(login, None, pi._, size=pi.preview_size)
             login.poll.return_value = None
             self.press("back")
-            login.stop.assert_called_once()
+            login.close.assert_called_once()
             self.assertIsNone(pi.state.ssh)
             self.group(pi.Page.CONNECTIONS, 2)
 
@@ -677,10 +677,10 @@ class Buttons(ControllerFixture):
             login.poll.return_value = "close"
             pi.loop()
             self.group(pi.Page.CONNECTIONS, 2)
-            login.stop.assert_called_once()
+            login.close.assert_called_once()
             login.poll.return_value = None
             self.press("ok")
-            login.stop.side_effect = [False, True, True]
+            login.close.side_effect = [False, True, True]
             with self.assertLogs(level="ERROR"):
                 self.press("stop")
             self.assertEqual(self.board.mode, pi.Page.SSH)
@@ -692,7 +692,7 @@ class Buttons(ControllerFixture):
             self.press("ok")
             self.press("stop")
             self.idle()
-            self.assertEqual(login.stop.call_count, 4)
+            self.assertEqual(login.close.call_count, 4)
 
     def test_wired_pairing_opens_private_page_with_transport_stopped(self):
         requests = MagicMock(waiting=False, deadline=pi.time.monotonic() + 2)

@@ -15,7 +15,7 @@
   "menu.item.ssh": "Temporary SSH access",
   "ssh.hint": "Anyone with this password can control the scanner. Only open SSH on a trusted network.",
   "ssh.password": "One-time password · Sign in within 2 minutes",
-  "ssh.connected": "SSH connected. Press Back or Stop to disconnect.",
+  "ssh.connected": "SSH connected. You can leave Settings. Type exit in the terminal to disconnect.",
   "ssh.offline": "Connect the Ethernet cable or set up Wi-Fi, then open this screen again.",
   "ssh.failed": "Couldn’t start SSH. Check the network and try again.",
   "ssh.revoke-error": "Couldn’t close SSH. Retrying…",

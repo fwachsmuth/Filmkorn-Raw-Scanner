@@ -96,6 +96,33 @@ class Access(unittest.TestCase):
         otp.revoke(A)
         self.assertFalse(self.active)
 
+    def test_dismiss_uses_live_login_state_and_releases_the_pairing_slot(self):
+        otp.activate(A, PASSWORD, ("eth0", "192.0.2.5"))
+        marker = otp.login_marker(A)
+        marker.parent.mkdir()
+        marker.write_text("1")
+        self.commands.clear()
+        otp.main("dismiss-ssh", A)
+        self.assertTrue(self.active)
+        self.assertFalse(otp.SESSION.exists())
+        self.assertFalse(self.commands)
+        otp.activate(B, SECRET)
+        otp.main("dismiss-ssh", A)
+        self.assertEqual(otp.SESSION.read_text(), B)
+        self.assertNotIn(("systemctl", "stop", otp.unit(A)), self.commands)
+        otp.revoke(B)
+        self.assertIn(("systemctl", "stop", otp.unit(B)), self.commands)
+
+    def test_dismiss_cancels_an_unused_or_incomplete_ssh_login(self):
+        marker = otp.login_marker(A)
+        marker.parent.mkdir()
+        for waiting in (False, True):
+            otp.activate(A, PASSWORD, ("eth0", "192.0.2.5"))
+            if waiting:
+                marker.touch()
+            otp.main("dismiss-ssh", A)
+            self.assertFalse(self.active or otp.SESSION.exists())
+
     def test_ssh_accepts_only_one_client_and_counts_handshake_time(self):
         marker = self.root / "connected"
         for signed_in in (False, True):
@@ -146,11 +173,11 @@ class Access(unittest.TestCase):
             self.assertIsNone(access.session)
             self.assertEqual(access.error, "ssh.offline")
 
-        with patch.object(scanner.manage, "_run", side_effect=[json.dumps([wifi]), "256 SHA256:test pi", "2225"]) as run, \
+        replies = [json.dumps([wifi]), "256 SHA256:test pi", "2225", OSError(), ""]
+        with patch.object(scanner.manage, "_run", side_effect=replies) as run, \
                 patch.object(temporary_ssh.socket, "gethostname", return_value="workbench"), \
                 patch.object(temporary_ssh.secrets, "randbelow", return_value=int(PASSWORD)), \
-                patch.object(temporary_ssh.time, "monotonic", side_effect=[15, 161]), \
-                patch.object(scanner.manage, "_revoke_otp", side_effect=[OSError(), None]) as revoke:
+                patch.object(temporary_ssh.time, "monotonic", side_effect=[15, 161]):
             access = temporary_ssh.Access()
             self.assertEqual(access.start(), PASSWORD)
             self.assertNotIn(PASSWORD, str(vars(access)))
@@ -171,11 +198,11 @@ class Access(unittest.TestCase):
             self.assertIsNone(access.poll(160))
             access.marker.unlink()
             self.assertEqual(access.poll(161), "close")
-            self.assertFalse(access.stop())
+            self.assertFalse(access.close())
             self.assertIsNone(access.poll(162))
             self.assertEqual(access.poll(163), "close")
-            self.assertTrue(access.stop())
-            revoke.assert_called_with(session)
+            self.assertTrue(access.close())
+            run.assert_called_with("sudo", "-n", otp.HELPER, "dismiss-ssh", session)
 
     def test_legacy_recovery_keeps_retry_marker_on_any_failure(self):
         for failure in (("passwd", "-l"), ("passwd", "-S"), ("/usr/sbin/sshd", "-t"),

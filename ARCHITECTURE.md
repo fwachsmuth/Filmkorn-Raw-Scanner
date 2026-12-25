@@ -63,7 +63,7 @@ On a trusted network, open **Settings → Connections → Temporary SSH access**
 
 The scanner shows its current hostname, network interface, IPv4 address and SSH command on HDMI. It uses Ethernet if available and Wi-Fi otherwise. Run the command shown, for example `ssh -p 2225 pi@192.168.1.42`. If SSH asks you to trust the host, compare the SHA256 fingerprint with the one on the scanner before entering the ten-digit password.
 
-You have two minutes to sign in. The listener accepts one connection. If you disconnect or the login fails, reopen the screen for a new password. After login the password disappears. Your shell stays open until you log out, press **Back** or **Stop** on the scanner, or the scanner service stops.
+You have two minutes to sign in. The listener accepts one connection. Leaving the screen before you sign in cancels the password. Once you’re connected, the password disappears and you can leave Settings with **Back** or **Stop**. Your shell stays open until you log out or the scanner service stops. Reopen the screen for a new login.
 
 The temporary server binds only to the displayed interface and address. It uses a private password file in RAM. The regular SSH service on port 22 and the Mac pairing command on port 2222 keep their own access rules.
 

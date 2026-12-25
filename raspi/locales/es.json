@@ -15,7 +15,7 @@
   "menu.item.ssh": "Acceso SSH temporal",
   "ssh.hint": "Quien tenga la contraseña podrá controlar el escáner. Abre SSH solo en una red de confianza.",
   "ssh.password": "Contraseña de un solo uso · Tienes 2 minutos para entrar",
-  "ssh.connected": "Sesión SSH activa. Pulsa Volver o Stop para desconectarte.",
+  "ssh.connected": "Sesión SSH activa. Puedes salir de los ajustes. Para desconectarte, escribe exit en la terminal.",
   "ssh.offline": "Conecta el cable Ethernet o configura el Wi-Fi y vuelve a abrir esta pantalla.",
   "ssh.failed": "No se pudo iniciar SSH. Comprueba la red e inténtalo de nuevo.",
   "ssh.revoke-error": "No se pudo cerrar SSH. Reintentando…",

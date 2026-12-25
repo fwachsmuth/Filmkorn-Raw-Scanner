@@ -15,7 +15,7 @@
   "menu.item.ssh": "Temporärer SSH-Zugang",
   "ssh.hint": "Wer das Passwort kennt, kann den Scanner steuern. Öffne SSH nur in einem vertrauenswürdigen Netz.",
   "ssh.password": "Einmalpasswort · Innerhalb von 2 Minuten anmelden",
-  "ssh.connected": "SSH verbunden. Mit Zurück oder Stopp trennst du die Verbindung.",
+  "ssh.connected": "SSH verbunden. Du kannst die Einstellungen verlassen. Mit exit im Terminal trennst du die Verbindung.",
   "ssh.offline": "Schließe das Netzwerkkabel an oder richte WLAN ein. Öffne dann diese Seite erneut.",
   "ssh.failed": "SSH konnte nicht starten. Prüfe die Netzwerkverbindung und versuche es erneut.",
   "ssh.revoke-error": "SSH konnte nicht beendet werden. Neuer Versuch…",

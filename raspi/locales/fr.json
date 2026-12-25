@@ -15,7 +15,7 @@
   "menu.item.ssh": "Accès SSH temporaire",
   "ssh.hint": "Ce mot de passe permet de contrôler le scanner. N’activez SSH que sur un réseau de confiance.",
   "ssh.password": "Mot de passe à usage unique · Connectez-vous sous 2 min",
-  "ssh.connected": "Session SSH ouverte. Appuyez sur Retour ou Stop pour la fermer.",
+  "ssh.connected": "Session SSH ouverte. Vous pouvez quitter les réglages. Pour vous déconnecter, tapez exit dans le terminal.",
   "ssh.offline": "Branchez le câble Ethernet ou configurez le Wi-Fi, puis rouvrez cet écran.",
   "ssh.failed": "Impossible de lancer SSH. Vérifiez le réseau et réessayez.",
   "ssh.revoke-error": "Impossible de fermer SSH. Nouvel essai…",

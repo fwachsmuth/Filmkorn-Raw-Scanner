@@ -1511,7 +1511,7 @@ def _enter_ssh():
         password = state.ssh.start()
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError):
         logging.error("Could not start temporary SSH access")
-        if state.ssh.stop():
+        if state.ssh.close():
             state.ssh.error = "ssh.failed"
     _show_ssh(password)
 
@@ -1519,8 +1519,8 @@ def _enter_ssh():
 def _cancel_ssh(redraw=True):
     if not state.ssh:
         return
-    if not state.ssh.stop():
-        logging.error("Could not stop temporary SSH access")
+    if not state.ssh.close():
+        logging.error("Could not close the temporary SSH screen")
         if not shutting_down:
             _show_ssh()
         return
