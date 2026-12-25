@@ -247,6 +247,39 @@ class TwoScanners(unittest.TestCase):
         self.assertEqual(self.devices[A].change_destination(replacement, RSYNC)["destination"],
                          replacement)
 
+    def test_import_120_pairing_from_mac_menu(self):
+        root = self.root / A
+        ssh = root / ".ssh"
+        ssh.mkdir()
+        self.reg.ssh.mkdir()
+        control = generate(self.reg.legacy_key)
+        self.reg.legacy_hosts.write_text(f"filmkorn-scanner.local {self.hosts[A]}\n")
+        transfer = generate(ssh / manage.IDENTITY) + " pi@filmkorn-scanner\n"
+        (ssh / (manage.IDENTITY + ".pub")).write_text(transfer)
+        self.reg.authorized.write_text(transfer)
+        (ssh / "authorized_keys").write_text(control + " scanning-film@my-mac\n")
+        (root / ".user_and_host").write_text(MAC + "\n")
+        for name in (".scan_destination", ".host_path"):
+            (root / name).write_text(str(self.folders[A]) + "\n")
+        with patch.multiple(manage, APP=root, SSH=ssh, LOCK=root / "lock", HOST_KEY=root / "host.pub",
+                            scanner_id=lambda: A):
+            self.assertTrue(manage.reconcile())
+            self.assertTrue(manage.legacy_pairing())
+            self.assertFalse(manage.available())
+            self.assertFalse(manage.is_paired())
+            out = io.StringIO()
+            with patch.object(scanners, "mac_login", return_value=MAC), redirect_stdout(out), \
+                    patch("builtins.input", side_effect=["i", "y"]):
+                result = scanners.perform(self.reg, A, self.devices[A].endpoint, Namespace(action="manage"))
+            self.assertIn("[I] Import a pairing from before 1.3", out.getvalue())
+            self.assertEqual(result, "import")
+            self.assertTrue(manage.is_paired(MAC, str(self.folders[A])))
+            self.assertFalse(manage.legacy_pairing())
+            self.assertEqual(self.reg.key(A).read_bytes(), self.reg.legacy_key.read_bytes())
+            self.assertEqual(self.reg.records[A]["destination"], str(self.folders[A]))
+            self.assertFalse(self.reg.records[A]["pending"])
+            self.assertTrue(self.reg.records[A]["legacy"])
+
     def test_cancelled_password_prompt_does_not_block_legacy_import(self):
         with patch.object(connection, "_remote", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.pair(A)

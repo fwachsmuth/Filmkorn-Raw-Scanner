@@ -1,0 +1,156 @@
+"""Exercise the 1.2 USB handoff without a physical controller or display."""
+
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from test_capture import scanner as pi
+
+
+class PairingMigration(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.ssh = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.paired = False
+        self.drive = None
+        self.events = []
+        stack.enter_context(patch.multiple(pi.manage, SSH=self.ssh,
+                                           legacy_pairing=lambda: None if self.paired else "old-pairing"))
+        stack.enter_context(patch.multiple(
+            pi, create=True, state=pi.State(), current_screen=None, ready_to_scan=False,
+            last_status_screen=None, overlay_cache={}, preview_size=(640, 480), pending_overlay=None,
+            no_camera=False, camera=None, shutting_down=False, sleep_mode=False, menu_mode=False,
+            target_mode=False, target_validation_error=False, target_selected=0, target_stored_idx=0,
+            target_validation_failures=[], storage_location=None, ethernet_sync_ready=False,
+            power_warning_active=False, usb3_warning_active=False, _load_target_setting=lambda: 1,
+            _is_paired=lambda: self.paired, _end_transport=Mock(), _roll_conflict=lambda: False,
+            _apply_hdmi=self.hdmi, display=Mock(name="display"), sync_usb_resources=self.copy,
+            GPIO=Mock(), _translations={}, last_shutter_value=None, last_resolution_label="4K",
+            current_version_label="v1.3.0", idle_since=None))
+        pi.display.name = "Scanner"
+        pi._load_locale("en")
+        self.boot()
+
+    def boot(self):
+        pi.state = pi.State()
+        pi.state.wide_output = True
+        pi.state.transfer.busy = Mock(return_value=False)
+        pi.current_screen = None
+        pi._poll_target(1)
+
+    def hdmi(self, overlay, panel):
+        self.events.append(pi.current_screen)
+        self.assertEqual(overlay.shape, (480, 640, 4))
+        if pi.state.wide_output:
+            self.assertEqual(panel.pixels.shape, (480, 800, 4))
+        else:
+            self.assertIsNone(panel)
+        self.assertTrue((pi.display.screen.call_args.args[0] == overlay).all())
+
+    def copy(self, paired, *, force=False, on_start=None):
+        if on_start and self.drive is not None and (force or pi.state.pairing_drive != self.drive):
+            on_start()
+        return self.drive
+
+    def test_copy_failure_retry_sleep_and_restart(self):
+        self.assertEqual(pi.current_screen, "pairing-update")
+        with self.assertLogs(level="WARNING"):
+            self.assertFalse(pi.state._claim_storage(pi.Command.SCAN_REJECTED))
+        self.assertIsNone(pi.storage_location)
+        self.drive = False
+        pi._refresh_usb_resources(False)
+        self.assertEqual(self.events[-2:], ["pairing-copying", "pairing-copy-failed"])
+        self.assertFalse((self.ssh / pi.manage.PAIRING_APP).exists())
+        self.drive = True
+        pi._refresh_usb_resources(False)
+        self.assertEqual(self.events[-2:], ["pairing-copying", "pairing-ready"])
+        pi._refresh_usb_resources(False)
+        pi.showInsertFilm()
+        pi.showReadyToScan()
+        self.assertEqual(self.events.count("pairing-ready"), 1)
+        self.assertEqual(pi.current_screen, "pairing-ready")
+        with patch.object(pi.subprocess, "run", return_value=Mock(returncode=0)), patch.object(pi, "sleep"):
+            pi._enter_sleep_mode()
+            self.assertTrue(pi.sleep_mode)
+            self.drive = None
+            pi._exit_sleep_mode()
+        pi._poll_target(5)
+        self.assertEqual(pi.current_screen, "pairing-import")
+        self.boot()
+        self.assertEqual(pi.current_screen, "pairing-import")
+        self.assertFalse(pi.state.scanning)
+
+    def test_existing_app_can_import_without_usb_before_normal_host_check(self):
+        self.paired = True
+        probe = Mock(available=True, target=0)
+        probe.is_alive.return_value = False
+        with patch.object(pi, "_TargetProbe", return_value=probe), patch.object(pi, "_atomic_symlink"), \
+                patch.object(pi.subprocess, "run"), patch.object(pi.threading, "Thread"):
+            pi._poll_target(5)
+            self.assertEqual(pi.current_screen, "checking-host")
+            self.assertIsNone(pi.storage_location)
+            self.assertIs(pi._poll_target(6), pi.TargetOutcome.ACTIVE)
+        self.assertEqual(pi.current_screen, "ready-to-scan-net")
+        self.assertEqual(pi.storage_location, 0)
+        self.assertTrue(pi.ethernet_sync_ready)
+        self.assertFalse((self.ssh / pi.manage.PAIRING_APP).exists())
+
+    def test_switch_to_usb_and_return_to_mac_from_switch_or_settings(self):
+        self.drive = True
+        with patch.object(pi, "_load_target_setting", return_value=2), patch.object(pi, "_atomic_symlink"), \
+                patch.object(pi, "_usb_checked", return_value=True), patch.object(pi.subprocess, "run"):
+            pi.GPIO.input.return_value = 1
+            self.assertIs(pi.switch_lsyncd_config(1), pi.TargetOutcome.ACTIVE)
+            self.assertEqual(pi.current_screen, "ready-to-scan-local")
+            with patch.object(pi.state.transfer, "begin_scan", return_value=True):
+                self.assertTrue(pi.state._claim_storage(pi.Command.SCAN_REJECTED))
+            pi.GPIO.input.return_value = 0
+            pi._poll_target(5)
+            self.assertEqual(pi.current_screen, "pairing-ready")
+        self.drive = None
+        pi._refresh_usb_resources(False)
+        self.assertEqual(pi.current_screen, "pairing-import")
+        pi.target_mode = True
+        pi.target_selected = 1
+        with patch.object(pi, "_save_target_setting", return_value=True) as save, \
+                patch.object(pi, "_legacy_exit"), patch.object(pi, "_validate_host_target") as check:
+            pi._target_confirm()
+            save.assert_called_once_with(1)
+            check.assert_not_called()
+        self.assertIsNone(pi.storage_location)
+        self.assertTrue(pi.state.target_failed)
+        self.assertEqual(pi.current_screen, "pairing-import")
+
+    def test_menu_stays_visible_and_fresh_scanner_keeps_setup(self):
+        pi.menu_mode = True
+        pi.current_screen = "settings"
+        self.drive = True
+        pi._refresh_usb_resources(False)
+        self.assertEqual(pi.current_screen, "settings")
+        pi.menu_mode = False
+        pi.show_ready_to_scan()
+        self.assertEqual(pi.current_screen, "pairing-ready")
+        with patch.object(pi.manage, "legacy_pairing", return_value=None):
+            self.boot()
+            pi._refresh_usb_resources(False)
+            self.assertEqual(pi.current_screen, "no-host-computer-paired-yet")
+
+    def test_all_languages_cover_both_displays(self):
+        for locale in ("en", "de", "fr", "it", "es"):
+            raw = json.loads((Path(pi.LOCALES_DIR) / (locale + ".json")).read_text())
+            pi._load_locale(locale)
+            pi.overlay_cache.clear()
+            for page in pi.overlays.PAIRING_MIGRATION_SCREENS:
+                with self.subTest(locale=locale, screen=page):
+                    self.assertIn(page, pi.SCAN_BLOCKING_SCREENS)
+                    self.assertIn(page, pi.STATUS_SCREENS)
+                    with patch.object(pi.overlays, "fit", wraps=pi.overlays.fit) as lines:
+                        pi.show_screen(page)
+                    rendered = " ".join(pi.overlays.fit(*args, **kwargs)[0] for args, kwargs in lines.call_args_list)
+                    for key in ("title", "description"):
+                        text = raw[f"screen.{page}.{key}"]
+                        self.assertEqual(rendered.count(text), 2)

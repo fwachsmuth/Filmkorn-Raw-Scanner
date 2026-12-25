@@ -23,6 +23,34 @@ class Resources(unittest.TestCase):
         self.pkg = self.drive / usb.MAC / "Filmkorn Decoder Installer.pkg"
         self.msi = self.drive / usb.WINDOWS / "Filmkorn Decoder Installer.msi"
 
+    def test_copy_reports_real_attempts_and_never_credits_a_detached_drive(self):
+        start = MagicMock()
+        mount = MagicMock()
+        mount.parent.stat.return_value.st_dev = 1
+        mounted = os.stat_result((0, 100, 2, 0, 0, 0, 0, 0, 0, 0))
+        mount.stat.return_value = mounted
+        with patch.multiple(usb, USB=mount, _last_mount=None, _retry_at=0, Path=MagicMock()), \
+                patch.object(usb.os.path, "ismount", return_value=False) as connected, \
+                patch.object(usb.os, "open", return_value=7), patch.object(usb.os, "close"), \
+                patch.object(usb.os, "fstat", return_value=mounted), \
+                patch.object(usb, "_sync", side_effect=[False, True, True]) as copy:
+            usb.Path.return_value.read_text.return_value = "mnt_id: 21\n"
+            self.assertIsNone(usb.sync_usb_resources(False, on_start=start))
+            start.assert_not_called()
+            connected.return_value = True
+            for _ in range(2):
+                self.assertIs(usb.sync_usb_resources(False, on_start=start), False)
+            self.assertEqual(start.call_count, 1)
+            usb._retry_at = 0
+            for _ in range(2):
+                self.assertIs(usb.sync_usb_resources(False, on_start=start), True)
+            self.assertEqual(start.call_count, 2)
+            usb.Path.return_value.read_text.return_value = "mnt_id: 22\n"
+            mount.stat.return_value = os.stat_result((0, 100, 1, 0, 0, 0, 0, 0, 0, 0))
+            self.assertIs(usb.sync_usb_resources(False, on_start=start), False)
+            self.assertEqual(start.call_count, 3)
+            self.assertEqual(copy.call_count, 3)
+
     def test_wait_for_drive_and_switch_back(self):
         mounted = False
 

@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -33,12 +34,13 @@ RSYNC = ("/opt/homebrew/bin/rsync", "/usr/local/bin/rsync")
 COMMAND = "python3 ~/Filmkorn-Raw-Scanner/raspi/pairing/manage.py"
 HOST_KEY = Path("/etc/ssh/ssh_host_ed25519_key.pub")
 OWNER = "filmkorn_owner.json"
+PAIRING_APP = "filmkorn_pairing_app"
 LABEL = "filmkorn_label"
 JOURNAL = "filmkorn_transaction.json"
 QUARANTINE = "filmkorn_quarantine"
 APP_FILES = (".user_and_host", ".host_path", ".scan_destination", "lsyncd-to-host.conf")
 SSH_FILES = (IDENTITY, IDENTITY + ".pub", "filmkorn_known_hosts", "filmkorn_rsync_path",
-             "filmkorn_destination_id", "filmkorn_revision", "filmkorn_change", OWNER, LABEL)
+             "filmkorn_destination_id", "filmkorn_revision", "filmkorn_change", OWNER, LABEL, PAIRING_APP)
 
 
 class Busy(ValueError):
@@ -353,6 +355,43 @@ def is_paired(user_host=None, destination=None):
                 and bool(_destination(saved["destination"])) and bool(_host(saved["user_host"])))
     except (OSError, ValueError, KeyError, TypeError):
         return False
+
+
+def legacy_pairing():
+    """Identify a pre-1.3 pairing for the display. Only the Mac can request import."""
+    try:
+        if (not (SSH / IDENTITY).is_file()
+                or any((SSH / name).exists() for name in
+                       (OWNER, JOURNAL, QUARANTINE, "filmkorn_unpaired", "filmkorn_reset", "filmkorn_pending.json"))):
+            return None
+        public = _read(SSH / (IDENTITY + ".pub"))
+        if not public.startswith("ssh-ed25519 ") or not public.endswith(" pi@filmkorn-scanner"):
+            return None
+        host = _read(APP / ".user_and_host")
+        _host(host)
+        destination = _read(APP / ".scan_destination")
+        _destination(destination)
+        identifier = scanner_id()
+        active, _ = _authorized(identifier)
+        if len(active) != 1 or destination != _read(APP / ".host_path"):
+            return None
+        return hashlib.sha256("\n".join((identifier, host, active[0], public)).encode()).hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
+def pairing_app_copied(pairing, *, remember=False):
+    """Remember a successful USB copy across sleep and restarts for this pairing only."""
+    try:
+        path = SSH / PAIRING_APP
+        if path.is_file() and path.read_bytes() == pairing.encode():
+            return True
+        if remember:
+            _write(path, pairing.encode())
+            return True
+    except OSError as exc:
+        logging.warning("Could not save or read pairing app status: %s", exc)
+    return False
 
 
 def _quarantine(owner):

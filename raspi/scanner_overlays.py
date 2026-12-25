@@ -10,7 +10,19 @@ from PIL import Image, ImageDraw, ImageFont
 from raw_histogram import vertical_histogram
 
 
+PAIRING_MIGRATION_SCREENS = {
+    "pairing-update": None,
+    "pairing-copying": "hourglass.png",
+    "pairing-ready": None,
+    "pairing-import": None,
+    "pairing-copy-failed": "warning.png",
+}
+
 SCREEN_DEFINITIONS = {
+    name: {"icon_name": icon, "title_key": f"screen.{name}.title", "description_key": f"screen.{name}.description"}
+    for name, icon in PAIRING_MIGRATION_SCREENS.items()
+}
+SCREEN_DEFINITIONS.update({
     "connecting-mac": {
         "icon_name": "hourglass.png",
         "title_key": "pairing.connecting",
@@ -113,7 +125,7 @@ SCREEN_DEFINITIONS = {
         "icon_name": "hourglass.png",
         "title_key": "screen.calibrating-motor.title",
     },
-}
+})
 
 ASSETS = os.path.join(os.path.dirname(__file__), "controller-screens")
 BLACK = "#000000"

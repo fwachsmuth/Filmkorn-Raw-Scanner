@@ -187,6 +187,36 @@ class Pairing(unittest.TestCase):
         self.assertEqual(self.call("status"), active)
         self.assertEqual(self.services[-1], ("systemctl", "start", "filmkorn-lsyncd.service"))
 
+    def test_import_hint_requires_a_legacy_grant_and_matching_folder(self):
+        self.assertIsNone(manage.legacy_pairing())
+        for name, value in ((".user_and_host", MAC), (".host_path", "/old"), (".scan_destination", "/old")):
+            (manage.APP / name).write_text(value + "\n")
+        # Settings restored from the controller do not establish an old pairing.
+        self.assertIsNone(manage.legacy_pairing())
+        self.identity.touch()
+        self.identity.with_suffix(".pub").write_text(SERVER + " pi@filmkorn-scanner\n")
+        self.assertIsNone(manage.legacy_pairing())
+        self.auth.write_text(KEY + " scanning-me@My-Mac\n")
+        pairing = manage.legacy_pairing()
+        self.assertTrue(pairing)
+        self.assertFalse(manage.is_paired())
+        self.assertFalse(manage.pairing_app_copied(pairing))
+        manage.pairing_app_copied(pairing, remember=True)
+        self.assertTrue(manage.pairing_app_copied(pairing))
+        with patch.object(manage, "scanner_id", return_value="0000000000000002"):
+            self.assertFalse(manage.pairing_app_copied(manage.legacy_pairing()))
+        for name in (manage.OWNER, manage.JOURNAL, manage.QUARANTINE, "filmkorn_unpaired",
+                     "filmkorn_pending.json", "filmkorn_reset"):
+            path = manage.SSH / name
+            path.touch()
+            self.assertIsNone(manage.legacy_pairing(), name)
+            path.unlink()
+        (manage.APP / ".host_path").write_text("/different")
+        self.assertIsNone(manage.legacy_pairing())
+        with manage.idle():
+            manage.factory_reset()
+        self.assertFalse((manage.SSH / manage.PAIRING_APP).exists())
+
     def test_existing_pairing_needs_no_new_key(self):
         self.real_run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.identity),
                       "-C", "pi@filmkorn-scanner")
@@ -194,6 +224,10 @@ class Pairing(unittest.TestCase):
         self.auth.write_bytes(UNRELATED + (KEY + " scanning-me@My-Mac\n").encode())
         for name, value in ((".user_and_host", MAC), (".host_path", "/old"), (".scan_destination", "/old")):
             (manage.APP / name).write_text(value + "\n")
+        self.assertFalse(manage.is_paired())
+        with self.assertRaisesRegex(ValueError, "control key does not match"):
+            self.call("status", legacy_key=OTHER)
+        self.assertTrue(manage.legacy_pairing())
         self.assertFalse(manage.is_paired())
         self.assertEqual(self.call("status", legacy_key=KEY)["destination"], "/old")
         self.assertTrue(manage.is_paired())

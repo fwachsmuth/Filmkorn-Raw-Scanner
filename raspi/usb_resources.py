@@ -188,8 +188,8 @@ def sync_host_resources(user_and_host, destination):
         logging.warning("Could not update host resources: %s", exc)
 
 
-def sync_usb_resources(paired, *, force=False):
-    """Refresh each new mount, including a drive present when the scanner restarts."""
+def sync_usb_resources(paired, *, force=False, on_start=None):
+    """Return the current mount's copy result, or None when no drive is mounted."""
     global _last_mount, _retry_at
     with _lock:
         try:
@@ -206,9 +206,14 @@ def sync_usb_resources(paired, *, force=False):
                 if force or mount != _last_mount or time.monotonic() >= _retry_at:
                     _last_mount = mount
                     _retry_at = time.monotonic() + 60
-                    if _sync(ROOT, Path(f"/proc/self/fd/{fd}"), paired):
+                    if on_start:
+                        on_start()
+                    if (_sync(ROOT, Path(f"/proc/self/fd/{fd}"), paired)
+                            and os.path.samestat(os.fstat(fd), USB.stat())):
                         _retry_at = float("inf")
+                return _retry_at == float("inf")
             finally:
                 os.close(fd)
         except (OSError, StopIteration) as exc:
             logging.warning("USB resource update failed: %s", exc)
+            return False

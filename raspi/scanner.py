@@ -239,6 +239,7 @@ _eeprom_pairing_mtimes: "dict[str, float]" = {}
 _eeprom_last_mtime_check: float = 0.0
 
 STATUS_SCREENS = {
+    *overlays.PAIRING_MIGRATION_SCREENS,
     "insert-film",
     "ready-to-scan",
     "ready-to-scan-local",
@@ -254,6 +255,7 @@ STATUS_SCREENS = {
 # Screens that must not be replaced by film-sensor state changes (insert-film / ready-to-scan).
 # These represent conditions that must be resolved before scanning can proceed.
 SCAN_BLOCKING_SCREENS = {
+    *overlays.PAIRING_MIGRATION_SCREENS,
     "checking-host",
     "no-drive-connected",
     "no-host-computer-paired-yet",
@@ -340,6 +342,7 @@ class State:
         self.preview_panel = None
         self.manual_pot = None
         self.requested_target = None
+        self.pairing_drive = None
         self.target_failed = False
         self.host_check_failed = False
         self.target_probe = None
@@ -1238,9 +1241,10 @@ def _target_confirm():
     # Store previous selection in case validation fails
     previous_selected = target_stored_idx
     
-    # If selecting "Host Computer", validate first
+    # Let users return from USB to the import instructions. The Mac route
+    # stays blocked until pairing and the normal connection check succeed.
     target_value = TARGET_OPTIONS[target_selected][1]
-    if target_value == 0:  # Host Computer
+    if target_value == 0 and not manage.legacy_pairing():
         logging.info("target: validating Host Computer connectivity...")
         show_update_screen([_("target.checking"), _("target.please-wait")])
         failures = _validate_host_target()
@@ -2336,6 +2340,7 @@ def _enter_sleep_mode():
         return
     restart_at = time.monotonic() + 0.1
     logging.info("Entering sleep mode")
+    state.pairing_drive = None
     state.displayed_panel = None
     state.target_probe = None
     state.target_failed = True
@@ -2693,6 +2698,33 @@ def _poll_target(now):
     return TargetOutcome.WAITING
 
 
+def _unpaired_screen():
+    pairing = manage.legacy_pairing()
+    if not pairing:
+        return "no-host-computer-paired-yet"
+    if state.pairing_drive is True:
+        return "pairing-ready"
+    if state.pairing_drive is False or Path("/run/filmkorn-usb.failed").exists():
+        return "pairing-copy-failed"
+    return "pairing-import" if manage.pairing_app_copied(pairing) else "pairing-update"
+
+
+def _refresh_usb_resources(paired, **options):
+    def showing_instructions():
+        return (state.requested_target == 0 and current_screen in overlays.PAIRING_MIGRATION_SCREENS
+                and not _menu_active() and not state.transfer.draining)
+
+    pairing = None if paired else manage.legacy_pairing()
+    if pairing and showing_instructions():
+        options["on_start"] = lambda: show_screen("pairing-copying")
+    result = sync_usb_resources(paired, **options)
+    if pairing and result and state.pairing_drive is not True:
+        manage.pairing_app_copied(pairing, remember=True)
+    state.pairing_drive = result if pairing else None
+    if showing_instructions():
+        _await_target(0)
+
+
 def _await_target(route):
     global storage_location, ethernet_sync_ready, ready_to_scan
     state.requested_target = route
@@ -2705,7 +2737,7 @@ def _await_target(route):
         screen = "no-drive-connected"
     elif not _is_paired():
         state.host_check_failed = False
-        screen = "no-host-computer-paired-yet"
+        screen = _unpaired_screen()
     else:
         # Keep Start blocked throughout the probe. Show an error only after
         # a failure, and keep it visible during subsequent retries.
@@ -3563,7 +3595,7 @@ def switch_lsyncd_config(route: int) -> TargetOutcome:
                 show_ready_to_scan()
         if route:
             # The USB helper pins the mount by descriptor during the copy.
-            sync_usb_resources(_is_paired(), force=True)
+            _refresh_usb_resources(_is_paired(), force=True)
         else:
             threading.Thread(target=sync_host_resources, args=(_read_user_and_host(), _read_scan_destination()),
                              daemon=True).start()
@@ -4407,7 +4439,7 @@ def _setup_hardware(progress):
         _poll_target(time.monotonic())
 
     if state.requested_target != 1:
-        sync_usb_resources(_is_paired())
+        _refresh_usb_resources(_is_paired())
     # Seed pairing file mtimes so the first loop() check doesn't trigger a spurious backup
     for path in EEPROM_WATCH_FILES:
         try:
@@ -4423,7 +4455,7 @@ def _setup_hardware(progress):
     elif state.requested_target != 0 or _is_paired():
         show_ready_to_scan()
     else:
-        show_screen("no-host-computer-paired-yet")
+        show_screen(_unpaired_screen())
     # The first main-loop iteration verifies configuration after CLI recovery options.
     state.needs_setup = True
 
@@ -4846,7 +4878,7 @@ class ServiceCycle:
             self.last_usb_check = now
             paired = _is_paired()
             _refresh_pairing_requests(paired)
-            sync_usb_resources(paired)
+            _refresh_usb_resources(paired)
         loop()
         # Process a step or START queued at the deadline before powering down.
         if preview_zoom and not state.scanning:
