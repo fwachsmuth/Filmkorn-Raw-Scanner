@@ -306,6 +306,21 @@ class Monitor:
             return json.dumps(result).encode()
 
 
+def _browser_strings():
+    shared = {"menu.item.remote", "menu.item.ssh", "btn.back", "btn.up", "btn.down", "btn.ok"}
+    languages = {}
+    for path in sorted(Path(__file__).with_name("locales").glob("*.json")):
+        try:
+            messages = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logging.exception("Could not load monitor translations from %s", path)
+            continue
+        languages[path.stem] = {key.removeprefix("monitor."): value for key, value in messages.items()
+                                if key.startswith("monitor.") or key in shared}
+    # Keep translated text inside the inline script, even if it contains </script>.
+    return json.dumps(languages, ensure_ascii=False).replace("<", r"\u003c").encode()
+
+
 class Server(ThreadingHTTPServer):
     def __init__(self, address, monitor, key, control_key=None):
         self.monitor = monitor
@@ -316,6 +331,7 @@ class Server(ThreadingHTTPServer):
         assets = Path(__file__).with_name("controller-screens")
         self.logo = (assets / "logo.png").read_bytes()
         page = page.replace(b"/* scanner theme */", (assets / "theme.css").read_bytes())
+        page = page.replace(b"__MONITOR_STRINGS__", _browser_strings())
         self.click = Path(__file__).with_name("click.wav").read_bytes()
         self.page_version = hashlib.sha256(page + self.click).hexdigest()[:16]
         self.page = page.replace(b"__PAGE_VERSION__", self.page_version.encode())

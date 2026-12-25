@@ -4,6 +4,7 @@ import base64
 import http.client
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -155,6 +156,19 @@ class MonitorTest(unittest.TestCase):
     def setUp(self):
         self.display = monitor.Monitor()
 
+    def test_browser_strings_cover_every_scanner_language(self):
+        root = Path(monitor.__file__).parent
+        page = (root / "monitor.html").read_text(encoding="utf-8")
+        keys = set(re.findall(r"tr\('([^']+)'\)", page))
+        keys.update(re.findall(r'data-i18n="([^"]+)"', page))
+        keys.update(name + ".title" for name in re.findall(r'data-key="([^"]+)"', page))
+        languages = json.loads(monitor._browser_strings())
+        self.assertEqual(set(languages), {path.stem for path in (root / "locales").glob("*.json")})
+        for language, messages in languages.items():
+            with self.subTest(language=language):
+                self.assertEqual(set(messages), keys)
+                self.assertTrue(all(value.strip() for value in messages.values()))
+
     def test_wake_expires_and_cannot_cross_sleep_cycles(self):
         controls = self.display.controls
         controls.enabled = True
@@ -201,6 +215,8 @@ class MonitorTest(unittest.TestCase):
         self.assertIn(b'rel="apple-touch-icon" href="/apple-touch-icon.png"', html)
         self.assertIn(server.page_version.encode(), html)
         self.assertNotIn(b"__PAGE_VERSION__", html)
+        self.assertNotIn(b"__MONITOR_STRINGS__", html)
+        self.assertIn(monitor._browser_strings(), html)
         self.assertIn(b"--red: #d51b2a", html)
         self.assertNotIn(b"/* scanner theme */", html)
         client.request("GET", "/logo.png")
