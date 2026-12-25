@@ -23,11 +23,28 @@ _LINE_NS = {
 }
 
 
-def settled_exposure(meta, size, requested, after_ns, *, queued=False):
+def _sensor_exposure(requested, line_ns):
+    # libcamera converts to whole lines twice, with a duration in between.
+    # In nanoseconds, 663 lines can round back to just below 663.
+    lines = int(requested * 1000 / line_ns)
+    applied = int(lines * line_ns / line_ns)
+    return int(applied * line_ns / 1000)
+
+
+def settled_exposure(meta, size, requested, after_ns, *, queued=False, minimum_us=None):
     """Return the measured shutter only for a fresh, unity-gain manual frame."""
     exposure = meta.get("ExposureTime")
     stamp = meta.get("SensorTimestamp")
     line = LINE_US.get(size)
+    line_ns = _LINE_NS.get((size, minimum_us))
+    if line_ns:
+        # A saved 4209 µs lock delivers 4200 µs in 4K but 4186 µs in 2K.
+        # If rounding skips a line, accept only the predicted sensor value.
+        predicted = _sensor_exposure(requested, line_ns)
+        if requested - predicted > line:
+            if exposure != predicted:
+                return None
+            requested = predicted
     # A 311 µs request can still see 296 µs from the previous 2K line.
     # Both line lengths and metadata lose fractions of a microsecond. Wait
     # out the buffer queue before accepting that ambiguous last microsecond.
@@ -116,12 +133,7 @@ class ExposureCalibration:
         self.confirming = None
 
     def _exposure_us(self, requested):
-        # libcamera converts to whole lines twice, with a duration in between.
-        # In nanoseconds, 663 lines can round back to just below 663.
-        line = self.line_ns
-        lines = int(requested * 1000 / line)
-        applied = int(lines * line / line)
-        return int(applied * line / 1000)
+        return _sensor_exposure(requested, self.line_ns)
 
     def _reachable(self, requested):
         return not self.line_ns or requested - self._exposure_us(requested) <= 2 * self.half_line

@@ -444,6 +444,26 @@ class Capture(unittest.TestCase):
             for req in requests:
                 req.release.assert_called_once()
 
+    def test_temporary_download_uses_the_selected_sensor_timing(self):
+        scanner.current_resolution_switch = 0
+        scanner.shutter_speed = 4209
+        self.camera.capture_metadata.return_value.get_result.return_value = {"ScalerCrop": (0, 0, *scanner.FULL_RESOLUTION)}
+        self.camera.camera_configuration.return_value = self.config(scanner.FULL_RESOLUTION)
+        self.camera.camera_controls = {"ExposureTime": (60, 500000, None)}
+        req = MagicMock(config=self.config(scanner.HALF_RESOLUTION))
+        self.camera.capture_request.return_value = req
+
+        def metadata():
+            self.now += 100_000_000
+            return dict(ExposureTime=4186, AnalogueGain=1, SensorTimestamp=self.now)
+
+        req.get_metadata.side_effect = metadata
+        with patch.object(scanner.scan_dng, "encode", return_value=b"dng") as encode:
+            self.assertEqual(scanner._download_frame("2k"), b"dng")
+            encode.assert_called_once_with(req, scanner.HALF_RESOLUTION)
+        self.assertEqual(scanner.shutter_speed, 4209)
+        self.assertEqual(self.camera.camera_configuration()["raw"]["size"], scanner.FULL_RESOLUTION)
+
     def test_jpeg_waits_for_auto_colour_then_restores_scan_settings(self):
         preview = self.camera.camera_configuration.return_value
         preview["transform"] = "scanner"
@@ -669,6 +689,30 @@ class Capture(unittest.TestCase):
                 accepted.release()
             for req in queue:
                 req.release.assert_called_once()
+
+    def test_capture_accepts_only_the_measured_skipped_line_on_known_modes(self):
+        # IMX477 readings from the 16 mm scanner, including a lock saved in 4K.
+        for mode, minimum, requested, measured in ((1, 60, 4209, 4186), (1, 60, 300, 273),
+                                                    (1, 60, 531, 515), (1, 60, 1113, 1092),
+                                                    (0, 114, 344, 314), (0, 114, 18957, 18914)):
+            with self.subTest(mode=mode, requested=requested):
+                scanner.current_resolution_switch = mode
+                scanner.state.roll.exposure = None
+                scanner.shutter_speed = requested
+                self.camera.camera_controls = {"ExposureTime": (minimum, 500000, None)}
+                requests = [MagicMock() for _ in range(1 - mode)]
+                for actual, gain in ((measured - 1, 1), (measured + 1, 1), (measured, 2), (measured, 1)):
+                    req = MagicMock()
+                    req.get_metadata.return_value = dict(ExposureTime=actual, AnalogueGain=gain,
+                                                         SensorTimestamp=self.now)
+                    requests.append(req)
+                self.camera.capture_request.side_effect = requests
+                self.assertIs(scanner._capture_settled(0), requests[-1])
+                self.assertEqual(scanner.state.roll.exposure, measured)
+                for rejected in requests[:-1]:
+                    rejected.release.assert_called_once()
+                self.assertIsNone(raw_histogram.settled_exposure(
+                    requests[-1].get_metadata(), scanner._raw_size(), requested, 0, minimum_us=minimum + 1))
 
     def test_persistent_gain_error_stops_before_save_or_advance(self):
         scanner.shutter_speed = 300

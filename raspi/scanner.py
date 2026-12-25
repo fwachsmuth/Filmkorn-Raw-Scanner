@@ -289,9 +289,13 @@ def _claim_instance():
     _instance.flush()
 
 
-def _exposure_meter():
+def _minimum_exposure():
     limits = camera.camera_controls.get("ExposureTime")
-    return ExposureCalibration(SHUTTER_SPEED_RANGE, _raw_size(), limits[0] if limits else None)
+    return limits[0] if limits else None
+
+
+def _exposure_meter():
+    return ExposureCalibration(SHUTTER_SPEED_RANGE, _raw_size(), _minimum_exposure())
 
 
 class FlatCapture:
@@ -3912,6 +3916,7 @@ def _download_frame(kind, download=None):
             _reconfigure_camera(size, temporary=True)
         elif original_zoom != 1:
             _apply_zoom()
+        minimum_us = _minimum_exposure()
         after_ns = time.monotonic_ns()
         deadline = time.monotonic() + 4.5
         for index in range(12):
@@ -3921,7 +3926,7 @@ def _download_frame(kind, download=None):
                 meta = request.get_metadata()
                 if (request.config["raw"]["size"] != size
                         or settled_exposure(meta, size, shutter_speed, after_ns,
-                                            queued=index < CAMERA_BUFFERS) is None):
+                                            queued=index < CAMERA_BUFFERS, minimum_us=minimum_us) is None):
                     continue
                 return scan_dng.encode(request, size)
             finally:
@@ -4004,12 +4009,13 @@ def _capture_settled(stop_ns):
         _capture_before(deadline).release()
 
     # Stop on persistent camera or clock errors instead of advancing with a suspect frame.
+    minimum_us = _minimum_exposure()
     for _ in range(12):
         candidate = _capture_before(deadline)
         accepted = False
         try:
             meta = candidate.get_metadata()
-            exposure = settled_exposure(meta, _raw_size(), shutter_speed, cutoff_ns)
+            exposure = settled_exposure(meta, _raw_size(), shutter_speed, cutoff_ns, minimum_us=minimum_us)
             if exposure is not None and roll.exposure in (None, exposure):
                 roll.exposure = exposure
                 roll.warmup_needed = False
