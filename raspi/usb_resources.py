@@ -15,6 +15,7 @@ import time
 import threading
 
 from pairing import manage
+import scan_transfer
 
 ROOT = Path(__file__).resolve().parents[1]
 USB = Path("/mnt/usb")
@@ -195,13 +196,14 @@ def sync_host_resources(user_and_host, destination):
                 target = stage / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.symlink_to(source)
+            scan_transfer.Destination(False).check_host_folder(user_and_host, destination)
             subprocess.run([
                 "rsync", "-rLtcE", "--protect-args", "--rsync-path=" + manage.rsync_command(destination),
                 "-e", shlex.join(shell), "--", str(stage / TOOLS), str(stage / PARTS),
                 f"{user_and_host}:{destination.rstrip('/')}/",
             ], check=True, timeout=30)
         logging.info("Updated Filmkorn Tools and 3D-printable parts on the host")
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError, scan_transfer.Conflict) as exc:
         logging.warning("Could not update host resources: %s", exc)
 
 

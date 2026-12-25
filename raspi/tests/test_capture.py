@@ -975,6 +975,19 @@ class Capture(unittest.TestCase):
         scanner._end_transport.assert_called_once_with(scanner.Command.ABORT_SCAN, self.token)
         self.assertFalse(scanner.state.scanning)
 
+    def test_timeout_does_not_stack_requests_on_a_stalled_camera(self):
+        job = self.camera.capture_request.return_value
+        job.get_result.side_effect = TimeoutError()
+        with patch.object(scanner.threading, "Thread") as worker:
+            for _ in range(10):
+                with self.assertRaises(TimeoutError):
+                    capture_before(scanner.time.monotonic() + 1)
+            self.camera.capture_request.assert_called_once()
+            worker.return_value.start.assert_called_once()
+            worker.return_value.is_alive.return_value = False
+            job.get_result.side_effect = None
+            self.assertIs(capture_before(scanner.time.monotonic() + 1), job.get_result.return_value)
+
     def test_small_disk_pauses_before_first_step_resumes_and_handles_stop(self):
         scanner.state.set_raws_path = MagicMock()
         info = MagicMock(f_frsize=1, f_bavail=90_000_000, f_blocks=256 * 1024**2)
@@ -2206,6 +2219,22 @@ class Capture(unittest.TestCase):
             self.assertEqual(config["sensor"], {"output_size": size, "bit_depth": 12})
             self.assertEqual(config["raw"]["size"], size)
             self.send(cmd.STOP_SCAN, 1)
+
+    def test_start_retries_a_failed_resolution_change_without_another_toggle(self):
+        self.send(scanner.Command.SET_INITVALUES, 450)
+        self.gpio.input.side_effect = lambda pin: 0 if pin == 17 else 1
+        self.camera.capture_metadata.return_value.get_result.return_value = {}
+        configure = self.camera.configure.side_effect
+        self.camera.configure.side_effect = RuntimeError("sensor busy")
+        with self.assertLogs(level="ERROR"):
+            self.send(scanner.Command.START_SCAN, 1)
+        self.assertFalse(scanner.state.scanning)
+        self.camera.configure.side_effect = configure
+        with patch.object(scanner.state, "set_raws_path"):
+            self.send(scanner.Command.START_SCAN, 1)
+        self.assertTrue(scanner.state.scanning)
+        self.assertTrue(scanner.camera_running)
+        self.assertEqual(self.camera.configure.call_count, 2)
 
     def test_unstable_switch_or_wrong_sensor_mode_rejects_start(self):
         scanner.state.set_raws_path = MagicMock()

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -286,7 +287,14 @@ def receive(request, args):
     print("published " + request["batch"], file=sys.stderr)
 
 
+def _interrupted(signum, frame):
+    # Let the receive block remove its staging directory on service stop.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _interrupted)
+    signal.signal(signal.SIGHUP, _interrupted)
     request = json.loads(sys.argv[1])
     try:
         receive(request, sys.argv[2:])

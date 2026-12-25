@@ -67,6 +67,12 @@ class Destination:
             raise OSError(result.stderr.strip() or "Cannot open the scan destination")
         return result.stdout.strip()
 
+    def check_host_folder(self, host, destination):
+        if self.usb or self.host != host or self.root != destination:
+            raise Conflict("The selected scan folder changed")
+        # The receiver checks the pin, including the volume and folder ID.
+        self._query("identify", "", "")
+
     def reserve(self, queue, name):
         roll_id = uuid.uuid4().hex
         reserved, target = json.loads(self._query("reserve", name, roll_id))

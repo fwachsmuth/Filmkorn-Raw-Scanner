@@ -350,6 +350,7 @@ class State:
         self.retry_target_at = 0
         self.preferences_loaded = False
         self.remote_step_until = 0
+        self.late_request = None
         self.calibration = None
         self.locked_pot = None
         self.pot_movement = 0
@@ -1669,6 +1670,12 @@ def _export_logs() -> str:
     fd = os.open(manage.LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as lock:
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        # A queued archive pins the route just like a roll. Without a
+        # destination it would prevent pairing or selecting USB.
+        if (state.target_failed or storage_location is None
+                or (storage_location == 0 and not (ethernet_sync_ready and _is_paired()))
+                or (storage_location == 1 and not _usb_checked())):
+            raise RuntimeError("Connect a scan destination before exporting logs")
         result = subprocess.run(["sudo", export_script], capture_output=True, text=True)
     logging.info("logs: export stdout: %s", result.stdout.strip())
     if result.stderr.strip():
@@ -2556,7 +2563,13 @@ def _select_resolution(selected):
         logging.info("GPIO 17 changed (0=Full-res, 1=Half-res): %s", selected)
         current_resolution_switch = selected
         last_resolution_label = "4K Raw" if selected == 0 else "2K Raw"
-        _reconfigure_camera(_raw_size())
+        try:
+            _reconfigure_camera(_raw_size())
+        except Exception:
+            # START may run before the idle poll. Retry even if the switch
+            # stays put or the operator moves it back to its previous setting.
+            current_resolution_switch = None
+            raise
 
 
 def _create_camera_config(raw_size):
@@ -3948,6 +3961,10 @@ def _release_late_request(job):
 
 
 def _capture_before(deadline, download=None):
+    # A disconnected camera can leave the first job pending indefinitely.
+    # Repeated Start presses must not queue more jobs behind it.
+    if state.late_request is not None and state.late_request.is_alive():
+        raise TimeoutError("Still waiting for the previous camera request")
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Camera deadline expired")
@@ -3964,7 +3981,8 @@ def _capture_before(deadline, download=None):
                     raise
     except TimeoutError:
         # The camera may still complete the queued job. Return its buffer once.
-        threading.Thread(target=_release_late_request, args=(job,), daemon=True).start()
+        state.late_request = threading.Thread(target=_release_late_request, args=(job,), daemon=True)
+        state.late_request.start()
         raise
     if time.monotonic() >= deadline or (download and download.done.is_set()):
         request.release()

@@ -109,6 +109,13 @@ class Maintenance(unittest.TestCase):
             with self.assertRaises(BlockingIOError):
                 scanner._export_logs()
 
+    def test_log_export_cannot_pin_an_unpaired_route(self):
+        with patch.multiple(scanner, storage_location=None, ethernet_sync_ready=False), \
+                patch.object(scanner.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "destination"):
+                scanner._export_logs()
+            run.assert_not_called()
+
     def test_recheck_after_warning(self):
         scanner._update_confirm()
         self.assertEqual(scanner.update_dialog.deadline, 6.0)

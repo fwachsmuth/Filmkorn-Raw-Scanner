@@ -248,6 +248,16 @@ exit 255
         self.assertEqual(source.read_bytes(), b"new")
         self.assertEqual((self.drive / NAME / FRAME).read_bytes(), b"original")
 
+    def test_tools_are_not_sent_to_a_replacement_scan_folder(self):
+        import usb_resources
+        dest = transfer.Destination(False)
+        dest.reserve(self.queue, NAME)
+        self.drive.rename(self.drive.with_name("original"))
+        self.drive.mkdir()
+        with self.assertLogs(level="WARNING"):
+            usb_resources.sync_host_resources("test@mac.local", str(self.drive))
+        self.assertFalse(list(self.drive.iterdir()))
+
     def test_mac_replaced_roll_folder_with_copied_marker(self):
         folder = transfer.Destination(False).reserve(self.queue, NAME)
         original = self.drive / "original"

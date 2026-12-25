@@ -94,9 +94,11 @@ class Resources(unittest.TestCase):
             raise usb.subprocess.TimeoutExpired(command, 30)
 
         with patch.object(usb.manage, "is_paired", return_value=True), \
+                patch.object(usb.scan_transfer, "Destination") as destination, \
                 patch.object(usb.subprocess, "run", side_effect=transfer) as run, self.assertLogs(level="WARNING"):
             usb.sync_host_resources("me@mac.local", "/Volumes/Scan Drive")
         run.assert_called_once()
+        destination.return_value.check_host_folder.assert_called_once_with("me@mac.local", "/Volumes/Scan Drive")
 
     def check_guides(self, tools):
         source = usb.ROOT / "host-computer/helper/tools/guides"
