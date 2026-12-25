@@ -615,7 +615,7 @@ def scan(base_overlay, *, size, fps, resolution, shutter, locked, flat, version,
 
 
 class Panel:
-    """Local HDMI canvas. The middle 640 pixels share the camera coordinates."""
+    """Shared 800 × 480 canvas. The middle 640 pixels share the camera coordinates."""
 
     def __init__(self, pixels=None):
         self.pixels = pixels if pixels is not None else np.zeros((480, 800, 4), dtype=np.uint8)

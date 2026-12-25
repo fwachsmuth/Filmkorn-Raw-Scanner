@@ -28,7 +28,7 @@ At 1:1, the histogram checks every RAW sample inside the outlined rectangle befo
 
 In preview, the left 80 pixels show shutter speed, lock and FFC or the focus zoom. The right 80 pixels show the 128 RAW bins from dark at the bottom to bright at the top. During a scan the left shows frames per second and the right shows the destination and the number of DNG files still in the roll’s RAM folder. The service loop samples filenames once a second. This count has no effect on transfer or capture decisions.
 
-`_render_page` renders separate layouts for HDMI and the 640 × 480 browser mirror. Use `_show_private_page` for pairing, Wi-Fi credentials and remote access so neither size reaches the mirror or its cache. A smaller display or a failed wide overlay uses the browser layout, with a horizontal histogram in preview and an FPS badge during scanning. Private pages also have a local 640 × 480 fallback.
+`_render_page` shares the 800 × 480 layout with the browser. A smaller HDMI display or a failed wide overlay uses a local 640 × 480 fallback with a horizontal histogram in preview and an FPS badge during scanning. Use `_show_private_page` for pairing, Wi-Fi credentials and remote access so neither size reaches the browser or its cache.
 
 Only the scanner loop presents panels. The camera callback publishes histogram measurements and never waits for a UI redraw. Picamera2 continues to drive the camera plane. The wide overlay reuses two framebuffers and switches back to Picamera2’s standard overlay when the panel closes.
 
@@ -83,7 +83,9 @@ sudo systemctl restart filmkorn-scanner
 echo "http://filmkorn-scanner-$(python3 ~/Filmkorn-Raw-Scanner/raspi/scanner_identity.py).local:8777/#$(cat /run/filmkorn-monitor.key)"
 ```
 
-The browser layers the existing menus and badges over a 640 × 480 preview. Pairing codes stay on HDMI. While a viewer is connected, the Pi copies up to five previews per second during setup. During a scan it offers the preview from each saved film frame. Slow viewers skip to the latest frame. HTTP threads encode the images and reuse unchanged badges.
+The browser centers the 640 × 480 camera image between the same two 80-pixel margins as the wide HDMI display. The metering rectangle and temporary instructions stay on the image. The Pi copies the preview before drawing the horizontal histogram for smaller displays.
+
+While a viewer is connected, the Pi copies up to five previews per second during setup. During a scan it offers the preview from each saved film frame. Slow viewers skip to the latest frame. HTTP threads encode the camera image as JPEG and the panel as PNG. A change to either image updates only that image in the browser.
 
 The eight buttons follow the order on the PCB. Hold **Stop** for two seconds to open settings. Hold **Lamp** for two seconds at 1× with the lamp on to measure exposure. In settings, the arrow buttons become Back, Up, Down and OK. Start motor calibration, pairing, Wi-Fi setup, firmware updates and factory reset at the scanner.
 

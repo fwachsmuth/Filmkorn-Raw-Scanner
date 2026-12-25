@@ -16,8 +16,6 @@ import time
 import numpy as np
 from PIL import Image
 
-from raw_histogram import place_histogram
-
 
 KEY_FILE = Path("/run/filmkorn-monitor.key")
 CONTROL_FILE = Path("/run/filmkorn-control.key")
@@ -255,19 +253,28 @@ class Monitor:
             self.context = (mode, revision + 1, page)
         self.mode = mode
 
-    def capture(self, request, histogram=None):
+    @property
+    def watching(self):
+        return time.monotonic() < self.until
+
+    def capture(self, request, *, pixels=None):
         now = time.monotonic()
-        if now >= self.until or now < self.next_frame or self.mode not in ("Preview", "Scanning"):
+        context = self.context
+        mode = context[0]
+        if now >= self.until or now < self.next_frame or mode not in ("Preview", "Scanning"):
             return
         # During scans the DNG writer already selects one stationary frame per shot.
         # A second timer here would drop alternate frames just above 2 fps.
-        if self.mode == "Preview":
+        if mode == "Preview":
             self.next_frame = now + 0.2
+        elif pixels is not None:
+            return  # The scan started while the camera was drawing a preview.
         try:
-            # make_array copies the display buffer before Picamera2 reuses it.
-            frame = request.make_array("main")
-            place_histogram(frame, histogram)
-            self.frame = frame
+            # RAW preview already has the clean RGBX buffer mapped. Focus views
+            # and saved scan frames come straight from the camera request.
+            frame = pixels.copy() if pixels is not None else request.make_array("main")
+            if context is self.context:
+                self.frame = frame
         except Exception:
             self.until = 0
             logging.exception("Could not copy the monitor preview")

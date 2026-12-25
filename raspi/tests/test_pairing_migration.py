@@ -45,11 +45,8 @@ class PairingMigration(unittest.TestCase):
     def hdmi(self, overlay, panel):
         self.events.append(pi.current_screen)
         self.assertEqual(overlay.shape, (480, 640, 4))
-        if pi.state.wide_output:
-            self.assertEqual(panel.pixels.shape, (480, 800, 4))
-        else:
-            self.assertIsNone(panel)
-        self.assertTrue((pi.display.screen.call_args.args[0] == overlay).all())
+        self.assertEqual(panel.pixels.shape, (480, 800, 4))
+        self.assertTrue((pi.display.screen.call_args.args[0] == panel.pixels).all())
 
     def copy(self, paired, *, force=False, on_start=None):
         if on_start and self.drive is not None and (force or pi.state.pairing_drive != self.drive):

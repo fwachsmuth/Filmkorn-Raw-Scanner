@@ -8,7 +8,7 @@
 <style>
   /* scanner theme */
   body { min-height: 100svh; display: grid; place-items: center }
-  main { width: min(94vw, calc(133svh - 160px), 960px) }
+  main { --display-width: calc((100svh - 120px) * 5 / 3); width: min(96vw, var(--display-width), 1200px) }
   .device { display: flex; align-items: center; gap: 8px; min-height: 48px; font-size: clamp(13px, 2vw, 17px) }
   .device strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0 }
   output { color: var(--muted); margin-right: auto }
@@ -28,12 +28,16 @@
   #sound { touch-action: manipulation }
   #sound[aria-pressed=true] { color: var(--gold) }
   #sound[aria-pressed=false] .waves, #sound[aria-pressed=true] .mute { display: none }
-  section { position: relative; aspect-ratio: 4/3; background: black;
+  section { position: relative; aspect-ratio: 5/3; background: black;
             box-shadow: 0 0 0 1px var(--line); overflow: hidden; border-radius: 4px }
   section p { position: absolute; inset: 0; align-content: center; padding: 8%; text-align: center }
   section img { position: absolute; inset: 0; width: 100%; height: 100% }
+  /* The 640 × 480 camera sits between the two 80 px margins of the scanner panel. */
+  #jpeg { left: 10%; width: 80% }
   section img:not([src]) { display: none }
-  main:has(#panel:not([hidden])) { width: min(96vw, max(320px, calc(133svh - 320px)), 960px) }
+  main:has(#panel:not([hidden])) { --display-width: calc((100svh - 240px) * 5 / 3) }
+  /* Match the eight 90 px key positions under the 800 px display. */
+  #panel, #help { width: 90%; margin-inline: auto }
   #panel:not([hidden]) { display: grid; grid-template-columns: repeat(8, minmax(0,1fr));
       container-type: inline-size; margin-top: 12px; background: #222224; border: 1px solid var(--line);
       border-radius: 4px; overflow: hidden }
@@ -42,7 +46,7 @@
       -webkit-touch-callout: none; padding: 8px 0; min-height: 48px; -webkit-tap-highlight-color: transparent }
   button + button::before { content: ''; position: absolute; inset: 14% auto 14% 0; border-left: 1px solid #48484b }
   button svg { display: block; width: min(60%, 42px); margin: auto; fill: currentColor; pointer-events: none }
-  button span { display: block; color: inherit; font-size: 10px; font-size: clamp(9px, 2.7cqi, 13px);
+  button span { display: block; color: inherit; font-size: 10px; font-size: clamp(8px, 2.7cqi, 13px);
       line-height: 1.2; min-height: 1.2em; margin-top: 3px }
   button:disabled { opacity: .35; cursor: default }
   button:focus-visible { outline: 2px solid white; outline-offset: -3px }
@@ -51,7 +55,7 @@
   button[data-key=scan] svg { color: #f13a44 }
   #wake { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
       white-space: nowrap; touch-action: manipulation; background: var(--red); color: white; padding: 12px 20px }
-  #help:not([hidden]) { display: grid; margin: 0 1px; font-size: clamp(12px, 1.8vw, 14px);
+  #help:not([hidden]) { display: grid; font-size: clamp(12px, 1.8vw, 14px);
       color: var(--muted); line-height: 1.2; --gap: 8px }
   #hint, #holds { grid-area: 1 / 1; margin: 0; padding-top: var(--gap) }
   #hint { text-align: center }
@@ -64,11 +68,12 @@
       margin: calc(-1 * var(--gap)) 5px 0 0; border: solid #48484b; border-width: 0 0 1px 1px;
       border-bottom-left-radius: 4px }
   @media (orientation: landscape) and (max-height: 540px) {
-    main:has(#panel:not([hidden])) { width: min(96vw, max(440px, 134svh)) }
-    main:has(#panel:not([hidden])) section { width: min(100%, calc(133svh - 188px)); margin: auto }
+    main { --display-width: calc((100svh - 48px) * 5 / 3) }
+    main:has(#panel:not([hidden])) { --display-width: calc((100svh - 144px) * 5 / 3);
+        width: min(96vw, max(390px, var(--display-width))) }
+    main:has(#panel:not([hidden])) section { width: min(100%, var(--display-width)); margin: auto }
     header { display: none }
     .device { min-height: 44px; font-size: 13px }
-    main { width: min(96vw, calc(133svh - 64px)) }
     #panel:not([hidden]) { margin-top: 6px }
     button { padding: 5px 0 }
     button svg { width: min(55%, 28px) }

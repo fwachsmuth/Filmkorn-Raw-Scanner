@@ -454,7 +454,7 @@ class RawPreview:
             return exposure, peak, clipped or any(highlights), any(shadows)
 
     def draw(self, request, mapped_array, *, show_histogram, adjust_wb=True, check_flat=False,
-             embed_histogram=True):
+             embed_histogram=True, capture=None):
         """Return the RAW reading for this empty-gate request once it settles."""
         flat = None
         meta = request.get_metadata() if adjust_wb or show_histogram else {}
@@ -462,13 +462,17 @@ class RawPreview:
         with mapped_array(request, "raw", write=False) as raw:
             if show_histogram:
                 flat = self._refresh_histogram(request, raw.array, meta, check_flat=check_flat)
-            # XBGR8888 is RGBX in memory. Only the HDMI stream gets the display.
+            # XBGR8888 is RGBX in memory.
             with mapped_array(request, "main") as main:
                 width, height = request.config["main"]["size"]
-                rgb = main.array[:height, :width, :3]
+                pixels = main.array[:height, :width]
+                rgb = pixels[:, :, :3]
                 _draw_rgb(raw.array, request.config["raw"], rgb, gains)
                 if show_histogram:
                     _draw_meter_outline(rgb, *request.config["raw"]["size"])
+                    # The narrow HDMI fallback paints directly into this buffer.
+                    if capture is not None:
+                        capture(request, pixels=pixels)
                     if embed_histogram:
                         plot = self.current_histogram()
                         if plot:

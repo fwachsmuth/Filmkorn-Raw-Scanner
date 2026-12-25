@@ -178,21 +178,16 @@ class Buttons(ControllerFixture):
                 pi._load_locale(language)
                 self.settings()
                 first = pi.display.overlay
-                first_wide = output.show_panel.call_args.args[0]
                 self.assertEqual(len(pi.MENU_ITEMS), 7)
                 for row, y in enumerate((100, 144, 188, 246, 290, 348, 392)):
                     if row:
                         self.press("down")
                     self.main(row)
                     frame = pi.display.overlay
-                    wide = output.show_panel.call_args.args[0]
-                    self.assertEqual(frame.shape, (480, 640, 4))
-                    self.assertEqual(wide.shape, (480, 800, 4))
-                    self.assertEqual(tuple(wide[y, 34, :3]), (213, 27, 42))
-                    self.assertTrue(first_wide[y-14:y+14, 48:320, 0].max() > 200)
-                    np.testing.assert_array_equal(first_wide[426:], wide[426:])
-                    self.assertEqual(tuple(frame[y, 26, :3]), (213, 27, 42))
-                    self.assertTrue(first[y-14:y+14, 40:300, 0].max() > 200)
+                    self.assertIs(frame, output.show_panel.call_args.args[0])
+                    self.assertEqual(frame.shape, (480, 800, 4))
+                    self.assertEqual(tuple(frame[y, 34, :3]), (213, 27, 42))
+                    self.assertTrue(first[y-14:y+14, 48:320, 0].max() > 200)
                     np.testing.assert_array_equal(first[426:], frame[426:])
                 self.press("back")
                 self.idle()
@@ -217,7 +212,8 @@ class Buttons(ControllerFixture):
                     draw.reset_mock()
                     pi.camera.set_overlay.reset_mock()
                     self.press("up")
-                    draw.assert_called_once()
+                    self.assertEqual([c.kwargs["size"] for c in draw.call_args_list],
+                                     [pi.overlays.CAMERA_SIZE, pi.overlays.PANEL_SIZE])
                     pi.camera.set_overlay.assert_called_once()
                     self.assertEqual((pi.current_screen, self.board.mode, self.board.row), (name, page, 0 if row == 3 else row))
                     title, labels = draw.call_args.args
@@ -500,7 +496,8 @@ class Buttons(ControllerFixture):
         self.press("release")
         self.assertEqual(pi.state.notice_text, "Firmware v1.4.0 available")
         self.assertEqual(pi.idle_since, since)
-        np.testing.assert_array_equal(pi.display.overlay, pi.camera.set_overlay.call_args.args[0])
+        self.assertEqual(pi.display.overlay.shape, (480, 800, 4))
+        self.assertEqual(pi.camera.set_overlay.call_args.args[0].shape, (480, 640, 4))
         self.assertFalse(np.array_equal(before[286:330], pi.display.overlay[286:330]))
         np.testing.assert_array_equal(before[:286], pi.display.overlay[:286])
         np.testing.assert_array_equal(before[330:], pi.display.overlay[330:])

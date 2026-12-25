@@ -483,6 +483,25 @@ class MonitorTest(unittest.TestCase):
             self.display.screen(mode="Asleep")
             self.assertIsNone(self.display.frame)
 
+    def test_late_preview_cannot_replace_a_scan_frame_or_reappear_on_a_private_screen(self):
+        request = MagicMock()
+        self.display.screen(mode="Scanning")
+        self.display.snapshot({})
+        self.display.capture(request)
+        saved = self.display.frame
+        self.display.capture(request, pixels=np.zeros((48, 64, 4), dtype=np.uint8))
+        self.assertIs(self.display.frame, saved)
+
+        def finish_after_setup_opens(name):
+            self.display.screen(mode=monitor.PRIVATE_SCREEN)
+            return saved
+
+        self.display.screen()
+        request.make_array.side_effect = finish_after_setup_opens
+        self.display.capture(request)
+        self.assertEqual(self.display.mode, monitor.PRIVATE_SCREEN)
+        self.assertIsNone(self.display.frame)
+
     def test_scan_reuses_identical_badges(self):
         overlay = np.zeros((48, 64, 4), dtype=np.uint8)
         self.display.screen(overlay, "Scanning")

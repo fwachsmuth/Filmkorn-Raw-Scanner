@@ -360,11 +360,11 @@ class Capture(unittest.TestCase):
         scanner.clear_overlay()
         scanner.display.snapshot({})
         request = MagicMock()
-        scanner._monitor_frame(request)
+        scanner._preview_frame(request)
         request.make_array.assert_not_called()
         scanner.state.scanning = False
         scanner.clear_overlay()
-        scanner._monitor_frame(request)
+        scanner._preview_frame(request)
         request.make_array.assert_called_once_with("main")
 
     def test_click_follows_confirmed_steps_but_not_continuous_winding(self):
@@ -1352,7 +1352,7 @@ class Capture(unittest.TestCase):
             self.assertEqual(page.call_args.kwargs["count"], 12)
             self.assertTrue(stalled[305:320, :, :3].any())
             self.assertTrue(stalled[430:, 32:230, :3].any())
-            self.assertEqual(scanner.display.overlay.shape, (480, 640, 4))
+            self.assertIs(scanner.display.overlay, stalled)
             np.testing.assert_array_equal(stalled[:70], waiting[:70])
             page.reset_mock()
             real_screen("transport-error")
@@ -1366,6 +1366,7 @@ class Capture(unittest.TestCase):
             panel = output.show_panel.call_args.args[0]
             self.assertTrue(panel[390:, :80, :3].any())
             self.assertFalse(panel[:, 80:720].any())
+            np.testing.assert_array_equal(scanner.display.overlay, panel)
 
     def test_camera_error_keeps_pending_count_visible_until_sync_finishes(self):
         state = scanner.state
@@ -1842,12 +1843,15 @@ class Capture(unittest.TestCase):
         scanner.state.locked_pot = 0
         scanner.update_fps_overlay(1.46)
         self.assertEqual(self.camera.set_overlay.call_count, 2)
-        self.assertFalse(scanner.display.overlay[:100, :, 3].any())
-        self.assertTrue(scanner.display.overlay[-100:, :, 3].any())
+        self.assertFalse(scanner.display.overlay[:, 80:720, 3].any())
+        self.assertTrue(scanner.display.overlay[:80, :80, :3].any())
+        narrow = self.camera.set_overlay.call_args.args[0]
+        self.assertFalse(narrow[:100, :, 3].any())
+        self.assertTrue(narrow[-100:, :, 3].any())
         scanner.clear_overlay()
         scanner.update_fps_overlay(1.46)
         self.assertEqual(self.camera.set_overlay.call_count, 4)
-        self.assertIs(scanner.display.overlay, self.camera.set_overlay.call_args.args[0])
+        np.testing.assert_array_equal(narrow, self.camera.set_overlay.call_args.args[0])
 
     def test_padlock_clear_of_logo_and_hidden_in_manual(self):
         scanner.current_screen = "insert-film"
@@ -2381,7 +2385,7 @@ class Capture(unittest.TestCase):
         np.testing.assert_array_equal(results[0][0], results[1][0])
         self.assertEqual(results[0][1:], results[1][1:])
 
-    def test_wide_status_and_menu_keep_the_mirror_at_camera_size(self):
+    def test_status_and_menu_share_the_wide_panel_even_after_hdmi_fallback(self):
         output = scanner.state.wide_output = MagicMock()
         with patch.multiple(scanner, overlay_cache={}, menu_mode=False, pairing_mode=False,
                             wifi_mode=False, remote_panel=None, overlay_supported=True,
@@ -2390,22 +2394,24 @@ class Capture(unittest.TestCase):
             panel = output.show_panel.call_args.args[0]
             self.assertEqual(panel.shape, (480, 800, 4))
             self.assertTrue(panel[478, 445, :3].any())
-            self.assertTrue(scanner.display.overlay[478, 365, :3].any())
-            self.assertFalse(scanner.display.overlay[478, 445, :3].any())
+            self.assertIs(scanner.display.overlay, panel)
+            self.assertFalse(scanner.display.overlay[478, 365, :3].any())
             scanner.state.notice_text = "Firmware v1.4 available"
             scanner._render_scan_overlay()
             self.assertTrue(output.show_panel.call_args.args[0][293:325, :, :3].any())
             self.assertFalse(panel[293:325, :, :3].any())
             scanner.menu_mode = True
             scanner._show_settings_page("menu", ["Scan destination", "Language"], 1)
-            self.assertEqual(scanner.display.overlay.shape, (480, 640, 4))
+            self.assertIs(scanner.display.overlay, output.show_panel.call_args.args[0])
             self.assertTrue((output.show_panel.call_args.args[0][125, 32, :3] == [213, 27, 42]).all())
             self.camera.set_overlay.assert_not_called()
             output.show_panel.side_effect = RuntimeError("HDMI overlay commit failed")
             with self.assertLogs(level="ERROR"):
                 scanner._show_settings_page("menu", ["Scan destination", "Language"], 0)
             self.assertIsNone(scanner.state.wide_output)
-            self.assertIs(self.camera.set_overlay.call_args.args[0], scanner.display.overlay)
+            self.assertEqual(self.camera.set_overlay.call_args.args[0].shape, (480, 640, 4))
+            self.assertEqual(scanner.display.overlay.shape, (480, 800, 4))
+            self.assertTrue((scanner.display.overlay[100, 32, :3] == [213, 27, 42]).all())
 
     def test_private_wide_retry_and_fallback_stay_local(self):
         output = scanner.state.wide_output = MagicMock()
@@ -2430,35 +2436,39 @@ class Capture(unittest.TestCase):
             self.assertIsNone(scanner.state.preview_panel)
             self.assertEqual(scanner.overlay_cache, {})
 
-    def test_wide_preview_moves_only_local_badges_and_histogram(self):
+    def test_preview_shares_the_wide_panel_and_keeps_the_camera_image_clean(self):
         output = scanner.state.wide_output = MagicMock()
         self.send(scanner.Command.SET_EXP, 600)
         self.send(scanner.Command.LAMP_ON)
-        request = self.gate_frame(level=2060)
+        self.gate_frame(level=2060)
         scanner._poll_overlay()
         pixels = output.show_panel.call_args.args[0]
         self.assertEqual(pixels.shape, (480, 800, 4))
         self.assertTrue(pixels[:, :80, :3].any())
         self.assertFalse(pixels[:, 80:720].any())
         self.assertTrue(pixels[:, 720:, :3].any())
+        mirror = scanner.display.overlay
+        np.testing.assert_array_equal(mirror, pixels)
         self.assertTrue((self.gate_display[-80:, :, :3] == self.gate_display[0, 0, :3]).all())
         output.show_panel.reset_mock()
         scanner._poll_overlay()
         self.gate_frame(level=2060)
         scanner._poll_overlay()
         output.show_panel.assert_not_called()
-        request.make_array.side_effect = lambda name: self.gate_display.copy()
-        scanner._monitor_frame(request)
-        request.make_array.assert_not_called()
+        self.assertIs(scanner.display.overlay, mirror)
+        self.assertIsNone(scanner.display.frame)
         scanner.display.snapshot({})
-        scanner._monitor_frame(request)
-        plot = scanner.raw_preview.image
-        h, w = plot.shape[:2]
-        np.testing.assert_array_equal(scanner.display.frame[-h-3:-3, -w-8:-8, :3], plot)
-        self.assertEqual(scanner.display.overlay.shape, (480, 640, 4))
-        self.assertTrue(scanner.display.overlay[:40, :120, 3].any())
+        self.gate_frame(level=4095)
+        scanner._poll_overlay()
+        np.testing.assert_array_equal(scanner.display.frame, self.gate_display)
+        self.assertFalse(np.shares_memory(scanner.display.frame, self.gate_display))
+        self.assertFalse(np.shares_memory(mirror, pixels))
+        self.assertFalse(np.array_equal(mirror[:, 720:], scanner.display.overlay[:, 720:]))
+        np.testing.assert_array_equal(scanner.display.overlay, output.show_panel.call_args.args[0])
         scanner._show_preview(3)
         self.assertFalse(output.show_panel.call_args.args[0][:, 720:, :3].any())
+        self.assertFalse(scanner.display.overlay[:, 80:720].any())
+        np.testing.assert_array_equal(scanner.display.overlay, output.show_panel.call_args.args[0])
         scanner._show_preview(1)
         self.gate_frame()
         scanner._set_private_overlay(np.full((480, 640, 4), 17, dtype="u1"))
@@ -2477,10 +2487,14 @@ class Capture(unittest.TestCase):
         with self.assertLogs(level="ERROR"):
             scanner._poll_overlay()
         self.assertIsNone(scanner.state.wide_output)
-        self.assertIsNone(scanner.state.preview_panel)
-        self.assertIs(self.camera.set_overlay.call_args.args[0], scanner.display.overlay)
-        self.gate_frame()
+        self.assertIs(self.camera.set_overlay.call_args.args[0], scanner.state.preview_fallback)
+        scanner.display.snapshot({})
+        self.gate_frame(level=4095)
+        scanner._poll_overlay()
         self.assertTrue((self.gate_display[-60:, :, :3] != self.gate_display[0, 0, :3]).any())
+        self.assertTrue((scanner.display.frame[-60:, :, :3] == self.gate_display[0, 0, :3]).all())
+        self.assertFalse(scanner.display.overlay[:, 80:720].any())
+        self.assertTrue(scanner.display.overlay[144:163, 720:, :3].any())
 
     def test_wide_scan_keeps_progress_outside_the_frame_and_stops_metering(self):
         output = scanner.state.wide_output = MagicMock()
@@ -2505,8 +2519,7 @@ class Capture(unittest.TestCase):
         self.assertTrue(pixels[:80, :80, :3].any())
         self.assertFalse(pixels[80:, :, :3].any())
         mirror = scanner.display.overlay
-        self.assertEqual(mirror.shape, (480, 640, 4))
-        self.assertTrue(mirror[-50:, :130, 3].any())
+        np.testing.assert_array_equal(mirror, pixels)
         output.show_panel.reset_mock()
         with patch.object(raw_histogram, "measure") as measure:
             self.gate_frame()
@@ -2521,7 +2534,8 @@ class Capture(unittest.TestCase):
             drain.assert_not_called()
         self.assertEqual(scanner.state.preview_panel.pending, 2)
         output.show_panel.assert_called_once()
-        self.assertIs(scanner.display.overlay, mirror)
+        self.assertFalse(mirror[48:80, 720:, :3].any())
+        np.testing.assert_array_equal(scanner.display.overlay, output.show_panel.call_args.args[0])
         self.assertTrue(output.show_panel.call_args.args[0][48:80, 720:, :3].any())
         self.assertFalse(scanner.state.transfer.draining)
         self.assertEqual(scanner.state.transfer.pending_count, 0)
@@ -2534,7 +2548,6 @@ class Capture(unittest.TestCase):
             self.assertFalse(resumed[:, 80:720].any())
             self.assertTrue(resumed[:80, :80, :3].any())
             scanner.update_fps_overlay(2.1)
-            mirror = scanner.display.overlay
             scanner._poll_transfer()
         with patch.object(scanner.os, "listdir", side_effect=OSError):
             scanner._poll_transfer()
@@ -2543,12 +2556,20 @@ class Capture(unittest.TestCase):
         output.show_panel.side_effect = RuntimeError("HDMI overlay commit failed")
         with self.assertLogs(level="ERROR"):
             scanner._poll_transfer()
-        self.assertIs(self.camera.set_overlay.call_args.args[0], mirror)
-        self.assertIsNone(scanner.state.preview_panel)
+        self.assertIs(self.camera.set_overlay.call_args.args[0], scanner.state.preview_fallback)
+        self.assertTrue(scanner.display.overlay[48:80, 720:, :3].any())
         self.assertIsNone(scanner.state.wide_output)
         with patch.object(scanner.os, "listdir") as listing:
             scanner._poll_transfer()
             listing.assert_not_called()
+        scanner.display.snapshot({})
+        previous = scanner.display.overlay
+        with patch.object(scanner.os, "listdir", return_value=["00000001.dng"]):
+            scanner._poll_transfer()
+            self.assertEqual(scanner.state.preview_panel.pending, 1)
+            self.assertFalse(np.array_equal(previous, scanner.display.overlay))
+            scanner._poll_transfer()
+            self.assertFalse(scanner.display.overlay[:, 80:720].any())
 
     def test_scan_keeps_preview_colours_without_metering(self):
         self.send(scanner.Command.SET_EXP, 600)
@@ -2561,10 +2582,14 @@ class Capture(unittest.TestCase):
         main = np.zeros((480, 648, 4), dtype="u1")
 
         with patch.object(scanner, "MappedArray", mapped_arrays(raw, main), create=True):
+            scanner.display.snapshot({})
             scanner._preview_frame(request)
             self.assertIsNotNone(scanner.raw_preview.image)
             expected = main[0, 0, :3].copy()
             np.testing.assert_array_equal(expected, [255, 188, 0])
+            self.assertEqual(scanner.display.frame.shape, (480, 640, 4))
+            self.assertTrue(scanner.display.frame.flags.c_contiguous)
+            self.assertTrue((scanner.display.frame[422:, :, :3] == expected).all())
             self.assertTrue((main[120:360, 160:480, :3] == expected).all())
             for row in (119, 360):
                 self.assertTrue((main[row, 160:480, :3] == [255, 204, 63]).all())
