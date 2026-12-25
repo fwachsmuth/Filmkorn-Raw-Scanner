@@ -63,7 +63,7 @@ service_files() {
 }
 
 verify_services() {
-  local app=home/pi/Filmkorn-Raw-Scanner/raspi mode source installed
+  local app=home/pi/Filmkorn-Raw-Scanner/raspi mode source installed name link
   while read -r mode source installed; do
     if [[ ! -f "$installed" || -L "$installed" ||
           "$(stat -c '%u:%g:%a' "$installed")" != "0:0:$mode" ]] ||
@@ -72,6 +72,15 @@ verify_services() {
       return 1
     fi
   done < <(service_files)
+  # A disabled service can have the correct contents and still never boot.
+  # Check the literal target because absolute links refer to the Pi's root.
+  for name in filmkorn-{scanner,ramdisk,lsyncd,otp-schedule}.service; do
+    link=etc/systemd/system/multi-user.target.wants/$name
+    case "$(readlink "$link" || true)" in
+      "../$name"|"/etc/systemd/system/$name") ;;
+      *) echo "Enable $name before imaging." >&2; return 1 ;;
+    esac
+  done
 }
 
 source_identity() {

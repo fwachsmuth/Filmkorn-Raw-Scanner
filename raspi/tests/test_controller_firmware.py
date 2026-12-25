@@ -1,6 +1,7 @@
 """Simulate AVRDUDE memory transfers without opening a programmer."""
 
 from contextlib import ExitStack
+import fcntl
 from pathlib import Path
 import subprocess
 import tempfile
@@ -110,12 +111,32 @@ class Firmware(unittest.TestCase):
             self.assertEqual((fw.BACKUPS / "pending.eep").read_bytes(), original)
         self.assertEqual(self.history.count("erase"), 3)
 
+    def test_boot_during_checkout_or_after_updater_exit_does_not_program(self):
+        unit = self.cache.parent / "scanner.service"
+        update = self.cache.parent / "update"
+        with patch.multiple(fw, SCANNER_UNIT=unit, UPDATE=update):
+            unit.write_text("Type=simple\n")
+            with self.assertRaises(RuntimeError):
+                fw.check_startup()
+            unit.write_text("Type=notify\n")
+            fw.check_startup()
+            update.mkdir()
+            with self.assertRaises(RuntimeError):
+                fw.check_startup()
+            with (update / "starting").open("w") as installer:
+                fcntl.flock(installer, fcntl.LOCK_EX)
+                fw.check_startup()
+            with self.assertRaises(RuntimeError):
+                fw.check_startup()
+        self.io.assert_not_called()
+
     def test_startup_discards_cache_and_blocks_unverified_controller(self):
         self.io.side_effect = None
         self.io.return_value = subprocess.CompletedProcess("verify", 1)
         with self.assertRaises(subprocess.CalledProcessError):
             scanner._ensure_controller_firmware()
         self.io.assert_called_once()
+        self.assertIn("--startup", self.io.call_args.args[0])
         self.assertFalse(self.cache.exists())
         self.io.return_value = subprocess.CompletedProcess("verify", 0)
         with patch.object(scanner, "_read_transport_status", return_value=None), patch.object(scanner, "sleep"):

@@ -51,6 +51,16 @@ while read -r mode src dest; do
   echo "fixture $src" > "$app/$src"
   install -Dm "$mode" "$app/$src" "$dest"
 done < <(service_files)
+links=etc/systemd/system/multi-user.target.wants
+mkdir -p "$links"
+if verify_services 2>/error; then exit 1; fi
+grep -q 'Enable filmkorn-scanner.service' /error
+for name in filmkorn-{scanner,ramdisk,lsyncd,otp-schedule}.service; do
+  ln -s "../$name" "$links/$name"
+done
+ln -sfn /dev/null "$links/filmkorn-scanner.service"
+if verify_services 2>/error; then exit 1; fi
+ln -sfn /etc/systemd/system/filmkorn-scanner.service "$links/filmkorn-scanner.service"
 verify_services
 otp=usr/local/sbin/filmkorn-otp
 mv "$otp" /missing

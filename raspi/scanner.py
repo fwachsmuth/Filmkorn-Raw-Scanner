@@ -3472,7 +3472,7 @@ def _ensure_controller_firmware():
     global mcu_flash_in_progress
     # Retire the old on-card cache. A replacement board can have different firmware.
     Path(MCU_HEX_HASH_FILE).unlink(missing_ok=True)
-    command = ["bash", MCU_FLASH_SCRIPT]
+    command = ["bash", MCU_FLASH_SCRIPT, "--startup"]
     mcu_flash_in_progress = True
     try:
         result = subprocess.run([*command, "--check"])
@@ -4408,8 +4408,10 @@ def _setup_hardware(progress):
     monitor.start(display)
     global no_camera
     camera = None
+    detected = False
     try:
-        if not Picamera2.global_camera_info():
+        detected = bool(Picamera2.global_camera_info())
+        if not detected:
             raise RuntimeError("No camera detected")
         # Use scientific tuning file - no lens shading correction, better for telecine
         # See: https://forums.kinograph.cc/t/pi-hq-camera-vs-dslr-image-fidelity/2810/32
@@ -4438,6 +4440,10 @@ def _setup_hardware(progress):
             progress.stop()
         logging.error("Camera initialization failed: %s", exc)
         _camera_offline()
+        if progress and detected:
+            # A detected sensor that cannot produce our RAW format must
+            # fail the updater's startup check before it commits the change.
+            raise
 
     # A service restart can leave an earlier roll waiting in the same RAM disk.
     if has_pending_files(RAW_DIRS_PATH):

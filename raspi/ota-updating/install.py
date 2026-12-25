@@ -83,7 +83,10 @@ def stop():
 def start():
     # Type=notify reports ready only after the controller has accepted its settings.
     run("systemctl", "reset-failed", SCANNER)
-    run("systemctl", "start", SCANNER)
+    # A reboot releases the lock even if power failed during startup.
+    with (WORK / "starting").open("w") as permit:
+        fcntl.flock(permit, fcntl.LOCK_EX)
+        run("systemctl", "start", SCANNER)
     identity = None
     for _ in range(6):
         props = output("systemctl", "show", "-p", "Type,ActiveState,InvocationID,NRestarts", SCANNER)
@@ -151,6 +154,11 @@ def save(state, stage):
         file.flush()
         os.fsync(file.fileno())
     temp.replace(WORK / "status.json")
+    directory = os.open(WORK, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def mask_wifi(state):
@@ -255,6 +263,45 @@ def install(state, progress):
     save(state, "complete")
 
 
+def snapshot(state):
+    WORK.mkdir(mode=0o700, parents=True)
+    try:
+        save(state, "snapshot")
+        service_files()
+    except Exception:
+        shutil.rmtree(WORK)
+        raise
+
+
+def legacy_services():
+    """Finish an older updater's installation before its EXIT trap restarts the scanner."""
+    if active(SCANNER) != "inactive":
+        raise RuntimeError("Scanner restarted before service installation")
+    state = {"legacy": True}
+    snapshot(state)
+    try:
+        save(state, "services")
+        run("bash", "raspi/systemd/install_services.sh", "--defer-boot", pass_fds=(9,))
+        save(state, "startup")
+        start()
+        run("python3", "-B", HOOKS / "boot_settings.py")
+        save(state, "complete")
+    except Exception as exc:
+        state["failure"] = f'{state["stage"]}: {exc}'
+        try:
+            stop()
+            service_files(restore=True)
+        except Exception as error:
+            state["errors"] = [str(error)]
+            save(state, "recovery required")
+            raise
+        # Return failure to the original updater. It restores its checkout
+        # and starts the old scanner, which verifies its own controller image.
+        shutil.rmtree(WORK)
+        raise
+    shutil.rmtree(WORK)
+
+
 def update(tag, revision):
     verify_storage()
     if WORK.exists():
@@ -266,15 +313,9 @@ def update(tag, revision):
     if active(SCANNER) != "active":
         raise RuntimeError("Scanner is not ready for update")
     verify_storage()
-    WORK.mkdir(mode=0o700, parents=True)
     state = dict(tag=tag, revision=revision, previous=previous, branch=branch,
                  new_tag=new_tag, old_tag=old_tag, wifi={})
-    try:
-        save(state, "snapshot")
-        service_files()
-    except Exception:
-        shutil.rmtree(WORK)
-        raise
+    snapshot(state)
     progress = Progress()
     try:
         install(state, progress)
@@ -310,4 +351,7 @@ def interrupt(signum, frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGINT, interrupt)
-    update(*sys.argv[1:])
+    if sys.argv[1:] == ["--legacy-services"]:
+        legacy_services()
+    else:
+        update(*sys.argv[1:])

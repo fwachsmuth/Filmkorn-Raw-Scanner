@@ -6,6 +6,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/storage-guard.sh"
 storage_guard install
 
+# The 1.0–1.2 updater restores Git on failure, but cannot restore installed
+# files. Wrap its final step while its checkout and exit trap are still live.
+if [[ $# == 0 && $EUID == 0 ]] && systemctl is-active --quiet filmkorn-update.service; then
+  exec python3 -B "${SCRIPT_DIR}/../ota-updating/install.py" --legacy-services
+fi
+
 ###
 ### RAM disk (/mnt/ramdisk)
 ###
@@ -145,8 +151,7 @@ echo "Installing Polkit rule for NetworkManager (WiFi portal)"
 sudo install -m 0644 "${SCRIPT_DIR}/50-filmkorn-network-manager.rules" \
   /etc/polkit-1/rules.d/50-filmkorn-network-manager.rules
 
-# Released 1.0–1.2 updaters finish by calling this script from the new checkout.
-# The managed updater waits for a successful scanner startup instead.
+# Both update paths wait for a successful scanner startup.
 if [[ ${1:-} != --defer-boot ]]; then
   sudo python3 -B "${SCRIPT_DIR}/../ota-updating/boot_settings.py"
 fi

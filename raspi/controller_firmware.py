@@ -1,6 +1,7 @@
 """Verify the connected ATmega328P and protect its EEPROM across chip erase."""
 
 import argparse
+import fcntl
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,8 @@ import time
 CONTROLLER = Path(__file__).resolve().parents[1] / "scan-controller"
 IMAGE = CONTROLLER / "build/arduino.avr.pro/scan-controller.ino.with_bootloader.hex"
 BACKUPS = Path("/var/lib/filmkorn/controller")
+UPDATE = Path("/var/lib/filmkorn/update")
+SCANNER_UNIT = Path("/etc/systemd/system/filmkorn-scanner.service")
 PROGRAMMER = ["/usr/local/bin/avrdude", "-C", str(CONTROLLER / "avrdude_gpio.conf"),
               "-p", "atmega328p", "-c", "raspberry_pi_gpio", "-P", "gpiochip0"]
 MISMATCH = 3
@@ -125,13 +128,32 @@ def install(*, check=False, prepare=False):
     return 0
 
 
+def check_startup():
+    # A 1.0–1.2 updater replaces scanner.py before it installs the notify
+    # service. After a power cut its old unit must not flash the new checkout.
+    if "Type=notify" not in SCANNER_UNIT.read_text().splitlines():
+        raise RuntimeError("Scanner service installation is incomplete")
+    if UPDATE.exists():
+        try:
+            with (UPDATE / "starting").open("rb") as permit:
+                fcntl.flock(permit, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # The installer is waiting for this scanner to report ready.
+        except FileNotFoundError:
+            pass
+        raise RuntimeError(f"Interrupted update. Check {UPDATE} before restarting")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--power-on", action="store_true")
+    parser.add_argument("--startup", action="store_true")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--check", action="store_true")
     group.add_argument("--prepare", action="store_true")
     args = parser.parse_args()
+    if args.startup:
+        check_startup()
     if args.power_on:
         import RPi.GPIO as GPIO
         GPIO.setmode(GPIO.BCM)
@@ -143,5 +165,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
         sys.exit(f"Controller verification failed. {exc}")

@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../../.."
 python3 -B -m unittest discover -s raspi/tests -p 'test_ota*.py'
 python3 -B -m unittest discover -s raspi/tests -p test_update_storage.py
 python3 -B -m unittest discover -s raspi/tests -p test_usb_mount.py
+python3 -B -m unittest discover -s raspi/tests -p test_controller_firmware.py
 
 dev="$PWD/host-computer/helper/dev"
 bash "$dev/test-raspi-image.sh"
@@ -18,6 +19,8 @@ for release in v1.0.0 v1.1.1 v1.2.0; do
     -v "$PWD/raspi/systemd:/target/systemd:ro" \
     -v "$PWD/raspi/scanner-helpers:/target/scanner-helpers:ro" \
     -v "$PWD/raspi/ota-updating:/target/ota-updating:ro" \
+    -v "$PWD/raspi/update_progress.py:/target/update_progress.py:ro" \
+    -v "$PWD/raspi/console_display.py:/target/console_display.py:ro" \
     -v "$dev/pishrink/capture.sh:/capture.sh:ro" \
     -e "UPDATER=$updater" filmkorn-imager -s <<'TEST'
 set -euo pipefail
@@ -32,16 +35,22 @@ ln -s /bin/true /usr/local/bin/avrdude
 # the real service file copies, migration and boot partition mount check.
 git() {
   if [[ $1 == checkout ]]; then
+    if [[ $2 == -f ]]; then
+      mv raspi /failed-checkout
+      return 0
+    fi
     cp -R /target raspi
-    echo 'storage_guard() { :; }' > raspi/systemd/storage-guard.sh
+    echo 'storage_guard() { exec 9</dev/null; }' > raspi/systemd/storage-guard.sh
     mkdir -p scan-controller/build/arduino.avr.pro
     touch scan-controller/build/arduino.avr.pro/scan-controller.ino.with_bootloader.hex
+  elif [[ $1 == rev-parse ]]; then
+    echo previous
   fi
 }
 sudo() {
   if [[ $1 == -u ]]; then shift 2; fi
   case "$1" in
-    git|install|python3) "$@" ;;
+    git|install|python3|systemctl) "$@" ;;
     bash) if [[ $2 == */install_services.sh ]]; then "$@"; fi ;;
   esac
 }
@@ -53,10 +62,46 @@ python3() {
     *) /usr/bin/python3 "$@" ;;
   esac
 }
-systemctl() { case "$1" in show) echo inactive ;; is-enabled) echo disabled ;; esac; }
+# The legacy installer checks startup from Python as well as the shell.
+cat > /usr/local/bin/systemctl <<'MOCK'
+#!/bin/bash
+set -eu
+case "$1" in
+  show)
+    if [[ $2 == -p ]]; then
+      printf 'Type=notify\nActiveState=active\nInvocationID=one\nNRestarts=0\n'
+    elif [[ -e /running ]]; then echo active
+    else echo inactive; fi ;;
+  is-enabled) echo disabled ;;
+  enable)
+    mkdir -p /etc/systemd/system/multi-user.target.wants
+    ln -sfn "../$2" "/etc/systemd/system/multi-user.target.wants/$2" ;;
+  stop) if [[ $2 == filmkorn-scanner.service ]]; then rm -f /running; fi ;;
+  start) if [[ $2 == filmkorn-scanner.service ]]; then touch /running; fi ;;
+  restart)
+    if [[ $2 == filmkorn-lsyncd.service && -e /fail-restart ]]; then
+      rm /fail-restart
+      exit 42
+    fi ;;
+esac
+MOCK
+chmod +x /usr/local/bin/systemctl
+ln -s /bin/true /usr/local/bin/udevadm
 logger() { :; }
 dpkg() { echo "ii  $2"; }
-export -f git sudo python3 systemctl logger dpkg
+export -f git sudo python3 logger dpkg
+if [[ $UPDATER == *'trap on_exit EXIT'* ]]; then
+  unit=/etc/systemd/system/filmkorn-scanner.service
+  echo Type=simple > "$unit"
+  touch /fail-restart
+  if bash /old-update.sh v1.3.0; then exit 1; fi
+  [[ -d /failed-checkout && -e /running && ! -e /fail-restart ]]
+  grep -qx 'Type=simple' "$unit"
+  [[ ! -e /etc/systemd/system/ssh.service.d/filmkorn-pairing.conf ]]
+  [[ ! -e /var/lib/filmkorn/update ]]
+  cmp /original /boot/firmware/cmdline.txt
+  : > /display-stages
+fi
 bash /old-update.sh v1.3.0
 printf 'prepare\ncontroller\nservices\n' | cmp - /display-stages
 cd /
