@@ -83,6 +83,19 @@ verify_services() {
   done
 }
 
+# Run in the unpacked image. The source Pi already has host keys, but a
+# fresh card must create its own before sshd checks its configuration.
+install_firstboot() {
+  local app=home/pi/Filmkorn-Raw-Scanner/raspi
+  local wants=etc/systemd/system/multi-user.target.wants
+  mkdir -p usr/local/sbin "$wants"
+  install -m755 "$app/scanner-helpers/filmkorn-firstboot.sh" usr/local/sbin/filmkorn-firstboot.sh
+  install -m644 "$app/systemd/filmkorn-firstboot.service" etc/systemd/system/filmkorn-firstboot.service
+  ln -sfn ../filmkorn-firstboot.service "$wants/filmkorn-firstboot.service"
+  # First boot enables SSH after it verifies the new host key.
+  rm -f "$wants/ssh.service"
+}
+
 source_identity() {
   local repo=/home/pi/Filmkorn-Raw-Scanner revision changes digest
   revision=$(sudo -u pi git -C "$repo" rev-parse --verify HEAD) || return 1

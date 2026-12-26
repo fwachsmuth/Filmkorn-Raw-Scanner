@@ -30,6 +30,21 @@ class MaintenanceTools(unittest.TestCase):
                               env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
                                    "CALLS": str(self.log), **env})
 
+    def test_image_defers_ssh_until_first_boot_creates_host_keys(self):
+        app = self.root / "home/pi/Filmkorn-Raw-Scanner/raspi"
+        app.parent.mkdir(parents=True)
+        app.symlink_to(ROOT / "raspi", target_is_directory=True)
+        wants = self.root / "etc/systemd/system/multi-user.target.wants"
+        wants.mkdir(parents=True)
+        ssh = wants / "ssh.service"
+        ssh.symlink_to("/usr/lib/systemd/system/ssh.service")
+        capture = ROOT / "host-computer/helper/dev/pishrink/capture.sh"
+        subprocess.run(["bash", "-ec", 'source "$1"; install_firstboot; install_firstboot',
+                        "assemble", str(capture)], cwd=self.root, check=True)
+        self.assertFalse(os.path.lexists(ssh))
+        self.assertTrue((wants / "filmkorn-firstboot.service").is_file())
+        self.assertTrue(os.access(self.root / "usr/local/sbin/filmkorn-firstboot.sh", os.X_OK))
+
     def test_first_boot_retries_ssh_and_keeps_private_key(self):
         first = self.root / "first"
         (self.root / "var/swap").parent.mkdir()
@@ -39,9 +54,6 @@ class MaintenanceTools(unittest.TestCase):
         script = (ROOT / "raspi/scanner-helpers/filmkorn-firstboot.sh").read_text()
         for directory in ("/var/", "/etc/", "/home/"):
             script = script.replace(directory, str(self.root) + directory)
-        discovery = self.root / "home/pi/Filmkorn-Raw-Scanner/raspi/pairing/wired-discovery.sh"
-        discovery.parent.mkdir(parents=True)
-        discovery.touch()
         first.write_text(script)
         self.stub("raspi-config", "exit 1")
         self.stub("ssh-keygen", 'exit 1')
@@ -49,6 +61,7 @@ class MaintenanceTools(unittest.TestCase):
         marker = self.root / "var/lib/filmkorn/firstboot.done"
         self.assertNotEqual(self.invoke(first).returncode, 0)
         self.assertFalse(marker.exists())
+        self.assertNotIn("systemctl enable", self.log.read_text())
         real = shutil.which("ssh-keygen")
         subprocess.run([real, "-q", "-t", "ed25519", "-f", key, "-N", ""], check=True)
         saved = key.read_bytes()
@@ -59,6 +72,10 @@ class MaintenanceTools(unittest.TestCase):
         self.stub("systemctl", "exit 0")
         self.assertEqual(self.invoke(first).returncode, 0)
         self.assertTrue(marker.exists())
+        self.assertIn("systemctl enable --now ssh", self.log.read_text())
+        self.log.write_text("")
+        self.assertEqual(self.invoke(first).returncode, 0)
+        self.assertEqual(self.log.read_text(), "")
         self.assertEqual(key.read_bytes(), saved)
         self.assertTrue(Path(str(key) + ".pub").read_text().startswith("ssh-ed25519 "))
 

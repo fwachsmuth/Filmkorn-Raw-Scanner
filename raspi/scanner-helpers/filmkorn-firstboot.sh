@@ -20,8 +20,6 @@ else
   echo "firstboot: raspi-config not found; skipping expand"
 fi
 
-bash /home/pi/Filmkorn-Raw-Scanner/raspi/pairing/wired-discovery.sh
-
 echo "firstboot: ensuring ssh host keys"
 ssh-keygen -A
 key=/etc/ssh/ssh_host_ed25519_key
@@ -30,6 +28,7 @@ if [[ ! -s "$key.pub" ]] || [[ "$(cut -d' ' -f1,2 "$key.pub")" != "$(cut -d' ' -
   printf '%s\n' "$public" > "$key.pub"
 fi
 ssh-keygen -lf "$key.pub"
+# The SSH service runs wired discovery before it starts listening.
 systemctl enable --now ssh
 systemctl is-active --quiet ssh
 
