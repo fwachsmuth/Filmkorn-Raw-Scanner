@@ -76,7 +76,7 @@ findmnt() {
 mountpoint() { return 1; }
 blkid() { case "$*" in *TYPE*) echo exfat;; *) echo ABC;; esac; }
 runuser() { true; }
-fsck.exfat() { echo "check $*"; return "$code"; }
+fsck.exfat() { echo "check $(cat "$CHECKING") $*"; return "$code"; }
 mount() { echo mount; }
 """
         for code in (4, 8, 1, 0):
@@ -84,7 +84,8 @@ mount() { echo mount; }
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode == 0, code == 0, result.stderr)
             self.assertEqual(result.stdout.strip().splitlines(),
-                             ["check -n /dev/sda2"] + ([] if code else ["mount"]))
+                             ["check sda -n /dev/sda2"] + ([] if code else ["mount"]))
+            self.assertFalse((self.root / "filmkorn-usb.checking").exists())
             self.assertEqual((self.root / "filmkorn-usb.checked").exists(), code == 0)
 
     def test_only_original_volume_can_reconnect_with_pending_frames(self):

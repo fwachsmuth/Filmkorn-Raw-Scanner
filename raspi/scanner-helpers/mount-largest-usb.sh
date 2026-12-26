@@ -7,11 +7,14 @@ LOCK="/run/mount-largest-usb.lock"
 
 CHECKED=/run/filmkorn-usb.checked
 FAILED=/run/filmkorn-usb.failed
+CHECKING=/run/filmkorn-usb.checking
 
 exec 9>"$LOCK"
 flock -x 9
 
 [[ "$DISK" =~ ^sd[a-z][0-9]*$ ]] || exit 2
+# Only the lock holder can be checking a disk. Clear any interrupted check.
+rm -f "$CHECKING"
 if [[ "${2:-}" == remove ]]; then
   if [[ -f "$FAILED" && "$(cat "$FAILED")" == "$DISK" ]]; then
     rm -f "$FAILED"
@@ -88,6 +91,8 @@ if findmnt -rn -S "$PART" >/dev/null; then
   echo "Cannot check a mounted partition" >&2
   exit 1
 fi
+trap 'rm -f "$CHECKING"' EXIT
+echo "$DISK" > "$CHECKING"
 if ! "fsck.$FSTYPE" -n "$PART"; then
   echo "$DISK" > "$FAILED"
   echo "Check $PART on a computer before scanning" >&2

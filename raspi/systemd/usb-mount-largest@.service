@@ -12,7 +12,8 @@ SuccessExitStatus=4
 ExecStart=/usr/local/sbin/mount-largest-usb.sh %I
 # Unmount when the device disappears (unit stops because of BindsTo)
 ExecStop=/usr/local/sbin/mount-largest-usb.sh %I remove
-TimeoutStartSec=5min
+# A read-only check of a large exFAT roll can take several minutes.
+TimeoutStartSec=30min
 TimeoutStopSec=10
 StandardOutput=journal
 StandardError=journal

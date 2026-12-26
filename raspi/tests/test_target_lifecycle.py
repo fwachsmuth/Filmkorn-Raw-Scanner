@@ -12,6 +12,19 @@ from test_capture import scanner as pi
 
 
 class Lifecycle(unittest.TestCase):
+    def test_mount_probe_does_not_queue_behind_hotplug_check(self):
+        with tempfile.TemporaryDirectory() as temp, patch.multiple(
+                pi, USB_CHECKING=Path(temp) / "checking", USB_FAILED=Path(temp) / "failed",
+                sleep_mode=False, _usb_checked=lambda: False, _find_usb_disk_name=lambda: "sda"), \
+                patch.object(pi.subprocess, "run") as run:
+            pi.USB_CHECKING.write_text("sda\n")
+            self.assertFalse(pi._ensure_usb_mount())
+            run.assert_not_called()
+            pi.USB_CHECKING.unlink()
+            run.return_value.returncode = 0
+            self.assertFalse(pi._ensure_usb_mount())
+            self.assertEqual(run.call_args.kwargs["timeout"], 30 * 60)
+
     def test_driver_load_precedes_shutdown_handler_and_power_up(self):
         drivers = {"RPi": MagicMock(), "RPi.GPIO": MagicMock(), "smbus2": MagicMock(), "picamera2": None}
         with tempfile.TemporaryDirectory() as temp, patch.object(pi, "_instance", None), \

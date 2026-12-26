@@ -84,6 +84,8 @@ DISK_SPACE_ABORT_THRESHOLD = 30_000_000  # 30 MB
 FPS_AVG_WINDOW = 0  # 0 = all frames in scan, >0 = rolling window size
 USB_POWER_CHECK_INTERVAL_S = 30.0
 USB3_CHECK_INTERVAL_S = 5.0
+USB_CHECKING = Path("/run/filmkorn-usb.checking")
+USB_FAILED = Path("/run/filmkorn-usb.failed")
 SHUTTER_SPEED_RANGE = 300, 500_000  # 300µs to 0.5s. This defines the range of the exposure potentiometer
 EXPOSURE_VAL_FACTOR = math.log(SHUTTER_SPEED_RANGE[1] / SHUTTER_SPEED_RANGE[0]) / 1024
 EXPOSURE_LOCK_FILE = os.path.join(os.path.dirname(__file__), ".exposure_lock")
@@ -257,6 +259,7 @@ STATUS_SCREENS = {
 # These represent conditions that must be resolved before scanning can proceed.
 SCAN_BLOCKING_SCREENS = {
     *overlays.PAIRING_MIGRATION_SCREENS,
+    "checking-filesystem",
     "checking-host",
     "no-drive-connected",
     "no-host-computer-paired-yet",
@@ -747,17 +750,17 @@ def show_screen(message):
         return
     if update_mode or pairing_mode or menu_mode:
         return
-    if message in ("no-drive-connected", "usb-check-failed") or storage_location != 1:
+    if message in ("no-drive-connected", "checking-filesystem", "usb-check-failed") or storage_location != 1:
         _clear_usb_speed_warning()
     if power_warning_active and not sleep_mode:
         message = "too-much-power"
     elif usb3_warning_active and message in ("insert-film", "ready-to-scan-local"):
         message = "no-usb3-drive"
 
-    if message == "no-drive-connected" and Path("/run/filmkorn-usb.failed").exists():
-        message = "usb-check-failed"
+    if message == "no-drive-connected":
+        message = _usb_wait_screen()
     if state.transfer.draining and message in {"insert-film", "ready-to-scan", "ready-to-scan-local",
-                                               "ready-to-scan-net", "no-drive-connected"}:
+                                               "ready-to-scan-net", "no-drive-connected", "checking-filesystem"}:
         last_status_screen = message
         message = "waiting-for-files-to-sync"
     if current_screen != message:
@@ -2346,7 +2349,8 @@ def _enter_sleep_mode():
     global preview_zoom, raw_preview, shutter_speed
     if (shutting_down or mcu_flash_in_progress or update_in_progress or state.scanning
             or logs_in_progress or state.transfer.busy(RAW_DIRS_PATH)
-            or (state.target_probe and state.target_probe.is_alive())):
+            or (state.target_probe and state.target_probe.is_alive()
+                and not (state.target_probe.target and USB_CHECKING.exists()))):
         logging.info("Sleep deferred until file transfer finishes")
         return
     if not _reset_panel():
@@ -2704,18 +2708,26 @@ def _poll_target(now):
         return TargetOutcome.BUSY
     route = _selected_route()
     probe = state.target_probe
+    if probe and probe.target != route:
+        # A USB check can take minutes. Only the selected probe may activate a target.
+        state.target_probe = probe = None
+    if route and USB_CHECKING.exists():
+        state.retry_target_at = 0
+        return _await_target(route)
     if probe:
         if probe.is_alive():
             return TargetOutcome.WAITING
         state.target_probe = None
-        if probe.target == route and probe.available:
+        if probe.available:
             return switch_lsyncd_config(route)
-        if probe.target == route == 0:
+        if not route:
             state.host_check_failed = True
             _await_target(route)
     if route == storage_location and not state.target_failed:
         if (route and _usb_checked()) or (not route and _is_paired()):
             return TargetOutcome.ACTIVE
+    if route and current_screen == "checking-filesystem" and _usb_checked():
+        return switch_lsyncd_config(route)
     if now < state.retry_target_at and route == state.requested_target and state.target_failed:
         return TargetOutcome.WAITING
     state.retry_target_at = now + 3
@@ -2726,20 +2738,29 @@ def _poll_target(now):
     return TargetOutcome.WAITING
 
 
+def _usb_wait_screen():
+    if USB_CHECKING.exists():
+        return "checking-filesystem"
+    return "usb-check-failed" if USB_FAILED.exists() else "no-drive-connected"
+
+
 def _unpaired_screen():
     pairing = manage.legacy_pairing()
     if not pairing:
         return "no-host-computer-paired-yet"
+    if USB_CHECKING.exists():
+        return "checking-filesystem"
     if state.pairing_drive is True:
         return "pairing-ready"
-    if state.pairing_drive is False or Path("/run/filmkorn-usb.failed").exists():
+    if state.pairing_drive is False or USB_FAILED.exists():
         return "pairing-copy-failed"
     return "pairing-import" if manage.pairing_app_copied(pairing) else "pairing-update"
 
 
 def _refresh_usb_resources(paired, **options):
     def showing_instructions():
-        return (state.requested_target == 0 and current_screen in overlays.PAIRING_MIGRATION_SCREENS
+        return (state.requested_target == 0
+                and (current_screen in overlays.PAIRING_MIGRATION_SCREENS or current_screen == "checking-filesystem")
                 and not _menu_active() and not state.transfer.draining)
 
     pairing = None if paired else manage.legacy_pairing()
@@ -2762,7 +2783,7 @@ def _await_target(route):
     state.target_failed = True
     if route:
         state.host_check_failed = False
-        screen = "no-drive-connected"
+        screen = _usb_wait_screen()
     elif not _is_paired():
         state.host_check_failed = False
         screen = _unpaired_screen()
@@ -3545,13 +3566,15 @@ def _ensure_usb_mount() -> bool:
         logging.info("USB mount: unsupported disk name '%s'", disk)
         return False
     try:
-        if Path("/run/filmkorn-usb.failed").read_text().strip() == disk:
+        if USB_FAILED.read_text().strip() == disk:
             return False
     except FileNotFoundError:
         pass
+    if USB_CHECKING.exists():
+        return False
     logging.info("USB mount: attempting %s", disk)
     result = subprocess.run(
-        ["sudo", "/usr/local/sbin/mount-largest-usb.sh", disk], timeout=300,
+        ["sudo", "/usr/local/sbin/mount-largest-usb.sh", disk], timeout=30 * 60,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

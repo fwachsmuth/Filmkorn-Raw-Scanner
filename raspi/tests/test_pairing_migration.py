@@ -29,6 +29,7 @@ class PairingMigration(unittest.TestCase):
             power_warning_active=False, usb3_warning_active=False, _load_target_setting=lambda: 1,
             _is_paired=lambda: self.paired, _end_transport=Mock(), _roll_conflict=lambda: False,
             _apply_hdmi=self.hdmi, display=Mock(name="display"), sync_usb_resources=self.copy,
+            USB_CHECKING=self.ssh / "checking", USB_FAILED=self.ssh / "failed",
             GPIO=Mock(), _translations={}, last_shutter_value=None, last_resolution_label="4K",
             current_version_label="v1.3.0", idle_since=None))
         pi.display.name = "Scanner"
@@ -52,6 +53,88 @@ class PairingMigration(unittest.TestCase):
         if on_start and self.drive is not None and (force or pi.state.pairing_drive != self.drive):
             on_start()
         return self.drive
+
+    def test_hotplug_checks_before_copy_without_hiding_settings_or_fresh_setup(self):
+        pi.USB_CHECKING.write_text("sda\n")
+        pi.menu_mode = True
+        pi.current_screen = "settings"
+        pi._refresh_usb_resources(False)
+        self.assertEqual(pi.current_screen, "settings")
+        pi.menu_mode = False
+        pi.show_ready_to_scan()
+        self.assertEqual(pi.current_screen, "checking-filesystem")
+        pi.USB_CHECKING.unlink()
+        self.drive = True
+        pi._refresh_usb_resources(False)
+        self.assertEqual(self.events[-2:], ["pairing-copying", "pairing-ready"])
+        pi.USB_CHECKING.write_text("sda\n")
+        with patch.object(pi.manage, "legacy_pairing", return_value=None):
+            self.boot()
+            self.assertEqual(pi.current_screen, "no-host-computer-paired-yet")
+
+    def test_startup_with_check_in_progress_waits_for_verified_usb(self):
+        pi.USB_CHECKING.write_text("sda\n")
+        with patch.object(pi, "_load_target_setting", return_value=0), patch.object(pi, "_TargetProbe") as probe, \
+                patch.object(pi, "_usb_checked", return_value=False) as checked, \
+                patch.object(pi, "_atomic_symlink"), patch.object(pi.subprocess, "run") as run:
+            self.boot()
+            pi.show_ready_to_scan()
+            pi.showInsertFilm()
+            pi.showReadyToScan()
+            pi._poll_target(414)
+            self.assertEqual(self.events, ["pairing-update", "checking-filesystem"])
+            self.assertFalse(pi.ready_to_scan)
+            self.assertIsNone(pi.idle_since)
+            self.assertIsNone(pi.storage_location)
+            probe.assert_not_called()
+            run.assert_not_called()
+            pi.USB_CHECKING.unlink()
+            checked.return_value = True
+            self.assertIs(pi._poll_target(415), pi.TargetOutcome.ACTIVE)
+            self.assertEqual(self.events[-1], "ready-to-scan-local")
+
+    def test_switch_to_mac_during_long_usb_probe(self):
+        self.paired = True
+        usb, host = Mock(target=1), Mock(target=0, available=True)
+        usb.is_alive.return_value = True
+        host.is_alive.return_value = False
+        with patch.object(pi, "_load_target_setting", return_value=2), \
+                patch.object(pi, "_TargetProbe", side_effect=[usb, host]), \
+                patch.object(pi, "_atomic_symlink"), patch.object(pi.subprocess, "run"), \
+                patch.object(pi.threading, "Thread"):
+            pi.GPIO.input.return_value = 1
+            pi._poll_target(5)
+            self.assertEqual(pi.current_screen, "no-drive-connected")
+            pi.USB_CHECKING.write_text("sda\n")
+            pi._poll_target(6)
+            self.assertEqual(pi.current_screen, "checking-filesystem")
+            pi.GPIO.input.return_value = 0
+            pi._poll_target(7)
+            self.assertEqual(pi.current_screen, "checking-host")
+            self.assertIs(pi._poll_target(8), pi.TargetOutcome.ACTIVE)
+            pi._refresh_usb_resources(True)
+            self.assertEqual(pi.current_screen, "ready-to-scan-net")
+            self.assertEqual(pi.storage_location, 0)
+
+    def test_manual_sleep_and_failed_usb_check_after_wake(self):
+        pi.USB_CHECKING.write_text("sda\n")
+        with patch.object(pi, "_load_target_setting", return_value=0), patch.object(pi, "_TargetProbe"), \
+                patch.object(pi, "_usb_checked", return_value=False), patch.object(pi, "sleep"), \
+                patch.object(pi.subprocess, "run", return_value=Mock(returncode=0)):
+            pi.state.target_probe = Mock(target=1)
+            pi.state.target_probe.is_alive.return_value = True
+            pi._poll_target(2)
+            pi._enter_sleep_mode()
+            self.assertTrue(pi.sleep_mode)
+            self.assertIs(pi._poll_target(3), pi.TargetOutcome.BUSY)
+            pi._exit_sleep_mode()
+            pi._poll_target(4)
+            self.assertEqual(pi.current_screen, "checking-filesystem")
+            pi.USB_FAILED.write_text("sda\n")
+            pi.USB_CHECKING.unlink()
+            pi._poll_target(5)
+            self.assertEqual(pi.current_screen, "usb-check-failed")
+            self.assertIsNone(pi.storage_location)
 
     def test_copy_failure_retry_sleep_and_restart(self):
         self.assertEqual(pi.current_screen, "pairing-update")
