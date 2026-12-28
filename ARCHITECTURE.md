@@ -261,3 +261,5 @@ The camera runs continuously with four buffers. A frame delivered after the moto
 The scanner discards five camera frames on the first shot of a scan. For subsequent shots it skips one frame at 4K and none at 2K before checking the exposure start time.
 
 On 64-bit Raspberry Pi systems, the scanner builds a small NEON routine at startup and checks its packed bytes against PiDNG. If the compiler is missing or the check fails, PiDNG keeps its own packer. Both paths finish writing the DNG to the RAM disk before the controller can advance again.
+
+The scanner sets `UniqueCameraModel` to `RaspberryPi imx477` and gives each capture a fresh 16-byte `RawDataUniqueID` before PiDNG calculates the header size. It applies the Technical RGB v1 profile directly to PiDNG’s output buffer. DNG Tool 0.1.3 recognizes this layout and the earlier layout with a sensor timestamp and no camera model tag.

@@ -130,6 +130,29 @@ for name,data in [('2K',two),('4K',four)]:
     run('restore',src)
     print(name,'passed',flush=True)
 
+# Scanner 1.4 writes a camera model and a full 16-byte raw ID. Earlier
+# scanners used a timestamp, which can be shorter than 16 bytes.
+model = "RaspberryPi imx477"
+recent, positions = fixture(model=model)
+recent = bytearray(recent)
+for tag, payload in writer.EDITS.items():
+    pos = positions[tag]
+    recent[pos:pos+len(payload)] = payload
+fresh = roll('New scanner', recent)
+assert 'ready=1' in run('check',fresh)
+run('correct',fresh,expected=1)
+assert (fresh/dng).read_bytes() == recent
+legacy = roll('Short ID',fixture(uid=b'12345678901')[0])
+assert 'eligible=1' in run('check',legacy)
+run('correct',legacy)
+assert 'ready=1' in run('check',legacy)
+run('restore',legacy)
+assert (legacy/dng).read_bytes() == fixture(uid=b'12345678901')[0]
+for label,frame in [('Wrong model',fixture(model='RaspberryPi imx478')[0]),
+                    ('Short new ID',fixture(model=model,uid=b'12345678901')[0])]:
+    assert 'unsupported=1' in run('check',roll(label,frame),expected=1)
+print('Camera model and legacy and current frame IDs passed',flush=True)
+
 # Compare real header layouts only on new disposable copies of the permitted samples.
 samples=Path('build/legacy-wb-1215/verify-originals')
 if samples.is_dir() and not exfat:

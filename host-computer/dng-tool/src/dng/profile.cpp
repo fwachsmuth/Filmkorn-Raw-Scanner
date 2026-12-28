@@ -23,13 +23,14 @@ Bytes ascii(std::string s) {
     b.push_back(0);
     return b;
 }
+const auto cameraModel = ascii("RaspberryPi imx477");
 const std::map<unsigned, std::pair<unsigned, unsigned>> layout{
     {254, {4, 1}},    {256, {4, 1}},    {257, {4, 1}},   {258, {3, 1}},    {259, {3, 1}},   {262, {3, 1}},
     {271, {2, 12}},   {272, {2, 7}},    {273, {4, 1}},   {274, {3, 1}},    {277, {3, 1}},   {279, {4, 1}},
     {305, {2, 6}},    {339, {3, 1}},    {33421, {3, 2}}, {33422, {1, 4}},  {33434, {5, 1}}, {34855, {3, 1}},
     {50706, {1, 4}},  {50707, {1, 4}},  {50713, {3, 2}}, {50714, {3, 4}},  {50717, {3, 1}}, {50721, {10, 9}},
     {50723, {10, 9}}, {50724, {10, 9}}, {50728, {5, 3}}, {50730, {10, 1}}, {50778, {3, 1}}, {50781, {1, 0}},
-    {50936, {2, 26}}, {50941, {4, 1}}};
+    {50936, {2, 26}}, {50941, {4, 1}}, {50708, {2, unsigned(cameraModel.size())}}};
 const auto expected = [] {
     Bytes identity;
     for (int i = 0; i < 9; ++i) {
@@ -81,6 +82,7 @@ Profile inspect(const Bytes &h, uint64_t size) {
         throw Damaged("Incomplete tag directory");
     require(!get(h, end - 4), "Multiple image directories");
     std::map<unsigned, uint32_t> at;
+    uint32_t idLength = 0;
     std::vector<std::pair<size_t, size_t>> spans{{0, 8}, {dir, end}};
     for (size_t i = 0; i < count; ++i) {
         size_t e = dir + 2 + i * 12;
@@ -93,6 +95,8 @@ Profile inspect(const Bytes &h, uint64_t size) {
             throw std::runtime_error("Unsupported tag " + std::to_string(t));
         auto [kind, num] = layout.at(t);
         require(k == kind && (num ? n == num : n > 0 && n <= 16), "Unexpected tag encoding");
+        if (t == 50781)
+            idLength = n;
         size_t len = n * (k <= 2 ? 1 : k == 3 ? 2 : k == 4 ? 4 : 8);
         size_t p = len > 4 ? get(h, e + 8) : e + 8;
         if (p > h.size() || len > h.size() - p)
@@ -101,7 +105,9 @@ Profile inspect(const Bytes &h, uint64_t size) {
             spans.emplace_back(p, p + len);
         at[t] = uint32_t(p);
     }
-    require(at.size() == layout.size(), "Incomplete Filmkorn tag set");
+    // Older PiDNG files omit UniqueCameraModel and store a variable-length timestamp as the ID.
+    bool hasModel = at.count(50708) != 0;
+    require(at.size() == layout.size() - (hasModel ? 0 : 1), "Incomplete Filmkorn tag set");
     auto val = [&](unsigned t) { return get(h, at.at(t)); };
     uint32_t w = val(256), height = val(257), strip = val(273), length = val(279);
     require((w == 4056 && height == 3040) || (w == 2028 && height == 1520), "Unsupported scan dimensions");
@@ -117,6 +123,8 @@ Profile inspect(const Bytes &h, uint64_t size) {
     auto matches = [&](unsigned t, const Bytes &b) {
         return std::equal(b.begin(), b.end(), h.begin() + at.at(t));
     };
+    if (hasModel)
+        require(matches(50708, cameraModel) && idLength == 16, "Unexpected camera model or raw image ID");
     for (auto &[t, b] : expected)
         if (!matches(t, b))
             throw std::runtime_error("Unsupported value for tag " + std::to_string(t));

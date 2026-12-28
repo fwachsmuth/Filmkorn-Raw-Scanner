@@ -11,7 +11,7 @@ import unittest
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "filmkorn_dng_normalize.py"
 
 
-def fixture():
+def fixture(*, model=None, uid=bytes(range(16))):
     # Build a synthetic single-strip frame with deliberately nonstandard offsets.
     # No camera footage, acquisition IDs or filesystem paths are required.
     fields = {}
@@ -38,13 +38,15 @@ def fixture():
     put(33434, 5, 1, 48)
     put(50706, 1, 1, 4, 0, 0)
     put(50707, 1, 1, 0, 0, 0)
+    if model is not None:
+        put(50708, 2, model)
     put(50713, 3, 2, 2)
     put(50714, 3, 256, 256, 256, 256)
     for tag in [50721, 50723, 50724]:
         put(tag, 10, *(v for i in range(9) for v in (int(i % 4 == 0), 1)))
     put(50728, 5, 2, 3, 1, 1, 3, 5)
     put(50730, 10, 1, 1)
-    put(50781, 1, *range(16))
+    put(50781, 1, *uid)
 
     header = bytearray(4096)
     header[:10] = struct.pack("<2sHIH", b"II", 42, 8, len(fields))

@@ -1,9 +1,9 @@
 """Validate the camera stream and publish complete Technical RGB frames."""
 
-import io
 import os
 import sys
 import tempfile
+import uuid
 
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.append(os.path.join(repo_root, "host-computer", "dng-tool", "tools"))
@@ -24,20 +24,32 @@ def check_raw_config(config, expected):
         raise ValueError(f"Expected {expected} unpacked GRBG12, got sensor={sensor}, raw={raw}")
 
 
+def _pack(request):
+    from pidng.camdefs import Picamera2Camera
+    from pidng.core import PICAM2DNG
+    from pidng.dng import Tag
+
+    # Set both tags before PiDNG computes strip offsets. Keep its bytearray
+    # so applying the color profile doesn't copy the entire frame.
+    camera = Picamera2Camera(request.config["raw"].copy(), request.get_metadata(),
+                             request.picam2.camera_properties["Model"])
+    camera.tags.set(Tag.UniqueCameraModel, dng.CAMERA_MODEL)
+    camera.tags.set(Tag.RawDataUniqueID, uuid.uuid4().bytes)
+    writer = PICAM2DNG(camera)
+    writer.options(compress=False)
+    return writer.convert(request.make_array("raw"))
+
+
 def encode(request, expected):
     check_raw_config(request.config, expected)
-    # Finish the header before lsyncd sees the file. Keep PiDNG's packed strip.
-    with io.BytesIO() as frame:
-        request.save_dng(frame, name="raw")
-        size = frame.seek(0, os.SEEK_END)
-        frame.seek(0)
-        shape, _, offsets = dng.inspect(frame.read(4096), size)
-        if shape != expected:
-            raise ValueError(f"Expected {expected} DNG, got {shape}")
-        for tag, payload in dng.EDITS.items():
-            frame.seek(offsets[tag])
-            frame.write(payload)
-        return frame.getvalue()
+    frame = _pack(request)
+    shape, _, offsets = dng.inspect(frame[:4096], len(frame), capture=True)
+    if shape != expected:
+        raise ValueError(f"Expected {expected} DNG, got {shape}")
+    for tag, payload in dng.EDITS.items():
+        pos = offsets[tag]
+        frame[pos:pos + len(payload)] = payload
+    return frame
 
 
 def write(path, data):

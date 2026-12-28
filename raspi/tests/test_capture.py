@@ -39,6 +39,52 @@ disk_space = scanner.check_available_disk_space
 real_screen = scanner.show_screen
 
 
+class DngWriter(unittest.TestCase):
+    def test_packs_raw_with_model_and_distinct_binary_ids(self):
+        request = MagicMock()
+        request.config = Capture.config()
+        request.picam2.camera_properties = {"Model": "imx477"}
+        request.get_metadata.return_value = {"SensorTimestamp": 12345678901}
+        request.make_array.return_value = object()
+        ids = set()
+
+        def pack(raw):
+            self.assertIs(raw, request.make_array.return_value)
+            self.assertEqual(tags[50708], "RaspberryPi imx477")
+            self.assertIsInstance(tags[50781], bytes)
+            self.assertEqual(len(tags[50781]), 16)
+            ids.add(tags[50781])
+            return bytearray(fixture(model=tags[50708], uid=tags[50781])[0])
+
+        tags = {}
+        camera = MagicMock()
+        camera.return_value.tags.set.side_effect = tags.__setitem__
+        writer = MagicMock()
+        writer.return_value.convert.side_effect = pack
+        modules = {
+            "pidng.camdefs": SimpleNamespace(Picamera2Camera=camera),
+            "pidng.core": SimpleNamespace(PICAM2DNG=writer),
+            "pidng.dng": SimpleNamespace(Tag=SimpleNamespace(UniqueCameraModel=50708, RawDataUniqueID=50781)),
+        }
+        with patch.dict(sys.modules, modules):
+            for _ in range(2):
+                tags.clear()
+                scanner.scan_dng.encode(request, scanner.HALF_RESOLUTION)
+                camera.assert_called_with(request.config["raw"], request.get_metadata.return_value, "imx477")
+                self.assertIsNot(camera.call_args.args[0], request.config["raw"])
+                request.make_array.assert_called_with("raw")
+                writer.return_value.options.assert_called_with(compress=False)
+        self.assertEqual(len(ids), 2)
+
+    def test_bad_capture_tags_never_reach_the_queue(self):
+        request = MagicMock(config=Capture.config())
+        for frame in (fixture(), fixture(model="RaspberryPi imx478"),
+                      fixture(model="RaspberryPi imx477", uid=b"12345678901")):
+            with patch.object(scanner.scan_dng, "_pack", return_value=bytearray(frame[0])), \
+                    self.assertRaises(ValueError):
+                scanner.scan_dng.encode(request, scanner.HALF_RESOLUTION)
+
+
 class Capture(unittest.TestCase):
     @staticmethod
     def config(size=scanner.HALF_RESOLUTION):
@@ -56,6 +102,9 @@ class Capture(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "00000000.dng"
+        pack = patch.object(scanner.scan_dng, "_pack", lambda request: bytearray(request.pack_dng()))
+        pack.start()
+        self.addCleanup(pack.stop)
         self.camera = MagicMock()
         self.camera.camera_properties = {"ScalerCropMaximum": (0, 0, 4056, 3040)}
         self.camera.sensor_modes = [{"size": size, "bit_depth": 12, "unpacked": "SBGGR12"}
@@ -125,7 +174,7 @@ class Capture(unittest.TestCase):
         request.get_metadata.return_value = {
             "SensorTimestamp": self.now,
             "ExposureTime": exposure or self.controls["ExposureTime"], "AnalogueGain": gain}
-        request.save_dng.side_effect = lambda out, name: out.write(data if data is not None else fixture()[0])
+        request.pack_dng.side_effect = lambda: data if data is not None else fixture(model="RaspberryPi imx477")[0]
         raw = np.full((1520, 2028), level, dtype="<u2")
         if sample is not None:
             raw[759, 1015] = sample
@@ -145,7 +194,7 @@ class Capture(unittest.TestCase):
         self.now += 1_000_000_000
 
     def confirm_gate(self, **kwargs):
-        self.gate_frame().save_dng.assert_not_called()
+        self.gate_frame().pack_dng.assert_not_called()
         self.send(scanner.Command.IDLE)
         return self.gate_frame(**kwargs)
 
@@ -593,27 +642,27 @@ class Capture(unittest.TestCase):
         self.send(cmd.SET_INITVALUES, 400)
         self.send(cmd.LAMP_ON)
         self.send(cmd.IDLE)
-        self.gate_frame().save_dng.assert_not_called()  # Lamp warming up.
+        self.gate_frame().pack_dng.assert_not_called()  # Lamp warming up.
         self.arm_gate()
         manual = scanner.shutter_speed
         self.assertEqual(self.controls["ExposureTime"], 10_000)
         for bad in (dict(gain=2), dict(exposure=manual)):
-            self.gate_frame(**bad).save_dng.assert_not_called()
+            self.gate_frame(**bad).pack_dng.assert_not_called()
             self.assertIsNone(scanner.state.flat_capture.next_shutter)
-        self.gate_frame(edge=4095).save_dng.assert_not_called()
+        self.gate_frame(edge=4095).pack_dng.assert_not_called()
         self.send(cmd.IDLE)
         self.assertEqual(self.controls["ExposureTime"], 5_000)
-        self.gate_frame(level=2060).save_dng.assert_not_called()
+        self.gate_frame(level=2060).pack_dng.assert_not_called()
         self.send(cmd.IDLE)
         self.assertEqual(self.controls["ExposureTime"], 9_400)
         self.assertEqual(scanner.shutter_speed, manual)
-        self.confirm_gate().save_dng.assert_called_once()
+        self.confirm_gate().pack_dng.assert_called_once()
         self.send(cmd.IDLE)
         self.assertEqual(self.controls["ExposureTime"], manual)
         self.assertFalse(self.path.exists())
         flat = scanner.state.flat_dng
         self.assertIn(b"Filmkorn Technical RGB v1", flat[:4096])
-        self.gate_frame().save_dng.assert_not_called()
+        self.gate_frame().pack_dng.assert_not_called()
         self.send(cmd.SHOW_READY_TO_SCAN)
         self.send(cmd.Z3_1)
         self.send(cmd.Z1_1)
@@ -629,9 +678,9 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), flat)
         self.assertIsNone(scanner.state.flat_dng)
         self.camera.capture_request.assert_not_called()
-        film = fixture()[0][:-1] + b"\x00"
+        film = fixture(model="RaspberryPi imx477")[0][:-1] + b"\x00"
         request = self.camera.capture_request.return_value
-        request.save_dng.side_effect = lambda out, name: out.write(film)
+        request.pack_dng.return_value = film
         self.settled_camera(request)
         scanner.display.snapshot({})
         for number in (1, 2):
@@ -725,7 +774,7 @@ class Capture(unittest.TestCase):
         req.get_metadata.side_effect = lambda: self._bad_gain_frame()
         with self.assertLogs(level="ERROR"), patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
             self.send(scanner.Command.SHOOT_RAW, 1)
-        req.save_dng.assert_not_called()
+        req.pack_dng.assert_not_called()
         self.assertEqual(req.release.call_count, 12)
         self.assertFalse(scanner.state.scanning)
         self.assertEqual(scanner.state.roll.next_frame, 0)
@@ -760,7 +809,7 @@ class Capture(unittest.TestCase):
         with self.assertLogs(level="ERROR"), patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
             self.send(scanner.Command.SHOOT_RAW, 1)
         self.assertEqual(req.release.call_count, 13)
-        req.save_dng.assert_not_called()
+        req.pack_dng.assert_not_called()
         self.assertFalse(state.scanning)
         scanner._end_transport.assert_any_call(scanner.Command.ABORT_SCAN, self.token)
         scanner.arduino.write_i2c_block_data.assert_not_called()
@@ -966,7 +1015,7 @@ class Capture(unittest.TestCase):
         self.send(cmd.START_SCAN, 3)
         request = self.camera.capture_request.return_value
         self.settled_camera(request)
-        request.save_dng.side_effect = lambda out, name: out.write(fixture()[0])
+        request.pack_dng.return_value = fixture(model="RaspberryPi imx477")[0]
         with patch.object(scanner.display, "capture",
                           side_effect=lambda r: (queue / scanner.scan_transfer.CONFLICT).touch()):
             self.send(cmd.SHOOT_RAW, 3)
@@ -1018,7 +1067,7 @@ class Capture(unittest.TestCase):
             worker.call_args.kwargs["target"](*worker.call_args.kwargs["args"])
         self.assertLessEqual(job.get_result.call_args_list[0].kwargs["timeout"], 4.5)
         late.release.assert_called_once()
-        late.save_dng.assert_not_called()
+        late.pack_dng.assert_not_called()
         scanner._end_transport.assert_called_once_with(scanner.Command.ABORT_SCAN, self.token)
         self.assertFalse(scanner.state.scanning)
 
@@ -1571,7 +1620,7 @@ class Capture(unittest.TestCase):
         self.send(cmd.IDLE)
 
         def finish_during_status(**kwargs):
-            self.gate_frame().save_dng.assert_called_once()
+            self.gate_frame().pack_dng.assert_called_once()
             return self.controller_status(**kwargs)
 
         with patch.object(scanner, "_read_transport_status", finish_during_status):
@@ -1618,7 +1667,7 @@ class Capture(unittest.TestCase):
         self.send(cmd.IDLE)
         trial = scanner.state.flat_capture
         self.assertEqual(trial.preview.shutter, 5000)
-        self.gate_frame(exposure=10000).save_dng.assert_not_called()
+        self.gate_frame(exposure=10000).pack_dng.assert_not_called()
         h, w = first.shape[:2]
         np.testing.assert_array_equal(self.gate_display[-h-3:-3, -w-8:-8, :3], first)
         self.assertIsNone(trial.next_shutter)
@@ -1661,11 +1710,11 @@ class Capture(unittest.TestCase):
         saved = Path(scanner.EXPOSURE_LOCK_FILE).read_bytes()
         self.send(cmd.SHOW_INSERT_FILM)
         self.arm_gate()
-        self.confirm_gate(sample=4095).save_dng.assert_not_called()
+        self.confirm_gate(sample=4095).pack_dng.assert_not_called()
         self.send(cmd.IDLE, 502, 1)
         self.assertEqual(self.controls["ExposureTime"], 5_000)
         self.assertEqual(scanner.shutter_speed, locked)
-        self.confirm_gate().save_dng.assert_called_once()
+        self.confirm_gate().pack_dng.assert_called_once()
         self.send(cmd.IDLE, 502, 1)
         self.assertIsNotNone(scanner.state.flat_dng)
         self.assertEqual(self.controls["ExposureTime"], locked)
@@ -1678,12 +1727,12 @@ class Capture(unittest.TestCase):
         self.send(cmd.SET_INITVALUES, 400)
         self.send(cmd.LAMP_ON)
         self.arm_gate()
-        self.gate_frame(level=256 + 1903, exposure=9994).save_dng.assert_not_called()
+        self.gate_frame(level=256 + 1903, exposure=9994).pack_dng.assert_not_called()
         self.send(cmd.IDLE)
         self.assertEqual(self.controls["ExposureTime"], 18935)
-        self.gate_frame(exposure=18928).save_dng.assert_not_called()
+        self.gate_frame(exposure=18928).pack_dng.assert_not_called()
         self.send(cmd.IDLE)
-        self.gate_frame(exposure=18928).save_dng.assert_called_once()
+        self.gate_frame(exposure=18928).pack_dng.assert_called_once()
         self.send(cmd.IDLE)
         self.assertIsNotNone(scanner.state.flat_dng)
         self.assertEqual(self.controls["ExposureTime"], scanner.shutter_speed)
@@ -1698,7 +1747,7 @@ class Capture(unittest.TestCase):
                 scanner.state.flat_capture.meter.deadline = 0
             else:
                 with self.assertLogs(level="ERROR"):
-                    self.confirm_gate(sample=256).save_dng.assert_not_called()
+                    self.confirm_gate(sample=256).pack_dng.assert_not_called()
             self.send(cmd.IDLE)
             self.send(cmd.IDLE)
             self.assertIsNone(scanner.state.flat_dng)
@@ -1716,7 +1765,7 @@ class Capture(unittest.TestCase):
         self.assertIsNotNone(scanner.raw_preview)
         self.send(cmd.IDLE)
         self.assertIsNone(scanner.state.flat_dng)
-        self.gate_frame().save_dng.assert_not_called()
+        self.gate_frame().pack_dng.assert_not_called()
 
     def test_flat_lifetime(self):
         cmd = scanner.Command
@@ -2333,10 +2382,10 @@ class Capture(unittest.TestCase):
                 request.config[stream][key] = value
                 with self.assertRaises(ValueError):
                     scanner.save_scan_dng(request, self.path)
-        request.save_dng.assert_not_called()
+        request.pack_dng.assert_not_called()
         scanner.current_resolution_switch = 0
         request.config = self.config(scanner.FULL_RESOLUTION)
-        request.save_dng.side_effect = lambda out, name: out.write(fixture()[0])
+        request.pack_dng.return_value = fixture(model="RaspberryPi imx477")[0]
         with self.assertRaisesRegex(ValueError, "DNG"):
             scanner.save_scan_dng(request, self.path)
         self.assertFalse(self.path.exists())
@@ -2442,8 +2491,8 @@ class Capture(unittest.TestCase):
         raw = np.tile(np.array([[2176, 1216], [736, 2176]], dtype="<u2"), (760, 1014))
         raw.flags.writeable = False
         main = np.zeros((480, 640, 4), dtype="u1")
-        original, _ = fixture()
-        request.save_dng.side_effect = lambda out, name: out.write(original)
+        original, _ = fixture(model="RaspberryPi imx477")
+        request.pack_dng.return_value = original
 
         results = []
         with patch.object(scanner, "MappedArray", mapped_arrays(raw, main), create=True):
@@ -2773,10 +2822,10 @@ class Capture(unittest.TestCase):
             scanner._end_transport.assert_called_once_with(scanner.Command.ACK_STOP, self.token)
 
     def test_dng(self):
-        original, offsets = fixture()
+        original, offsets = fixture(model="RaspberryPi imx477")
         request = MagicMock()
         request.config = self.config()
-        request.save_dng.side_effect = lambda out, name: out.write(original)
+        request.pack_dng.return_value = original
         scanner.save_scan_dng(request, self.path)
         expected = bytearray(original)
         matrix = (3240970, -1537383, -498611, -969244, 1875968, 41555, 55630, -203977, 1056972)
@@ -2794,7 +2843,7 @@ class Capture(unittest.TestCase):
         scanner.state.roll.sequence = 1
         request = self.camera.capture_request.return_value
         self.settled_camera(request)
-        request.save_dng.side_effect = lambda out, name: out.write(b"broken")
+        request.pack_dng.return_value = b"broken"
         with self.assertLogs(level="ERROR"), patch.object(scanner, "RAW_DIRS_PATH", str(self.path.parent)):
             self.send(scanner.Command.SHOOT_RAW, 1)
         self.assertFalse(self.path.exists())

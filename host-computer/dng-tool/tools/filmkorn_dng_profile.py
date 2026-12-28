@@ -3,6 +3,7 @@
 import struct
 
 PROFILE = "Filmkorn Technical RGB v1"
+CAMERA_MODEL = "RaspberryPi imx477"
 MATRIX = (3240970, -1537383, -498611, -969244, 1875968, 41555, 55630, -203977, 1056972)
 EDITS = {
     50721: b"".join(struct.pack("<ii", n, 1000000) for n in MATRIX),
@@ -32,7 +33,7 @@ EXPECTED = {
 }
 
 
-def inspect(header, size):
+def inspect(header, size, *, capture=False):
     if header[:4] != b"II\x2a\0" or len(header) < 10:
         raise ValueError("expected little-endian classic TIFF")
     ifd, = struct.unpack_from("<I", header, 4)
@@ -42,6 +43,9 @@ def inspect(header, size):
     end = ifd + 2 + count*12 + 4
     if end > len(header) or header[end-4:end] != bytes(4):
         raise ValueError("unsupported or incomplete IFD chain")
+    layout = LAYOUT
+    if capture:
+        layout = {**LAYOUT, 50708: (2, len(CAMERA_MODEL) + 1), 50781: (1, 16)}
     fields, locations = {}, {}
     spans = [(0, 8), (ifd, end)]
     for i in range(count):
@@ -51,9 +55,9 @@ def inspect(header, size):
             raise ValueError("embedded XMP requires separate review")
         if tag in fields:
             raise ValueError(f"duplicate TIFF tag {tag}")
-        if tag not in LAYOUT:
+        if tag not in layout:
             raise ValueError(f"unsupported TIFF tag {tag} (0x{tag:04x})")
-        expected_kind, expected_n = LAYOUT[tag]
+        expected_kind, expected_n = layout[tag]
         count_ok = n == expected_n if expected_n is not None else 1 <= n <= 16
         if kind != expected_kind or not count_ok:
             raise ValueError(f"unsupported encoding for tag {tag}")
@@ -65,8 +69,10 @@ def inspect(header, size):
             spans.append((pos, pos+length))
         fields[tag] = header[pos:pos+length]
         locations[tag] = pos
-    if fields.keys() != LAYOUT.keys():
-        raise ValueError(f"missing TIFF tags {sorted(LAYOUT.keys()-fields.keys())}")
+    if fields.keys() != layout.keys():
+        raise ValueError(f"missing TIFF tags {sorted(layout.keys()-fields.keys())}")
+    if capture and fields[50708] != CAMERA_MODEL.encode("ascii") + b"\0":
+        raise ValueError("unexpected UniqueCameraModel")
     for tag, value in EXPECTED.items():
         if fields[tag] != value:
             raise ValueError(f"unsupported value for tag {tag}")
