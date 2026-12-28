@@ -25,6 +25,7 @@ def check_raw_config(config, expected):
 
 
 def _pack(request):
+    from picamera2 import MappedArray
     from pidng.camdefs import Picamera2Camera
     from pidng.core import PICAM2DNG
     from pidng.dng import Tag
@@ -37,7 +38,9 @@ def _pack(request):
     camera.tags.set(Tag.RawDataUniqueID, uuid.uuid4().bytes)
     writer = PICAM2DNG(camera)
     writer.options(compress=False)
-    return writer.convert(request.make_array("raw"))
+    # PiDNG finishes packing before the camera reuses the buffer.
+    with MappedArray(request, "raw", write=False) as raw:
+        return writer.convert(raw.array)
 
 
 def encode(request, expected):

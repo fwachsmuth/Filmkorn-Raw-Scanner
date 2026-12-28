@@ -45,11 +45,12 @@ class DngWriter(unittest.TestCase):
         request.config = Capture.config()
         request.picam2.camera_properties = {"Model": "imx477"}
         request.get_metadata.return_value = {"SensorTimestamp": 12345678901}
-        request.make_array.return_value = object()
+        pixels = object()
+        mapped = MagicMock(side_effect=lambda *a, **kw: nullcontext(SimpleNamespace(array=pixels)))
         ids = set()
 
         def pack(raw):
-            self.assertIs(raw, request.make_array.return_value)
+            self.assertIs(raw, pixels)
             self.assertEqual(tags[50708], "RaspberryPi imx477")
             self.assertIsInstance(tags[50781], bytes)
             self.assertEqual(len(tags[50781]), 16)
@@ -62,6 +63,7 @@ class DngWriter(unittest.TestCase):
         writer = MagicMock()
         writer.return_value.convert.side_effect = pack
         modules = {
+            "picamera2": SimpleNamespace(MappedArray=mapped),
             "pidng.camdefs": SimpleNamespace(Picamera2Camera=camera),
             "pidng.core": SimpleNamespace(PICAM2DNG=writer),
             "pidng.dng": SimpleNamespace(Tag=SimpleNamespace(UniqueCameraModel=50708, RawDataUniqueID=50781)),
@@ -72,7 +74,7 @@ class DngWriter(unittest.TestCase):
                 scanner.scan_dng.encode(request, scanner.HALF_RESOLUTION)
                 camera.assert_called_with(request.config["raw"], request.get_metadata.return_value, "imx477")
                 self.assertIsNot(camera.call_args.args[0], request.config["raw"])
-                request.make_array.assert_called_with("raw")
+                mapped.assert_called_with(request, "raw", write=False)
                 writer.return_value.options.assert_called_with(compress=False)
         self.assertEqual(len(ids), 2)
 
