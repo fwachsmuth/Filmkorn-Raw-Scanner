@@ -68,6 +68,8 @@
   "screen.pairing-import.description": "Sul Mac, apri Filmkorn Tools → macOS → Pair Filmkorn-Scanner (Mac). Scegli [I] per importare l’abbinamento da una versione precedente alla 1.3.",
   "screen.pairing-copy-failed.title": "Impossibile copiare Filmkorn Tools",
   "screen.pairing-copy-failed.description": "Metti lo scanner in standby, poi prova un’altra unità USB in formato exFAT con spazio libero sufficiente.",
+  "usb.limit": "Corrente USB limitata a 600 mA",
+  "usb.limit-hint": "Collega direttamente l’alimentatore da 27 W. Chiudi con l’anteprima.",
   "screen.too-much-power.title": "Alimentazione insuff.",
   "screen.too-much-power.description": "Il disco USB usa troppa\nenergia. Usa un hub USB3\nattivo o pi\u00f9 alimentazione.",
   "screen.no-usb3-drive.title": "Non \u00e8 USB3",

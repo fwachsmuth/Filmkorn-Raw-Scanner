@@ -68,6 +68,8 @@
   "screen.pairing-import.description": "On your Mac, open Filmkorn Tools → macOS → Pair Filmkorn-Scanner (Mac). Choose [I] Import a pairing from before 1.3.",
   "screen.pairing-copy-failed.title": "Couldn’t copy Filmkorn Tools",
   "screen.pairing-copy-failed.description": "Put the scanner to sleep, then try another exFAT USB drive with enough free space.",
+  "usb.limit": "USB power limited to 600 mA",
+  "usb.limit-hint": "Connect the 27 W supply directly. Open preview to dismiss.",
   "screen.too-much-power.title": "Insufficient power",
   "screen.too-much-power.description": "Your USB Drive consumes too much\npower. Use an active USB3 Hub or a\nbigger Raspi Power Supply.",
   "screen.no-usb3-drive.title": "Slow USB drive",

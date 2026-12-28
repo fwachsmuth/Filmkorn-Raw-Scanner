@@ -5,6 +5,8 @@ import sys
 import tempfile
 import uuid
 
+import numpy as np
+
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.append(os.path.join(repo_root, "host-computer", "dng-tool", "tools"))
 import filmkorn_dng_profile as dng
@@ -18,10 +20,10 @@ def check_raw_config(config, expected):
     stride = raw.get("stride", 0)
     # After the scanner transform, the Technical RGB profile expects GRBG.
     if (sensor.get("output_size") != expected or sensor.get("bit_depth") != SENSOR_BIT_DEPTH
-            or raw.get("size") != expected or raw.get("format") != "SGRBG12"
+            or raw.get("size") != expected or raw.get("format") not in ("SGRBG12", "SGRBG16")
             or stride < 2 * expected[0] or stride % 4
             or raw.get("framesize", stride * expected[1]) < stride * expected[1]):
-        raise ValueError(f"Expected {expected} unpacked GRBG12, got sensor={sensor}, raw={raw}")
+        raise ValueError(f"Expected {expected} unpacked 12-bit GRBG, got sensor={sensor}, raw={raw}")
 
 
 def _pack(request):
@@ -30,17 +32,29 @@ def _pack(request):
     from pidng.core import PICAM2DNG
     from pidng.dng import Tag
 
+    config = request.config["raw"].copy()
+    pisp = config["format"] == "SGRBG16"
+    if pisp:
+        width, height = config["size"]
+        config.update(format="SGRBG12", stride=width * 2, framesize=width * height * 2)
+
     # Set both tags before PiDNG computes strip offsets. Keep its bytearray
     # so applying the color profile doesn't copy the entire frame.
-    camera = Picamera2Camera(request.config["raw"].copy(), request.get_metadata(),
-                             request.picam2.camera_properties["Model"])
+    camera = Picamera2Camera(config, request.get_metadata(), request.picam2.camera_properties["Model"])
     camera.tags.set(Tag.UniqueCameraModel, dng.CAMERA_MODEL)
     camera.tags.set(Tag.RawDataUniqueID, uuid.uuid4().bytes)
     writer = PICAM2DNG(camera)
     writer.options(compress=False)
     # PiDNG finishes packing before the camera reuses the buffer.
     with MappedArray(request, "raw", write=False) as raw:
-        return writer.convert(raw.array)
+        if not pisp:
+            return writer.convert(raw.array)
+        # The Pi 5 puts four padding bits below each sample. Ignore the row padding.
+        words = raw.array[:, :width * 2].view("<u2")
+        if words.shape != (height, width) or np.bitwise_or.reduce(words, axis=None) & 15:
+            raise ValueError("Expected left-aligned 12-bit IMX477 samples")
+        pixels = np.right_shift(words, 4, order="C")
+        return writer.convert(pixels.view("u1"))
 
 
 def encode(request, expected):

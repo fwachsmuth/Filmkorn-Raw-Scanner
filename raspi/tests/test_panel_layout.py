@@ -48,6 +48,30 @@ class PanelLayout(unittest.TestCase):
             columns = np.flatnonzero(block[:, :, :3].any(axis=(0, 2)))
             self.assertAlmostEqual((columns[0] + columns[-1]) / 2, 400, delta=5)
 
+    def test_usb_limit_fits_above_existing_status_text_in_all_languages(self):
+        fit = ui.fit
+
+        def checked_fit(text, *args):
+            result = fit(text, *args)
+            self.assertEqual(result[0], text)
+            return result
+
+        for path in (RASPI / "locales").glob("*.json"):
+            translate = json.loads(path.read_text()).__getitem__
+            notice = translate("usb.limit"), translate("usb.limit-hint")
+            for size in (ui.CAMERA_SIZE, ui.PANEL_SIZE):
+                for screen in ("no-usb3-drive", "insert-film", "ready-to-scan-local", "no-drive-connected"):
+                    base = ui.status(screen, translate, size=size)
+                    with self.subTest(locale=path.stem, size=size, screen=screen), \
+                            patch.object(ui, "fit", checked_fit):
+                        frame = ui.scan(base, size=size, fps=None, resolution=None, shutter=None,
+                                        locked=False, flat=False, version=None, status_page=screen,
+                                        usb_notice=notice)
+                        bottom = 122 if screen == "no-usb3-drive" else 162
+                        np.testing.assert_array_equal(frame[:71], base[:71])
+                        np.testing.assert_array_equal(frame[bottom:], base[bottom:])
+                        self.assertTrue(frame[71:bottom, :, :3].any())
+
     def test_ssh_shows_complete_host_and_fingerprint_then_hides_password(self):
         access = SimpleNamespace(hostname="W" * 63, interface="eth0", address="192.0.2.10",
                                  command="ssh -p 2225 pi@192.0.2.10", fingerprint="SHA256:" + "W" * 43,

@@ -83,6 +83,7 @@ DISK_SPACE_WAIT_THRESHOLD = 200_000_000  # 200 MB
 DISK_SPACE_ABORT_THRESHOLD = 30_000_000  # 30 MB
 FPS_AVG_WINDOW = 0  # 0 = all frames in scan, >0 = rolling window size
 USB_POWER_CHECK_INTERVAL_S = 30.0
+USB_NOTICE_SECONDS = 15
 USB3_CHECK_INTERVAL_S = 5.0
 USB_CHECKING = Path("/run/filmkorn-usb.checking")
 USB_FAILED = Path("/run/filmkorn-usb.failed")
@@ -227,6 +228,7 @@ _translations: dict = {}
 current_version_label = None
 NOTICE_SCREENS = {"insert-film", "ready-to-scan", "ready-to-scan-local", "ready-to-scan-net"}
 IDLE_SCREENS = NOTICE_SCREENS | {"no-usb3-drive", "no-drive-connected"}
+USB_NOTICE_SCREENS = {"no-drive-connected", "insert-film", "ready-to-scan-local", "no-usb3-drive"}
 mcu_flash_in_progress = False
 MCU_FLASH_SCRIPT = os.path.join(repo_root, "scan-controller", "bootstrap", "flash-atmega328.sh")
 MCU_HEX_HASH_FILE = os.path.join(os.path.dirname(__file__), ".mcu_hex_hash")
@@ -337,6 +339,8 @@ class State:
         self.notices = update_notice.UpdateNotices()
         self.notice_text = ""
         self.notice_retry = 0
+        self.usb_power_limited = scanner_identity.usb_power_limited()
+        self.usb_notice_until = None
         self.wake_deadline = None
         self.standby_deadline = None
         self.preview_idle_since = None
@@ -2197,6 +2201,24 @@ def _show_ethernet_warning():
     _apply_overlay_if_ready()
 
 
+def _usb_power_notice():
+    if not state.usb_power_limited:
+        return None
+    # A drive that cannot power up may never become the active destination.
+    target = storage_location if storage_location is not None else state.requested_target
+    if target != 1:
+        state.usb_notice_until = None
+        return None
+    if (current_screen not in USB_NOTICE_SCREENS or state.scanning or state.transfer.draining
+            or power_warning_active or preview_zoom or sleep_mode):
+        return None
+    # None starts a new USB selection. Zero keeps a dismissed notice hidden.
+    if state.usb_notice_until is None:
+        state.usb_notice_until = time.monotonic() + USB_NOTICE_SECONDS
+    if state.usb_notice_until:
+        return _("usb.limit"), _("usb.limit-hint")
+
+
 def _render_scan_overlay():
     global pending_overlay
     if _menu_active():
@@ -2226,6 +2248,7 @@ def _render_scan_overlay():
         version=current_version_label if is_status else None,
         status_page=current_screen if not state.scanning and current_screen in overlays.SCREEN_DEFINITIONS else None,
         notice=state.notice_text if current_screen in NOTICE_SCREENS and not state.transfer.draining else "",
+        usb_notice=_usb_power_notice(),
         usb=storage_location == 1 if is_status else None,
     )
     base = overlay_cache.get(current_screen) if current_screen else None
@@ -3804,6 +3827,8 @@ def _show_preview(zoom):
     if no_camera:
         return
     global preview_zoom
+    if state.usb_notice_until:
+        state.usb_notice_until = 0
     state.exposure_notice_until = 0
     camera_start()
     preview_zoom = zoom
@@ -4946,6 +4971,10 @@ class ServiceCycle:
         _send_remote_button()
         if not no_camera:
             _check_usb_power_warning()
+            if state.usb_notice_until and now >= state.usb_notice_until:
+                state.usb_notice_until = 0
+                if current_screen in USB_NOTICE_SCREENS and not state.scanning:
+                    _render_scan_overlay()
             if (
                 not state.scanning
                 and storage_location == 1
