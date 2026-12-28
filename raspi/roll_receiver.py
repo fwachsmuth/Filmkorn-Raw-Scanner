@@ -1,6 +1,5 @@
 """Receive a batch on USB or over SSH. Runs in a private process on either machine."""
 
-import base64
 import ctypes
 import errno
 import json
@@ -32,11 +31,10 @@ def frame_part(filename):
     return (max(1, int(filename[:8])) - 1) // PART_SIZE + 1
 
 
-def clip_prefix(roll_id, part):
-    # Narrow Resolve thumbnails show only the first eight characters.
-    # Keep the remaining roll digits after the part to distinguish similar rolls.
-    code = base64.b32encode(bytes.fromhex(roll_id))[:6].decode("ascii")
-    return f"R{code[:3]}-P{part:02d}_{code[3:]}_"
+def clip_prefix(number, part):
+    if type(number) is not int or not 1 <= number <= 999:
+        raise Conflict("Missing or invalid roll number")
+    return f"R{number:03d}-P{part:02d}_"
 
 
 def _marker(folder):
@@ -49,7 +47,7 @@ def _marker(folder):
             record = json.loads(data)
             if (re.fullmatch("[0-9a-f]{32}", str(record.get("id", "")))
                     and isinstance(record.get("target"), str) and record["target"]):
-                return record["id"], record["target"]
+                return record["id"], record
     except ValueError:
         pass
     except OSError as exc:
@@ -62,11 +60,11 @@ def identity(folder):
     return _marker(folder)[0]
 
 
-def queued_target(folder):
-    target = _marker(folder)[1]
-    if not target:
+def queued_roll(folder):
+    record = _marker(folder)[1]
+    if not record:
         raise Conflict(f"Missing destination for {folder}")
-    return target
+    return record
 
 
 def usb_volume(root):
@@ -311,7 +309,7 @@ def receive(request, args):
         number = request["part"]
         if any(frame_part(filename) != number for filename in files):
             raise ValueError("Wrong part for this batch")
-        prefix = clip_prefix(roll_id, number)
+        prefix = clip_prefix(request.get("roll_number"), number)
         part = _enter_part(roll_id, number, files)
         _check_roll(root, name, roll_id, part)
     # Keep the working directory on this mount, even across a lazy unmount.

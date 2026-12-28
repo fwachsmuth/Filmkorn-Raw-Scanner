@@ -310,7 +310,7 @@ for part,frames in ((1,(9999,10000)),(2,(10001,10002))):
     folder.mkdir()
     (folder/'.filmkorn-roll').write_text('a'*32)
     for frame in frames:
-        (folder/f'RTZ3-P{part:02d}_DAZ_{frame:08d}.dng').write_bytes(two)
+        (folder/f'R001-P{part:02d}_{frame:08d}.dng').write_bytes(two)
 partsCopy=destination('Segmented Copy')
 assert 'folders=2' in run('copy',parts,partsCopy,FK_TREE='1')
 for frame in parts.glob('Part */*.dng'):

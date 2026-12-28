@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from pairing import manage
-from roll_receiver import Conflict, FRAME, MARKER, ROLL, queued_target
+from roll_receiver import Conflict, FRAME, MARKER, ROLL, queued_roll
 
 
 def check_usb(volume):
@@ -27,7 +27,7 @@ def check_usb(volume):
         if not active and not any(FRAME.fullmatch(p.name) for p in folder.iterdir()):
             continue
         if (folder / MARKER).exists():
-            expected = queued_target(folder)
+            expected = queued_roll(folder)["target"]
             if expected.startswith("usb:") and expected != "usb:" + volume:
                 raise ValueError("Reconnect the original USB drive.")
 

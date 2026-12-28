@@ -12,15 +12,29 @@ import time
 import uuid
 
 from pairing import manage
-from roll_receiver import Conflict, FRAME, LOG, MARKER, ROLL, frame_part, identity, queued_target
+from roll_receiver import Conflict, FRAME, LOG, MARKER, ROLL, frame_part, identity, queued_roll
 
 RECEIVER = Path(__file__).with_name("roll_receiver.py")
 USB = Path("/mnt/usb")
 ERROR = Path("/run/filmkorn-transfer/error")
 CONFLICT = ".filmkorn-conflict"
+LAST_ROLL = Path.home() / ".config" / "filmkorn" / "last-roll"
 # Release RAM regularly even when catching up after a disconnect. A whole
 # backlog can take longer than the scanner's 15-second stall timer.
 BATCH_FRAMES = {"@4K": 10, "@2K": 40}
+
+
+def _next_roll_number():
+    # Only the scanner holding the scan lock reserves rolls. Workers always
+    # use the number recorded in the queue, even after a service restart.
+    LAST_ROLL.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        previous = int(manage._read(LAST_ROLL))
+    except ValueError:
+        previous = 0
+    number = previous + 1 if 0 <= previous < 999 else 1
+    manage._write(LAST_ROLL, f"{number}\n".encode())
+    return number
 
 
 class Destination:
@@ -41,7 +55,11 @@ class Destination:
 
     def _command(self, action, name, roll_id, folder=None, **extra):
         if folder is not None:
-            target = queued_target(folder)
+            record = queued_roll(folder)
+            if record["id"] != roll_id:
+                raise Conflict("The queued roll changed")
+            extra["roll_number"] = record.get("number")
+            target = record["target"]
             if target.startswith("net:"):
                 target, extra["roll_inode"] = target.rsplit(":", 1)
             extra["target"] = target
@@ -92,10 +110,11 @@ class Destination:
         if (not ROLL.fullmatch(reserved) or not reserved.startswith(name[:-4] + " ")
                 or not reserved.endswith(name[-4:])):
             raise OSError("Unexpected reservation reply")
+        number = _next_roll_number()
         folder = queue / reserved
         folder.mkdir()
         with (folder / MARKER).open("x") as marker:
-            json.dump(dict(id=roll_id, target=target), marker)
+            json.dump(dict(id=roll_id, target=target, number=number), marker)
         return folder
 
     def send(self, source, name, roll_id, paths):

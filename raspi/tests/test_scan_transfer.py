@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import shutil
@@ -37,7 +38,7 @@ class Transfers(unittest.TestCase):
         (root / ".scan_destination").write_text(str(self.drive))
         stack.enter_context(patch.multiple(manage, APP=root, SSH=root, RAMDISK=self.queue,
                                            rsync_path=lambda: shutil.which("rsync"), is_paired=lambda *args: True))
-        stack.enter_context(patch.object(transfer, "USB", self.drive))
+        stack.enter_context(patch.multiple(transfer, USB=self.drive, LAST_ROLL=root / "settings/last-roll"))
         # Execute rsync's actual server command locally, including shell quoting.
         shell = root / "ssh"
         shell.write_text("""#!/bin/sh
@@ -70,7 +71,7 @@ exit 255
         stack.enter_context(patch.object(transfer.Destination, "_command", command))
 
     def output(self, folder, name=FRAME, part=1):
-        prefix = clip_prefix(transfer.identity(folder), part)
+        prefix = clip_prefix(transfer.queued_roll(folder)["number"], part)
         return self.drive / folder.name / f"Part {part:02d}" / (prefix + name)
 
     def test_mac_probe_distinguishes_a_missing_or_replaced_folder_and_free_space(self):
@@ -99,14 +100,15 @@ exit 255
         legacy.mkdir()
         (legacy / FRAME).write_bytes(b"old")
         for usb in (False, True):
-            with self.subTest(usb=usb), ThreadPoolExecutor(2) as pool:
+            with self.subTest(usb=usb), ThreadPoolExecutor(2) as pool, \
+                    patch.object(transfer, "_next_roll_number", return_value=7):
                 a, b = list(pool.map(lambda q: transfer.Destination(usb).reserve(q, NAME),
                                      (self.queue, self.other)))
                 self.assertNotEqual(a.name, b.name)
                 if not usb:
                     self.assertEqual({a.name, b.name}, {SECOND, NAME.replace(" @", " (3) @")})
                 self.assertNotEqual(transfer.identity(a), transfer.identity(b))
-                self.assertNotEqual(self.output(a).name, self.output(b).name)
+                self.assertEqual(self.output(a).name, self.output(b).name)
                 (a / FRAME).write_bytes(b"one")
                 (b / FRAME).write_bytes(b"two")
                 list(pool.map(lambda q: transfer.drain(q, usb), (self.queue, self.other)))
@@ -116,6 +118,31 @@ exit 255
                     self.assertEqual(self.output(folder).read_bytes(), data)
                     self.assertFalse((folder / FRAME).exists())
         self.assertEqual((legacy / FRAME).read_bytes(), b"old")
+
+    def test_roll_number_persists_across_destinations_and_wraps_after_999(self):
+        for usb, previous, expected in ((True, None, 1), (False, None, 2), (True, "998", 999),
+                                        (False, None, 1), (True, "damaged", 1)):
+            if previous:
+                transfer.LAST_ROLL.write_text(previous)
+            folder = transfer.Destination(usb).reserve(self.queue, NAME)
+            self.assertEqual(transfer.queued_roll(folder)["number"], expected)
+            self.assertEqual(transfer.LAST_ROLL.read_text().strip(), str(expected))
+            (folder / FRAME).write_bytes(b"frame")
+            transfer.drain(self.queue, usb)
+            path = self.drive / folder.name / "Part 01" / f"R{expected:03d}-P01_00000001.dng"
+            self.assertEqual(path.read_bytes(), b"frame")
+
+    def test_invalid_queued_number_never_renames_or_discards_a_frame(self):
+        folder = transfer.Destination(True).reserve(self.queue, NAME)
+        record = transfer.queued_roll(folder)
+        (folder / FRAME).write_bytes(b"frame")
+        for number in (None, True, 0, 1000, "002"):
+            record["number"] = number
+            (folder / transfer.MARKER).write_text(json.dumps(record))
+            with self.assertRaises(transfer.Conflict):
+                transfer.drain(self.queue, True)
+            self.assertEqual((folder / FRAME).read_bytes(), b"frame")
+            self.assertFalse(any((self.drive / NAME).rglob("*.dng")))
 
     def test_parts_and_continuous_numbers_with_and_without_reference(self):
         for usb, resolution in ((True, "@4K"), (False, "@2K")):
@@ -139,13 +166,11 @@ exit 255
                     self.assertFalse(list(roll.glob("*.dng")))
                     self.assertEqual({p.name for p in roll.iterdir() if p.is_dir()},
                                      {f"Part {part:02d}" for part in groups})
-                    prefix = self.output(folder).name
-                    self.assertRegex(prefix, r"^R[A-Z2-7]{3}-P01_[A-Z2-7]{3}_00000001\.dng$")
-                    code, suffix = prefix[:4], prefix.split("_")[1]
+                    code = f'R{transfer.queued_roll(folder)["number"]:03d}'
                     for part, numbers in groups.items():
                         frames = sorted((roll / f"Part {part:02d}").glob("*.dng"))
                         self.assertEqual([p.name for p in frames],
-                                         [f"{code}-P{part:02d}_{suffix}_{n:08d}.dng" for n in numbers])
+                                         [f"{code}-P{part:02d}_{n:08d}.dng" for n in numbers])
                         self.assertEqual([int(p.read_text()) for p in frames], numbers)
 
     def test_retry_at_part_boundary_after_disconnect_and_lost_receipt(self):
@@ -175,9 +200,11 @@ exit 255
                     self.assertFalse((self.drive / folder.name / "Part 02").exists())
                     last = self.output(folder, "00010000.dng")
                     self.assertEqual(last.read_text(), "10000")
+                    transfer.LAST_ROLL.write_text("888")
                     with self.assertRaisesRegex(OSError, "receipt"):
                         transfer.drain(self.queue, usb)
                     first = self.output(folder, "00010001.dng", 2)
+                    self.assertEqual(first.name[:4], last.name[:4])
                     self.assertEqual(first.read_text(), "10001")
                     self.assertTrue((folder / "00010001.dng").exists())
                     before = [p.stat().st_ino for p in (last, first)]

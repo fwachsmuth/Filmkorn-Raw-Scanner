@@ -82,6 +82,9 @@ class Capture(unittest.TestCase):
         lock = patch.object(scanner.manage, "LOCK", Path(lock_dir.name) / "scan.lock")
         lock.start()
         self.addCleanup(lock.stop)
+        counter = patch.object(scanner.scan_transfer, "LAST_ROLL", Path(lock_dir.name) / "last-roll")
+        counter.start()
+        self.addCleanup(counter.stop)
         state.roll.path_pattern = str(self.path)
         queue = Path(lock_dir.name) / "ramdisk"
         queue.mkdir()
@@ -1082,6 +1085,7 @@ class Capture(unittest.TestCase):
             self.assertIsNone(state.roll.disk_wait)
             self.send(scanner.Command.SHOOT_RAW, 10)
             reserve.assert_called_once()
+            self.assertEqual(scanner.scan_transfer.LAST_ROLL.read_text().strip(), "1")
             self.assertEqual(state.roll.next_frame, 10002)
             self.assertEqual((roll / "00000000.dng").read_bytes(), b"reference")
             batches = scanner.scan_transfer.batches(Path(scanner.RAW_DIRS_PATH))
@@ -1205,6 +1209,7 @@ class Capture(unittest.TestCase):
                 patch.object(scanner.os, "sync") as sync:
             self.send(cmd.START_SCAN, 3)
             first = Path(state.roll.path_pattern).parent
+            self.assertEqual(scanner.scan_transfer.queued_roll(first)["number"], 1)
             state.roll.next_frame = 10001
             self.send(cmd.STOP_SCAN, 3)
             scanner._poll_transfer()
@@ -1216,7 +1221,9 @@ class Capture(unittest.TestCase):
             self.assertIsNone(state.transfer.scan_lock)
             self.send(cmd.START_SCAN, 5)
             self.assertTrue(state.scanning)
-            self.assertNotEqual(first, Path(state.roll.path_pattern).parent)
+            second = Path(state.roll.path_pattern).parent
+            self.assertNotEqual(first, second)
+            self.assertEqual(scanner.scan_transfer.queued_roll(second)["number"], 2)
             self.assertEqual(state.roll.next_frame, 1)
             self.assertFalse(first.exists())
 

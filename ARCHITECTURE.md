@@ -148,7 +148,9 @@ The Pi records the USB filesystem UUID or the Mac volume UUID and scan folder ID
 
 The Pi queues eight-digit DNG filenames in one flat RAM folder per scan. On USB and on the Mac, each roll has a **Part 01** folder for film frames 1 through 10,000 and the optional frame zero. **Part 02** starts at 10,001. The Pi chooses the part from the frame number and ends each transfer batch at the part boundary. A pause or retry keeps the same names.
 
-For example, `Part 01/RTZ3-P01_DAZ_00010000.dng` is followed by `Part 02/RTZ3-P02_DAZ_00010001.dng`. The Pi takes six Base32 characters from the roll UUID. The first three and the part number fit under a small Resolve thumbnail. The other three help distinguish rolls that share a short code. The receiver checks the full roll ID and a separate ID derived from the roll and part for each part folder. Only the batch containing the first frame of a part can create it.
+For example, `Part 01/R001-P01_00010000.dng` is followed by `Part 02/R001-P02_00010001.dng`. The roll and part numbers fit under a small Resolve thumbnail. Each Pi counts from `R001` to `R999`, then starts again at `R001`. When the scanner reserves a roll, it saves the number in `~/.config/filmkorn/last-roll` and in the RAM queue marker. Transfers use the queued number even after a restart.
+
+Two scanners can use the same roll number. The receiver checks the full roll UUID and a separate ID derived from the roll and part for each part folder. Only the batch containing the first frame of a part can create it.
 
 A new scan needs at least 64 MiB free on the destination. Each batch needs space for its files plus 4 MiB. The scanner keeps checking RAM separately.
 
