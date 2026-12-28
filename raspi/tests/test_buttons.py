@@ -1227,6 +1227,70 @@ class Buttons(ControllerFixture):
         self.idle()
         self.assertIsNone(pi.remote_panel)
 
+    def test_usb_limit_notice_follows_destination_and_preview_dismisses_it(self):
+        self.patch(pi, _usb_checked=lambda: True, _is_paired=lambda: True)
+        pi.state.usb_power_limited = True
+        pi.show_screen("insert-film")
+        self.assertIsNone(pi._usb_power_notice())
+        pi._await_target(1)
+        self.assertEqual(pi.current_screen, "no-drive-connected")
+        deadline = pi.state.usb_notice_until
+        self.assertTrue(deadline)
+        pi.storage_location = 1
+        pi.state.target_failed = False
+        pi.show_ready_to_scan()
+        self.assertEqual(pi.state.usb_notice_until, deadline)
+        self.assertTrue(pi.ready_to_scan)
+        self.assertTrue(pi.display.overlay[75:145, :, :3].any())
+        self.assertTrue(pi.camera.set_overlay.call_args.args[0][75:145, :, :3].any())
+        self.press("lamp")
+        self.assertEqual(pi.display.mode, "Preview")
+        self.press("lamp")
+        self.assertEqual(pi.current_screen, "ready-to-scan-local")
+        self.assertFalse(pi.display.overlay[75:145, :, :3].any())
+        pi._await_target(0)
+        self.assertIsNone(pi._usb_power_notice())
+        pi._await_target(1)
+        self.assertTrue(pi._usb_power_notice())
+
+    def test_usb_limit_timeout_keeps_the_ready_screen_and_other_notices(self):
+        self.patch(pi, storage_location=1, _usb_checked=lambda: True,
+                   _poll_sleep_button=lambda now: False, _check_usb_power_warning=MagicMock(),
+                   _check_usb3_speed_warning=MagicMock(), _poll_idle_sleep=MagicMock())
+        pi.state.usb_power_limited = True
+        pi.show_ready_to_scan()
+        pi.state.notice_text = "Firmware v1.4 available"
+        pi._render_scan_overlay()
+        deadline, since = pi.state.usb_notice_until, pi.idle_since
+        before = pi.display.overlay.copy()
+        cycle = pi.ServiceCycle()
+        cycle.last_usb_check = cycle.last_conflict_check = cycle.last_resolution_check = deadline
+        cycle.step(deadline)
+        self.assertEqual(pi.idle_since, since)
+        self.assertTrue(pi.ready_to_scan)
+        self.assertFalse(pi.display.overlay[75:145, :, :3].any())
+        np.testing.assert_array_equal(before[145:], pi.display.overlay[145:])
+        pi.show_screen("insert-film")
+        self.assertIsNone(pi._usb_power_notice())
+
+    def test_usb_limit_does_not_consume_scan_or_mask_a_real_fault(self):
+        self.patch(pi, storage_location=1, _usb_checked=lambda: True,
+                   _selected_route=lambda: 1, _roll_conflict=lambda: False, say_ready=MagicMock())
+        self.patch(pi.state, _prepare_roll_camera=lambda: True, set_raws_path=MagicMock())
+        self.patch(pi.state.transfer, begin_scan=lambda: True, check_after_stop=MagicMock())
+        pi.state.usb_power_limited = True
+        pi.show_ready_to_scan()
+        self.assertTrue(pi._usb_power_notice())
+        self.press("scan")
+        self.assertTrue(pi.state.scanning)
+        pi.say_ready.assert_called_once()
+        self.assertFalse(pi.state.usb_notice_until)
+        with patch.object(pi, "_dmesg_power_warning", return_value="over-current"):
+            pi._check_usb_power_warning(after_wake=True)
+        self.assertFalse(pi.state.scanning)
+        self.assertEqual(pi.current_screen, "too-much-power")
+        self.assertIsNone(pi._usb_power_notice())
+
     def test_unmount_and_target_switch_clear_speed_advisory(self):
         pi.storage_location = 1
         pi.usb3_warning_active = True

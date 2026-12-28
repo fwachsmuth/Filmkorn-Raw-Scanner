@@ -12,6 +12,22 @@ from test_capture import scanner as pi
 
 
 class Lifecycle(unittest.TestCase):
+    def test_only_pi5_with_explicit_low_usb_limit_gets_the_notice(self):
+        limited = pi.scanner_identity.usb_power_limited
+        with tempfile.TemporaryDirectory() as temp:
+            tree = Path(temp)
+            limit = tree / "chosen/power/usb_max_current_enable"
+            limit.parent.mkdir(parents=True)
+            self.assertFalse(limited(tree))
+            for model in ("4 Model B Rev 1.5", "500 Rev 1.0", "Compute Module 5", "5 Model B Rev 1.1"):
+                (tree / "model").write_bytes(f"Raspberry Pi {model}\0".encode())
+                for value in (b"", b"0", bytes(3), bytes(5), (1).to_bytes(4, "big"), bytes(4)):
+                    with self.subTest(model=model, limit=value):
+                        limit.write_bytes(value)
+                        self.assertEqual(limited(tree), model.startswith("5 ") and value == bytes(4))
+            limit.unlink()
+            self.assertFalse(limited(tree))
+
     def test_mount_probe_does_not_queue_behind_hotplug_check(self):
         with tempfile.TemporaryDirectory() as temp, patch.multiple(
                 pi, USB_CHECKING=Path(temp) / "checking", USB_FAILED=Path(temp) / "failed",

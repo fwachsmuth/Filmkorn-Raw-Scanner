@@ -576,7 +576,7 @@ def transfer(overlay, label, *, size, usb, on_page=False, warning=False):
 
 
 def scan(base_overlay, *, size, fps, resolution, shutter, locked, flat, version, status_page, usb=None,
-         notice=""):
+         notice="", usb_notice=None):
     if base_overlay is not None:
         base_img = Image.fromarray(base_overlay.copy(), "RGBA")
     else:
@@ -590,6 +590,14 @@ def scan(base_overlay, *, size, fps, resolution, shutter, locked, flat, version,
         # Status pages reserve the bottom left for capture information.
         draw = ImageDraw.Draw(base_img)
         layout = Layout(size)
+        if usb_notice:
+            title, hint = usb_notice
+            compact = status_page == "no-usb3-drive"
+            y = 84 if compact else 98
+            line(draw, layout.center, y, title, layout.content, 20 if compact else 23,
+                 bold=True, color="#ffc36b", anchor="mm")
+            line(draw, layout.center, y + (23 if compact else 29), hint, layout.content,
+                 18 if compact else 20, color=WHITE, anchor="mm")
         x = layout.margin
         if usb is not None:
             if usb:

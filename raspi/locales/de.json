@@ -68,6 +68,8 @@
   "screen.pairing-import.description": "Am Mac unter Filmkorn Tools → macOS die App „Pair Filmkorn-Scanner (Mac)“ öffnen. Mit [I] die Kopplung aus einer Version vor 1.3 importieren.",
   "screen.pairing-copy-failed.title": "Filmkorn Tools konnten nicht kopiert werden",
   "screen.pairing-copy-failed.description": "Scanner in den Ruhezustand versetzen. Dann ein anderes exFAT-USB-Laufwerk mit genug freiem Speicherplatz versuchen.",
+  "usb.limit": "USB-Strom auf 600 mA begrenzt",
+  "usb.limit-hint": "27-W-Netzteil direkt anschließen. Zum Ausblenden Vorschau öffnen.",
   "screen.too-much-power.title": "Zu wenig Strom",
   "screen.too-much-power.description": "Das USB-Drive braucht zu viel\nStrom. Aktiven USB3-Hub oder\ngrößeres Netzteil verwenden.",
   "screen.no-usb3-drive.title": "USB-Laufwerk langsam",

@@ -4,6 +4,16 @@ from pathlib import Path
 import re
 
 
+def usb_power_limited(tree=Path("/proc/device-tree")):
+    """Only a Pi 5 with an explicit low limit should show the USB notice."""
+    try:
+        model = (tree / "model").read_bytes().rstrip(b"\0")
+        return (model.startswith(b"Raspberry Pi 5 ") and
+                (tree / "chosen/power/usb_max_current_enable").read_bytes() == bytes(4))
+    except OSError:
+        return False
+
+
 def scanner_id():
     try:
         serial = Path("/proc/device-tree/serial-number").read_text().strip("\x00\n ").lower()
