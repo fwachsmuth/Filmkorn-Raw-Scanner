@@ -6,6 +6,7 @@ set -euo pipefail
 # Motor calibration and dotfile backup will both be lost.
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CHIP=$(cd "$REPO_DIR/raspi" && python3 -B -c 'from controller_firmware import header_chip; print(header_chip())')
 BLANK=$(mktemp /tmp/eeprom-blank-XXXXXX.hex)
 
 # Generate an Intel HEX file of 1024 x 0xFF
@@ -29,7 +30,7 @@ sudo avrdude \
   -C "${REPO_DIR}/scan-controller/avrdude_gpio.conf" \
   -p atmega328p \
   -c raspberry_pi_gpio \
-  -P gpiochip0 \
+  -P "$CHIP" \
   -U eeprom:w:"${BLANK}":i
 
 rm -f "$BLANK"

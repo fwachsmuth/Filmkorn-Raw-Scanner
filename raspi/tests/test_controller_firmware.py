@@ -12,12 +12,34 @@ from test_capture import scanner
 import controller_firmware as fw
 
 
+class Header(unittest.TestCase):
+    def test_selects_only_the_header_even_when_rp1_moves(self):
+        for driver, number in (("brcm,bcm2711-gpio", 0), ("raspberrypi,rp1-gpio", 0),
+                               ("raspberrypi,rp1-gpio", 4)):
+            with self.subTest(driver=driver, number=number), tempfile.TemporaryDirectory() as root:
+                devices = Path(root)
+                for n in range(6):
+                    node = devices / f"gpiochip{n}" / "of_node"
+                    node.mkdir(parents=True)
+                    if n < 5:
+                        (node / "compatible").write_text("brcm,bcm2712-gpio\0")
+                with self.assertRaises(RuntimeError):
+                    fw.header_chip(devices)
+                header = f"gpiochip{number}"
+                (devices / header / "of_node/compatible").write_text(f"other\0{driver}\0")
+                self.assertEqual(fw.header_chip(devices), header)
+                (devices / "gpiochip5/of_node/compatible").write_text(driver)
+                with self.assertRaises(RuntimeError):
+                    fw.header_chip(devices)
+
+
 class Firmware(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         stack.enter_context(patch.object(fw, "BACKUPS", root / "backup"))
+        stack.enter_context(patch.object(fw, "header_chip", return_value="gpiochip4"))
         stack.enter_context(patch.object(fw.time, "sleep"))
         self.device = dict(signature=bytes.fromhex("1e950f"), lock=b"\xff", hfuse=b"\xda",
                            flash=bytes(32768), eeprom=bytes(range(256)) * 4)
@@ -32,6 +54,7 @@ class Firmware(unittest.TestCase):
         stack.enter_context(patch.object(scanner, "MCU_HEX_HASH_FILE", str(self.cache)))
 
     def program(self, command, **kwargs):
+        self.assertEqual(command[command.index("-P") + 1], "gpiochip4")
         self.assertIn("-A", command)
         operations = command[command.index("-U") + 1::2]
         if len(operations) > 1:

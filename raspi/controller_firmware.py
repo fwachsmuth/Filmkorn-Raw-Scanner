@@ -16,8 +16,25 @@ BACKUPS = Path("/var/lib/filmkorn/controller")
 UPDATE = Path("/var/lib/filmkorn/update")
 SCANNER_UNIT = Path("/etc/systemd/system/filmkorn-scanner.service")
 PROGRAMMER = ["/usr/local/bin/avrdude", "-C", str(CONTROLLER / "avrdude_gpio.conf"),
-              "-p", "atmega328p", "-c", "raspberry_pi_gpio", "-P", "gpiochip0"]
+              "-p", "atmega328p", "-c", "raspberry_pi_gpio"]
 MISMATCH = 3
+
+
+def header_chip(devices=Path("/sys/bus/gpio/devices")):
+    """Find the 40-pin header before AVRDUDE drives reset and SPI."""
+    # The Pi 5's RP1 can be gpiochip0 or gpiochip4 depending on the kernel.
+    drivers = {"brcm,bcm2711-gpio", "raspberrypi,rp1-gpio"}
+    matches = []
+    for chip in devices.glob("gpiochip[0-9]*"):
+        try:
+            compatible = (chip / "of_node/compatible").read_text().split("\0")
+        except FileNotFoundError:
+            continue
+        if drivers.intersection(compatible):
+            matches.append(chip.name)
+    if len(matches) != 1:
+        raise RuntimeError(f"Cannot identify the scanner GPIO header. Found {matches}")
+    return matches[0]
 
 
 def image_segments(path):
@@ -44,7 +61,7 @@ def image_segments(path):
 
 
 def program(*operations):
-    command = PROGRAMMER + ["-A"]
+    command = PROGRAMMER + ["-P", header_chip(), "-A"]
     for operation in operations:
         command.extend(["-U", operation])
     subprocess.run(command, check=True, timeout=120)
