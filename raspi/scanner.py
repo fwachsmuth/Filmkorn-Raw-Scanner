@@ -379,12 +379,9 @@ class State:
         self.roll.path_pattern = None
         try:
             target = scan_transfer.Destination(storage_location == 1)
-            if self.roll.continuing:
-                folder = target.resume(queue, _resolution_suffix(), self.roll.next_frame)
-            else:
-                name = datetime.now().strftime("%Y-%m-%d at %H_%M_%S") + _resolution_suffix()
-                folder = target.reserve(queue, name)
-                remove_empty_dirs(keep=folder)
+            name = datetime.now().strftime("%Y-%m-%d at %H_%M_%S") + _resolution_suffix()
+            folder = target.reserve(queue, name)
+            remove_empty_dirs(keep=folder)
         except (OSError, ValueError, scan_transfer.Conflict) as exc:
             logging.error("Cannot open the scan folder: %s", exc)
             self.stop_scan()
@@ -506,11 +503,11 @@ class State:
             _end_transport(reject, roll.token)
             show_screen("roll-conflict")
             return False
-        if not roll.continuing and self.transfer.busy(RAW_DIRS_PATH):
+        if self.transfer.busy(RAW_DIRS_PATH):
             _end_transport(reject, roll.token)
             show_screen("waiting-for-files-to-sync")
             return False
-        if not roll.continuing and storage_location != _selected_route():
+        if storage_location != _selected_route():
             logging.warning("The scan target changed. Wait for the new target.")
             _end_transport(reject, roll.token)
             return False
@@ -554,7 +551,7 @@ class State:
                 return
             fault = status.fault or (self.scanning and status.token != self.roll.token)
             fault = not _end_transport(Command.ACK_STOP, status.token) or fault
-            if not self.scanning and not self.roll.continuing:
+            if not self.scanning:
                 if fault:
                     show_screen("transport-error")
                 return
@@ -565,9 +562,7 @@ class State:
         self.roll.last_progress = None
         self.reset_gate()
         with _target_lock:
-            self.transfer.check_after_stop(RAW_DIRS_PATH, self.roll.path_pattern,
-                                           continuing=self.scanning and self.roll.continuing)
-            self.roll.continuing = False
+            self.transfer.check_after_stop(RAW_DIRS_PATH, self.roll.path_pattern)
             self.scanning = False
             if not self.transfer.draining:
                 self.transfer.release_scan_lock()
@@ -1582,7 +1577,7 @@ def _start_pairing_check(unit, code, deadline):
 
 def _can_offer_pairing():
     if (shutting_down or sleep_mode or no_camera or not overlay_supported or state.scanning
-            or state.calibration or state.roll.continuing or state.transfer.draining
+            or state.calibration or state.transfer.draining
             or state.needs_setup or mcu_flash_in_progress or update_in_progress):
         return False
     try:
@@ -1617,7 +1612,7 @@ def _poll_pairing_request(now):
         pairing_requests.shown()
     idle = (state.startup_confirmed and panel and not panel.event and panel.page == Page.IDLE
             and not state.needs_setup and not state.scanning and not state.transfer.draining
-            and not _menu_active() and not state.calibration and not state.roll.continuing
+            and not _menu_active() and not state.calibration
             and not sleep_mode and not shutting_down and not no_camera and overlay_supported
             and current_screen in ("no-host-computer-paired-yet", "no-drive-connected",
                                    "insert-film", "ready-to-scan-local", "no-usb3-drive"))
@@ -2709,7 +2704,7 @@ class _TargetProbe(threading.Thread):
 
 
 def _poll_target(now):
-    if (state.scanning or sleep_mode or shutting_down or (state.roll.continuing and state.transfer.recovering)
+    if (state.scanning or sleep_mode or shutting_down
             or state.transfer.busy(RAW_DIRS_PATH) or _menu_active()):
         return TargetOutcome.BUSY
     route = _selected_route()
@@ -2736,8 +2731,7 @@ def _poll_target(now):
             return TargetOutcome.ACTIVE
         if not route and _is_paired():
             # A ready Mac can lose its drive while the scanner waits for film.
-            if (now >= state.recheck_mac_at and not state.roll.continuing
-                    and current_screen in NOTICE_SCREENS):
+            if now >= state.recheck_mac_at and current_screen in NOTICE_SCREENS:
                 state.recheck_mac_at = now + 10
                 state.target_probe = _TargetProbe(0, recheck=True)
                 state.target_probe.start()
@@ -2880,7 +2874,7 @@ def _poll_transfer():
     with _target_lock:
         transfer.finish_drain()
         route = _selected_route()
-        if not state.roll.continuing and (transfer.recovering or route != storage_location):
+        if transfer.recovering or route != storage_location:
             transfer.recovering = False
             state.target_failed = True
             state.retry_target_at = 0
@@ -2958,7 +2952,7 @@ def _discard_flat():
 
 def _poll_flat():
     if (not state.gate_empty or preview_zoom != 1 or current_screen or state.scanning
-            or state.roll.continuing or sleep_mode or state.calibration or raw_preview is None
+            or sleep_mode or state.calibration or raw_preview is None
             or state.flat_dng is not None or state.flat_failed):
         _cancel_flat()
         return
@@ -4063,7 +4057,7 @@ def shoot_raw(arg_bytes):
         status = _read_transport_status()
         if not status or not status.shooting or sequence != status.sequence:
             return
-        logging.error("Declining a pending shot without a confirmed roll. Press Start to resume.")
+        logging.error("Declining a pending shot without a confirmed roll. Press Start for a new roll.")
         _end_transport(Command.ABORT_SCAN, status.token)
         show_screen("transport-error")
         return
@@ -4081,8 +4075,6 @@ def shoot_raw(arg_bytes):
     stop_ns = time.monotonic_ns()
     request = None
     try:
-        if roll.continuing and not preview_zoom:
-            set_lamp_on()
         if roll.path_pattern is None or not os.path.isdir(os.path.dirname(roll.path_pattern)):
             raise OSError("RAWs path inaccessible")
         camera_start()
@@ -4328,7 +4320,7 @@ def say_ready():
         return False
     if not state.scanning or not check_available_disk_space():
         return False
-    if not state.roll.continuing and state.flat_dng is not None:
+    if state.flat_dng is not None:
         try:
             scan_dng.write(state.roll.path_pattern.format(0), state.flat_dng)
         except OSError:
@@ -4552,7 +4544,7 @@ def _refresh_display_name():
 def _check_pairing_file_mtimes() -> None:
     """Detect externally-written pairing files and trigger EEPROM backup when they change."""
     global _eeprom_pairing_mtimes, _eeprom_last_mtime_check
-    if state.scanning or state.transfer.draining or state.roll.continuing or _menu_active():
+    if state.scanning or state.transfer.draining or _menu_active():
         return
     now = time.monotonic()
     if now - _eeprom_last_mtime_check < EEPROM_PAIRING_MTIME_INTERVAL:
@@ -4979,19 +4971,8 @@ class ServiceCycle:
 
 
 if __name__ == '__main__':
+    argparse.ArgumentParser().parse_args()
     setup()
-
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        '--continue-at', default=-1, type=int,
-        help="continue in the previous directory on the next Start. Recheck film position after an interruption",
-        metavar="<next image no>")
-
-    args = parser.parse_args()
-
-    if args.continue_at != -1:
-        state.roll.continue_on_start(args.continue_at)
 
     stop_network_check = threading.Event()
     try:

@@ -17,7 +17,6 @@ class Roll:
         self.sequence = None
         self.path_pattern: Optional[str] = None
         self.next_frame = 0
-        self.continuing = False
         self.warmup_needed = False
         self.exposure = None
         self.disk_wait = None
@@ -27,14 +26,8 @@ class Roll:
         self._fps_history = deque(maxlen=fps_window) if fps_window > 0 else None
         self._reset_fps()
 
-    def continue_on_start(self, next_frame):
-        self.next_frame = next_frame
-        self.continuing = True
-        self.warmup_needed = True
-
     def begin(self, sequence):
-        if not self.continuing:
-            self.next_frame = 1  # Reserve frame zero even without a reference.
+        self.next_frame = 1  # Reserve frame zero even without a reference.
         self.last_progress = time.monotonic()
         self.sequence = sequence
         self._reset_fps()

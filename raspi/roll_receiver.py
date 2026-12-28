@@ -2,7 +2,6 @@
 
 import ctypes
 import errno
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -109,30 +108,6 @@ def _open_regular(path, flags):
         os.close(fd)
         raise Conflict(f"Expected a regular file at {path}")
     return fd
-
-
-def frame_numbers(folder):
-    numbers = set()
-    with os.scandir(folder) as entries:
-        for entry in entries:
-            if not FRAME.fullmatch(entry.name):
-                continue
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue  # The worker may have finished transferring this frame.
-            if not stat.S_ISREG(info.st_mode) or not info.st_size:
-                raise Conflict(f"Invalid frame at {entry.path}")
-            numbers.add(int(entry.name[:8]))
-    return numbers
-
-
-def frame_digest(path):
-    digest = hashlib.sha256()
-    with open(path, "rb", opener=_open_regular) as frame:
-        for block in iter(lambda: frame.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def reserve(name, roll_id):
@@ -260,9 +235,8 @@ def receive(request, args):
     if name:
         if not ROLL.fullmatch(name) or not re.fullmatch("[0-9a-f]{32}", roll_id):
             raise ValueError("Invalid roll")
-        if request["action"] in ("reserve", "resume"):
-            check_space(64 * 1024**2)
         if request["action"] == "reserve":
+            check_space(64 * 1024**2)
             reserved = reserve(name, roll_id)
             _check_roll(root, reserved, roll_id)
             if not request["usb"]:
@@ -276,14 +250,6 @@ def receive(request, args):
         _check_roll(root, name, roll_id)
         if not request["usb"] and str(os.stat(".").st_ino) != request.get("roll_inode"):
             raise Conflict("The reserved roll folder has been replaced")
-        if request["action"] == "resume":
-            with tempfile.TemporaryFile(dir=".") as probe:
-                probe.write(b"test")
-            numbers = frame_numbers(".")
-            # Only a frame still queued on the Pi can have two copies to compare.
-            copies = {n: frame_digest(f"{n:08d}.dng") for n in numbers.intersection(request["queued"])}
-            print(json.dumps({"numbers": list(numbers), "copies": copies}))
-            return
 
     files = request["files"]
     pattern = FRAME if name else LOG

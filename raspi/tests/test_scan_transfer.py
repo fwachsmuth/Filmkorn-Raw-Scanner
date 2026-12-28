@@ -172,50 +172,6 @@ exit 255
         self.assertFalse((self.drive / NAME / FRAME).exists())
         self.assertEqual(source.read_bytes(), b"frame")
 
-    def test_continuation_checks_both_copies_and_frame_zero(self):
-        dest = transfer.Destination(True)
-        folder = dest.reserve(self.queue, NAME)
-        (folder / "00000000.dng").write_bytes(b"flat")
-        (folder / FRAME).write_bytes(b"first")
-        transfer.drain(self.queue, True)
-        (folder / "00000002.dng").write_bytes(b"second")
-        self.assertEqual(dest.resume(self.queue, " @4K", 3), folder)
-        for resolution, frame in ((" @4K", 1), (" @4K", 4), (" @2K", 3)):
-            with self.assertRaises(transfer.Conflict):
-                dest.resume(self.queue, resolution, frame)
-        dest.reserve(self.queue, NAME)
-        with self.assertRaises(transfer.Conflict):
-            dest.resume(self.queue, " @4K", 3)
-
-    def test_resume_rejects_invalid_frames_and_disagreeing_copies(self):
-        for usb, queue in ((True, self.queue), (False, self.other)):
-            with self.subTest(usb=usb):
-                dest = transfer.Destination(usb)
-                folder = dest.reserve(queue, NAME)
-                source = folder / FRAME
-                final = self.drive / folder.name / FRAME
-                for path in (source, final):
-                    path.mkdir()
-                    with self.assertRaises(transfer.Conflict):
-                        dest.resume(queue, " @4K", 2)
-                    path.rmdir()
-                    path.symlink_to(folder / transfer.MARKER)
-                    with self.assertRaises(transfer.Conflict):
-                        dest.resume(queue, " @4K", 2)
-                    path.unlink()
-                    path.touch()
-                    with self.assertRaises(transfer.Conflict):
-                        dest.resume(queue, " @4K", 2)
-                    path.unlink()
-                source.write_bytes(b"one")
-                final.write_bytes(b"two")
-                with self.assertRaises(transfer.Conflict):
-                    dest.resume(queue, " @4K", 2)
-                self.assertEqual(source.read_bytes(), b"one")
-                self.assertEqual(final.read_bytes(), b"two")
-                final.write_bytes(b"one")
-                self.assertEqual(dest.resume(queue, " @4K", 2), folder)
-
     def test_same_timestamp_shorter_roll_never_inherits_reference_or_tail(self):
         dest = transfer.Destination(False)
         self.drive.chmod(0o700)
@@ -341,7 +297,7 @@ exit 255
             self.assertFalse(source.exists())
             self.assertFalse(error.exists())
 
-    def test_capacity_checked_at_start_resume_and_each_batch(self):
+    def test_capacity_checked_at_start_and_each_batch(self):
         for usb in (False, True):
             dest = transfer.Destination(usb)
             with patch.dict(os.environ, NO_SPACE="1"), self.assertRaisesRegex(OSError, "space"):
@@ -350,8 +306,6 @@ exit 255
             source = folder / FRAME
             source.write_bytes(b"keep")
             with patch.dict(os.environ, NO_SPACE="1"):
-                with self.assertRaisesRegex(OSError, "space"):
-                    dest.resume(self.queue, " @4K", 2)
                 with self.assertRaises(OSError):
                     transfer.drain(self.queue, usb)
             self.assertEqual(source.read_bytes(), b"keep")

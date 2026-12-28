@@ -1160,35 +1160,34 @@ class Capture(unittest.TestCase):
         scanner.arduino.write_i2c_block_data.assert_not_called()
         self.assertEqual(marker.read_text(), "a" * 32)
 
-    def test_continuation_needs_a_new_sync_after_last_frame_leaves_ram(self):
+    def test_stop_after_last_transfer_still_syncs_then_reserves_a_new_roll(self):
         cmd = scanner.Command
         state = scanner.state
-        roll = Path(scanner.RAW_DIRS_PATH) / "2026-12-22 at 14_32_05 @2K"
-        roll.mkdir()
-        (roll / scanner.scan_transfer.MARKER).write_text(json.dumps(dict(id="a" * 32, target="usb:1234")))
-        state.roll.continuing = state.transfer.draining = True
-        state.roll.next_frame = 2
-        self.assertTrue(state.transfer.hold_scan_lock())
+        suffixes = iter(("", " (2)"))
+
+        def reserve(action, name, roll_id):
+            self.assertEqual(action, "reserve")
+            return json.dumps([name[:-4] + next(suffixes) + name[-4:], "usb:1234"])
+
         with patch.multiple(scanner, storage_location=1, _usb_checked=lambda: True), \
-                patch.object(scanner.scan_transfer.Destination, "_query",
-                             return_value=json.dumps(dict(numbers=[0, 1], copies={}))), \
+                patch.object(scanner.scan_transfer.Destination, "_query", side_effect=reserve), \
                 patch.object(scanner.os, "sync") as sync:
-            scanner._poll_transfer()
-            state.transfer.flush.join(timeout=2)
             self.send(cmd.START_SCAN, 3)
-            self.assertTrue(state.scanning)
-            request = self.camera.capture_request.return_value
-            self.settled_camera(request)
-            request.save_dng.side_effect = lambda out, name: out.write(fixture()[0])
-            self.send(cmd.SHOOT_RAW, 3)
-            (roll / "00000002.dng").unlink()
-            self.send(cmd.STOP_SCAN, 4)
+            first = Path(state.roll.path_pattern).parent
+            state.roll.next_frame = 10001
+            self.send(cmd.STOP_SCAN, 3)
             scanner._poll_transfer()
-            self.assertIsNotNone(state.transfer.scan_lock)
             state.transfer.flush.join(timeout=2)
-            self.assertEqual(sync.call_count, 2)
+            self.send(cmd.START_SCAN, 4)
+            self.assertFalse(state.scanning)
             scanner._poll_transfer()
+            sync.assert_called_once()
             self.assertIsNone(state.transfer.scan_lock)
+            self.send(cmd.START_SCAN, 5)
+            self.assertTrue(state.scanning)
+            self.assertNotEqual(first, Path(state.roll.path_pattern).parent)
+            self.assertEqual(state.roll.next_frame, 1)
+            self.assertFalse(first.exists())
 
     def test_service_roll_drains_before_next_start(self):
         cmd = scanner.Command
@@ -1324,7 +1323,7 @@ class Capture(unittest.TestCase):
             self.assertFalse(state.transfer.draining)
             self.assertIsNone(state.transfer.scan_lock)
 
-    def test_startup_recovery_holds_original_network_target_and_allows_resume(self):
+    def test_startup_recovery_holds_original_network_target_until_sync(self):
         state = scanner.state
         frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
         frame.touch()
@@ -1336,31 +1335,18 @@ class Capture(unittest.TestCase):
             self.assertTrue(state.transfer.draining)
             self.assertEqual(scanner.storage_location, 0)
             self.assertFalse(state._claim_storage(scanner.Command.SCAN_REJECTED))
-            state.roll.continuing = True
-            self.assertTrue(state._claim_storage(scanner.Command.ABORT_SCAN))
-            self.assertFalse(state.transfer.draining)
             self.assertIsNotNone(state.transfer.scan_lock)
-
-    def test_recovered_target_stays_pinned_if_sync_finishes_before_continue(self):
-        state = scanner.state
-        frame = Path(scanner.RAW_DIRS_PATH) / "00000001.dng"
-        frame.touch()
-        with patch.multiple(scanner, storage_location=1, _selected_route=lambda: 1,
-                            ethernet_sync_ready=False, _is_paired=lambda: True, _is_ethernet_up=lambda: True,
-                            LSYNCD_ACTIVE_CONF=str(frame), LSYNCD_CONF_NET=str(frame.resolve())), \
-                patch.object(scanner.subprocess, "run"), patch.object(scanner.os, "sync"):
-            scanner._recover_transfer()
-            state.roll.continue_on_start(2)
             frame.unlink()
-            scanner._poll_transfer()
-            state.transfer.flush.join(timeout=2)
-            scanner._poll_transfer()
+            with patch.object(scanner.os, "sync"):
+                scanner._poll_transfer()
+                state.transfer.flush.join(timeout=2)
+                self.assertFalse(state._claim_storage(scanner.Command.SCAN_REJECTED))
+                scanner._poll_transfer()
             self.assertFalse(state.transfer.draining)
+            self.assertFalse(state.transfer.recovering)
             self.assertIsNone(state.transfer.scan_lock)
-            self.assertIs(scanner._poll_target(1), scanner.TargetOutcome.BUSY)
-            self.assertEqual(scanner.storage_location, 0)
-            self.assertTrue(state._claim_storage(scanner.Command.ABORT_SCAN))
-            self.assertIsNotNone(state.transfer.scan_lock)
+            self.assertTrue(state.target_failed)
+            self.assertFalse(state._claim_storage(scanner.Command.SCAN_REJECTED))
 
     def test_unreadable_queue_blocks_target_changes_and_keeps_lock(self):
         queue = Path(scanner.RAW_DIRS_PATH)
@@ -1729,21 +1715,13 @@ class Capture(unittest.TestCase):
             self.assertIsNone(scanner.state.flat_dng)
             self.assertFalse(scanner.state.gate_empty)
 
-    def test_no_flat_with_sensor_disabled_or_existing_sequence(self):
+    def test_no_flat_with_sensor_disabled(self):
         cmd = scanner.Command
         self.send(cmd.LAMP_ON)
         with patch.object(scanner, "filmend_stored_idx", 2):
             self.send(cmd.SET_INITVALUES, 450)
             self.send(cmd.IDLE)
             self.assertIsNone(scanner.state.flat_capture)
-        scanner.state.roll.continuing = True
-        scanner.state.roll.next_frame = 73
-        self.send(cmd.SHOW_INSERT_FILM)
-        self.send(cmd.IDLE)
-        self.assertIsNone(scanner.state.flat_capture)
-        with patch.object(scanner.state, "set_raws_path"):
-            self.send(cmd.START_SCAN)
-        self.assertEqual(scanner.state.roll.next_frame, 73)
 
     def test_flat_cannot_overwrite_an_existing_file(self):
         cmd = scanner.Command
@@ -2295,7 +2273,6 @@ class Capture(unittest.TestCase):
         scanner.arduino.write_i2c_block_data.assert_not_called()
 
     def test_pending_shot_without_start_cannot_adopt_a_roll(self):
-        scanner.state.roll.continuing = True
         scanner.shutter_speed = 10000
         scanner.state.set_raws_path = MagicMock()
         with self.assertLogs(level="ERROR"):

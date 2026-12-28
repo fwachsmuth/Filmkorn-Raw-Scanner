@@ -144,13 +144,13 @@ Choose USB to scan to a drive mounted at `/mnt/usb`. When the selected destinati
 
 During lamp warmup the Pi reserves the roll directory on the destination. If `2026-12-22 at 14_32_05 @4K` already exists, it tries `2026-12-22 at 14_32_05 (2) @4K`, then `(3)` and so on. The Pi and destination store the same UUID in a hidden `.filmkorn-roll` file. An existing folder without an ID belongs to an earlier scan and stays untouched.
 
-The Pi records the USB filesystem UUID or the Mac volume UUID and scan folder ID with the roll in RAM. The receiver checks the destination on every batch and on resume. Existing Mac pairings learn the destination identity on the first successful connection test or scan reservation. If you replace that drive or folder, select it again in the pairing app.
+The Pi records the USB filesystem UUID or the Mac volume UUID and scan folder ID with the roll in RAM. The receiver checks the destination on every batch. Existing Mac pairings learn the destination identity on the first successful connection test or scan reservation. If you replace that drive or folder, select it again in the pairing app.
 
-A new or resumed scan needs at least 64 MiB free on the destination. Each batch needs space for its files plus 4 MiB. The scanner keeps checking RAM separately.
+A new scan needs at least 64 MiB free on the destination. Each batch needs space for its files plus 4 MiB. The scanner keeps checking RAM separately.
 
 lsyncd starts `scan_transfer.py` at startup and when the RAM disk changes. The worker sends closed frames in batches. `roll_receiver.py` runs locally for USB or travels with the SSH command to the Mac. It checks the ID, stages the files in the reserved folder and publishes each DNG with an exclusive rename. A retry can reuse a frame only if the bytes match. The Pi removes the source files after the receiver confirms the batch.
 
-If the folder or a frame conflicts, the scanner stops and keeps pending frames in RAM. Leave it powered on. Reconnect the original destination or move the conflicting file aside after inspecting both copies. The worker retries after two seconds, doubling the wait up to 30 seconds. The scanner shows the current target and pending file count while the queue drains. Wait for the final sync before starting another roll, changing targets or putting the scanner to sleep. Manual `--continue-at` requires one matching roll, the same resolution and the next frame number across RAM and the destination. After an interruption, check film position and press Start. The scanner rejects a pending shot from an earlier session.
+If the folder or a frame conflicts, the scanner stops and keeps pending frames in RAM. Leave it powered on. Reconnect the original destination or move the conflicting file aside after inspecting both copies. The worker retries after two seconds, doubling the wait up to 30 seconds. The scanner shows the current target and pending file count while the queue drains. Wait for the final sync before starting another roll, changing targets or putting the scanner to sleep. Stop ends the roll. Start always reserves a new folder. If the RAM disk fills, the scanner pauses and carries on with the same roll once there’s enough room. The scanner rejects a pending shot from an earlier session.
 
 ---
 

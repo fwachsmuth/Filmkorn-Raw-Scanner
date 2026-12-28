@@ -85,14 +85,13 @@ class TransferQueue:
     def begin_scan(self):
         if not self.hold_scan_lock():
             return False
-        # A sync that started before this continuation cannot cover its new frames.
         self.flush = None
         self.pending_count = 0
         self.draining = False
         return True
 
-    def check_after_stop(self, root, raws_path, *, continuing):
-        self.draining = self.draining or continuing or has_pending_files(root) or bool(
+    def check_after_stop(self, root, raws_path):
+        self.draining = self.draining or has_pending_files(root) or bool(
             raws_path and (Path(raws_path).parent / scan_transfer.MARKER).exists())
 
     def poll(self, root):
