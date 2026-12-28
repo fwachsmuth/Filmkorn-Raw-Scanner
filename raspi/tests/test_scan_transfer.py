@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import scan_transfer as transfer
+from roll_receiver import clip_prefix
 from pairing import manage
 
 
@@ -68,6 +69,10 @@ exit 255
 
         stack.enter_context(patch.object(transfer.Destination, "_command", command))
 
+    def output(self, folder, name=FRAME, part=1):
+        prefix = clip_prefix(transfer.identity(folder), part)
+        return self.drive / folder.name / f"Part {part:02d}" / (prefix + name)
+
     def test_mac_probe_distinguishes_a_missing_or_replaced_folder_and_free_space(self):
         dest = transfer.Destination(False)
         def result(writable=True):
@@ -101,15 +106,115 @@ exit 255
                 if not usb:
                     self.assertEqual({a.name, b.name}, {SECOND, NAME.replace(" @", " (3) @")})
                 self.assertNotEqual(transfer.identity(a), transfer.identity(b))
+                self.assertNotEqual(self.output(a).name, self.output(b).name)
                 (a / FRAME).write_bytes(b"one")
                 (b / FRAME).write_bytes(b"two")
                 list(pool.map(lambda q: transfer.drain(q, usb), (self.queue, self.other)))
                 for folder, data in ((a, b"one"), (b, b"two")):
                     final = self.drive / folder.name
                     self.assertEqual(transfer.identity(folder), transfer.identity(final))
-                    self.assertEqual((final / FRAME).read_bytes(), data)
+                    self.assertEqual(self.output(folder).read_bytes(), data)
                     self.assertFalse((folder / FRAME).exists())
         self.assertEqual((legacy / FRAME).read_bytes(), b"old")
+
+    def test_parts_and_continuous_numbers_with_and_without_reference(self):
+        for usb, resolution in ((True, "@4K"), (False, "@2K")):
+            for flat in (False, True):
+                with self.subTest(usb=usb, flat=flat):
+                    dest = transfer.Destination(usb)
+                    folder = dest.reserve(self.queue, NAME.replace("@4K", resolution))
+                    roll = self.drive / folder.name
+                    groups = {1: [1, 9999, 10000], 2: [10001, 10002, 20000], 3: [20001],
+                              7: [60001, 65535, 65536], 100: [990001], 10000: [99990001, 99999999]}
+                    if flat:
+                        groups[1].insert(0, 0)
+                    for numbers in groups.values():
+                        for n in numbers:
+                            (folder / f"{n:08d}.dng").write_text(str(n))
+                    self.assertFalse(any(p.is_dir() for p in folder.iterdir()))
+                    batches = [[int(p.stem) for p in paths] for *_, paths in transfer.batches(self.queue)]
+                    self.assertEqual(batches, list(groups.values()))
+                    transfer.drain(self.queue, usb)
+                    self.assertEqual(list(folder.iterdir()), [folder / transfer.MARKER])
+                    self.assertFalse(list(roll.glob("*.dng")))
+                    self.assertEqual({p.name for p in roll.iterdir() if p.is_dir()},
+                                     {f"Part {part:02d}" for part in groups})
+                    prefix = self.output(folder).name
+                    self.assertRegex(prefix, r"^R[A-Z2-7]{3}-P01_[A-Z2-7]{3}_00000001\.dng$")
+                    code, suffix = prefix[:4], prefix.split("_")[1]
+                    for part, numbers in groups.items():
+                        frames = sorted((roll / f"Part {part:02d}").glob("*.dng"))
+                        self.assertEqual([p.name for p in frames],
+                                         [f"{code}-P{part:02d}_{suffix}_{n:08d}.dng" for n in numbers])
+                        self.assertEqual([int(p.read_text()) for p in frames], numbers)
+
+    def test_retry_at_part_boundary_after_disconnect_and_lost_receipt(self):
+        for usb in (True, False):
+            with self.subTest(usb=usb):
+                folder = transfer.Destination(usb).reserve(self.queue, NAME)
+                for n in (1, 10000, 10001, 10002):
+                    (folder / f"{n:08d}.dng").write_text(str(n))
+                run = subprocess.run
+                calls = []
+
+                def interrupt(*args, **kwargs):
+                    calls.append(1)
+                    if len(calls) == 2:
+                        raise OSError("disconnected")
+                    result = run(*args, **kwargs)
+                    self.assertIn("published ", result.stderr)
+                    if len(calls) == 3:
+                        result.stderr = ""
+                    return result
+
+                with patch.object(subprocess, "run", interrupt):
+                    with self.assertRaisesRegex(OSError, "disconnected"):
+                        transfer.drain(self.queue, usb)
+                    self.assertEqual(sorted(p.name for p in folder.glob("*.dng")),
+                                     ["00010001.dng", "00010002.dng"])
+                    self.assertFalse((self.drive / folder.name / "Part 02").exists())
+                    last = self.output(folder, "00010000.dng")
+                    self.assertEqual(last.read_text(), "10000")
+                    with self.assertRaisesRegex(OSError, "receipt"):
+                        transfer.drain(self.queue, usb)
+                    first = self.output(folder, "00010001.dng", 2)
+                    self.assertEqual(first.read_text(), "10001")
+                    self.assertTrue((folder / "00010001.dng").exists())
+                    before = [p.stat().st_ino for p in (last, first)]
+                    transfer.drain(self.queue, usb)
+                    self.assertEqual([p.stat().st_ino for p in (last, first)], before)
+                    self.assertEqual(list(folder.glob("*.dng")), [])
+                    self.assertEqual(len(list((self.drive / folder.name).rglob("*.dng"))), 4)
+
+    def test_missing_swapped_or_linked_part_keeps_queued_frames(self):
+        for usb in (True, False):
+            folder = transfer.Destination(usb).reserve(self.queue, NAME)
+            (folder / FRAME).write_bytes(b"first")
+            transfer.drain(self.queue, usb)
+            part = self.drive / folder.name / "Part 01"
+            saved = part.rename(part.with_name("saved"))
+            source = folder / "00000002.dng"
+            source.write_bytes(b"second")
+            with self.assertRaises(transfer.Conflict):
+                transfer.drain(self.queue, usb)
+            part.symlink_to(saved, target_is_directory=True)
+            with self.assertRaises(transfer.Conflict):
+                transfer.drain(self.queue, usb)
+            part.unlink()
+            saved.rename(part)
+            source.rename(folder / "00010001.dng")
+            second = part.with_name("Part 02")
+            second.mkdir()
+            for marked in (False, True):
+                if marked:
+                    shutil.copy(part / transfer.MARKER, second / transfer.MARKER)
+                with self.assertRaises(transfer.Conflict):
+                    transfer.drain(self.queue, usb)
+                self.assertEqual((folder / "00010001.dng").read_bytes(), b"second")
+                self.assertFalse(list(second.glob("*.dng")))
+            shutil.rmtree(second)
+            transfer.drain(self.queue, usb)
+            self.assertEqual(self.output(folder, "00010001.dng", 2).read_bytes(), b"second")
 
     def test_usb_conflict_and_retry(self):
         self.check_conflict(True)
@@ -121,7 +226,9 @@ exit 255
         folder = transfer.Destination(usb).reserve(self.queue, NAME)
         self.assertEqual(folder.name, NAME)
         source = folder / FRAME
-        output = self.drive / NAME / FRAME
+        (folder / "00000000.dng").write_bytes(b"flat")
+        transfer.drain(self.queue, usb)
+        output = self.output(folder)
         for data in (b"old", b"longer"):
             source.write_bytes(b"new")
             output.write_bytes(data)
@@ -151,7 +258,7 @@ exit 255
         with patch.object(subprocess, "run", drop_reply), self.assertRaises(OSError):
             transfer.drain(self.queue, False)
         self.assertEqual(source.read_bytes(), b"frame")
-        self.assertEqual((self.drive / NAME / FRAME).read_bytes(), b"frame")
+        self.assertEqual(self.output(folder).read_bytes(), b"frame")
         transfer.drain(self.queue, False)
         self.assertFalse(source.exists())
 
@@ -169,7 +276,7 @@ exit 255
         (folder / transfer.MARKER).unlink()
         with self.assertRaises(transfer.Conflict):
             transfer.drain(self.queue, False)
-        self.assertFalse((self.drive / NAME / FRAME).exists())
+        self.assertFalse(any((self.drive / NAME).rglob("*.dng")))
         self.assertEqual(source.read_bytes(), b"frame")
 
     def test_same_timestamp_shorter_roll_never_inherits_reference_or_tail(self):
@@ -185,26 +292,29 @@ exit 255
             transfer.drain(self.queue, False)
             self.assertEqual(list(folder.glob("*.dng")), [])
         for name, result in ((NAME, [10, 11, 12, 13]), (SECOND, [21, 22])):
-            frames = sorted((self.drive / name).glob("*.dng"))
+            frames = sorted((self.drive / name / "Part 01").glob("*.dng"))
             self.assertEqual([p.read_bytes()[-1] for p in frames], result)
         self.assertEqual(self.drive.stat().st_mode & 0o7777, 0o700)
 
     def test_conflict_after_partial_publication_retries_without_replacing(self):
         folder = transfer.Destination(True).reserve(self.queue, NAME)
-        final = self.drive / NAME
+        (folder / "00000000.dng").write_bytes(b"flat")
+        transfer.drain(self.queue, True)
+        first = self.output(folder)
         (folder / FRAME).write_bytes(b"first")
         other = "00000002.dng"
         (folder / other).write_bytes(b"second")
-        (final / other).write_bytes(b"original")
+        second = self.output(folder, other)
+        second.write_bytes(b"original")
         with self.assertRaises(transfer.Conflict):
             transfer.drain(self.queue, True)
-        self.assertEqual((final / other).read_bytes(), b"original")
+        self.assertEqual(second.read_bytes(), b"original")
         self.assertEqual((folder / other).read_bytes(), b"second")
-        inode = (final / FRAME).stat().st_ino
-        (final / other).rename(final / "saved")
+        inode = first.stat().st_ino
+        second.rename(second.with_name("saved"))
         transfer.drain(self.queue, True)
-        self.assertEqual((final / FRAME).stat().st_ino, inode)
-        self.assertEqual((final / other).read_bytes(), b"second")
+        self.assertEqual(first.stat().st_ino, inode)
+        self.assertEqual(second.read_bytes(), b"second")
         self.assertEqual(list(folder.glob("*.dng")), [])
 
     def test_source_replaced_while_waiting_for_receipt(self):
@@ -223,7 +333,7 @@ exit 255
         with patch.object(subprocess, "run", replace_before_reply), self.assertRaises(transfer.Conflict):
             transfer.drain(self.queue, False)
         self.assertEqual(source.read_bytes(), b"new")
-        self.assertEqual((self.drive / NAME / FRAME).read_bytes(), b"original")
+        self.assertEqual(self.output(folder).read_bytes(), b"original")
 
     def test_tools_are_not_sent_to_a_replacement_scan_folder(self):
         import usb_resources
@@ -244,7 +354,7 @@ exit 255
         with self.assertRaises(transfer.Conflict):
             transfer.drain(self.queue, False)
         self.assertEqual((folder / FRAME).read_bytes(), b"keep")
-        self.assertFalse((self.drive / NAME / FRAME).exists())
+        self.assertFalse(any((self.drive / NAME).rglob("*.dng")))
 
     def test_replacement_drive_with_copied_marker(self):
         for usb in (False, True):
@@ -257,7 +367,7 @@ exit 255
                 shutil.copytree(old, self.drive)
                 with patch.dict(os.environ, USB_UUID="ABCD-9999"), self.assertRaises(transfer.Conflict):
                     transfer.drain(self.queue, usb)
-                self.assertFalse((self.drive / folder.name / FRAME).exists())
+                self.assertFalse(any((self.drive / folder.name).rglob("*.dng")))
                 self.assertTrue(source.exists())
                 if not usb:
                     with self.assertRaises(transfer.Conflict):
@@ -272,7 +382,7 @@ exit 255
             folder = transfer.Destination(usb).reserve(self.queue, NAME)
             source = folder / FRAME
             source.write_bytes(b"frame")
-            final = self.drive / folder.name / FRAME
+            final = self.output(folder)
             error = self.queue.parent / "error"
             send = transfer.Destination.send
             waits = []
@@ -337,6 +447,6 @@ exit 255
         with patch.object(subprocess, "run", wraps=subprocess.run) as run:
             transfer.drain(self.queue, False)
         self.assertEqual(run.call_count, 2)
-        self.assertEqual(len(list((self.drive / NAME).glob("*.dng"))), 13)
+        self.assertEqual(len(list((self.drive / NAME / "Part 01").glob("*.dng"))), 13)
         self.assertEqual((folder / "unfinished.part").read_bytes(), b"partial")
         self.assertFalse((self.drive / NAME / "unfinished.part").exists())

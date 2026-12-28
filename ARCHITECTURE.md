@@ -32,7 +32,7 @@ In preview, the left 80 pixels show shutter speed, lock and FFC or the focus zoo
 
 Only the scanner loop presents panels. The camera callback publishes histogram measurements and never waits for a UI redraw. Picamera2 continues to drive the camera plane. The wide overlay reuses two framebuffers and switches back to Picamera2’s standard overlay when the panel closes.
 
-Changing the film exposure keeps the reference. Changing resolution clears it. The scanner can take another while the gate is empty. When you start a scan, the Pi saves the reference as `00000000.dng` and clears it from RAM. The first film frame is always `00000001.dng`, even if you skipped the reference. With the film sensor disabled, scans start at frame 1 without a reference.
+Changing the film exposure keeps the reference. Changing resolution clears it. The scanner can take another while the gate is empty. When you start a scan, the Pi queues the reference as `00000000.dng` and clears the preview copy. The first film frame is always number 1, even if you skipped the reference. With the film sensor disabled, scans start at frame 1 without a reference.
 
 ### EEPROM backup
 
@@ -146,9 +146,13 @@ During lamp warmup the Pi reserves the roll directory on the destination. If `20
 
 The Pi records the USB filesystem UUID or the Mac volume UUID and scan folder ID with the roll in RAM. The receiver checks the destination on every batch. Existing Mac pairings learn the destination identity on the first successful connection test or scan reservation. If you replace that drive or folder, select it again in the pairing app.
 
+The Pi queues eight-digit DNG filenames in one flat RAM folder per scan. On USB and on the Mac, each roll has a **Part 01** folder for film frames 1 through 10,000 and the optional frame zero. **Part 02** starts at 10,001. The Pi chooses the part from the frame number and ends each transfer batch at the part boundary. A pause or retry keeps the same names.
+
+For example, `Part 01/RTZ3-P01_DAZ_00010000.dng` is followed by `Part 02/RTZ3-P02_DAZ_00010001.dng`. The Pi takes six Base32 characters from the roll UUID. The first three and the part number fit under a small Resolve thumbnail. The other three help distinguish rolls that share a short code. The receiver checks the full roll ID and a separate ID derived from the roll and part for each part folder. Only the batch containing the first frame of a part can create it.
+
 A new scan needs at least 64 MiB free on the destination. Each batch needs space for its files plus 4 MiB. The scanner keeps checking RAM separately.
 
-lsyncd starts `scan_transfer.py` at startup and when the RAM disk changes. The worker sends closed frames in batches. `roll_receiver.py` runs locally for USB or travels with the SSH command to the Mac. It checks the ID, stages the files in the reserved folder and publishes each DNG with an exclusive rename. A retry can reuse a frame only if the bytes match. The Pi removes the source files after the receiver confirms the batch.
+lsyncd starts `scan_transfer.py` at startup and when the RAM disk changes. The worker sends closed frames in batches. `roll_receiver.py` runs locally for USB or travels with the SSH command to the Mac. It checks the ID, stages the files inside the part folder and publishes each DNG with an exclusive rename. A retry can reuse a frame only if the bytes match. The Pi removes the source files after the receiver confirms the batch.
 
 If the folder or a frame conflicts, the scanner stops and keeps pending frames in RAM. Leave it powered on. Reconnect the original destination or move the conflicting file aside after inspecting both copies. The worker retries after two seconds, doubling the wait up to 30 seconds. The scanner shows the current target and pending file count while the queue drains. Wait for the final sync before starting another roll, changing targets or putting the scanner to sleep. Stop ends the roll. Start always reserves a new folder. If the RAM disk fills, the scanner pauses and carries on with the same roll once there’s enough room. The scanner rejects a pending shot from an earlier session.
 
@@ -219,7 +223,7 @@ sequenceDiagram
         Pi->>Controller: I2C → CMD_READY_FRAME(n + 1)
     end
 
-    Note over Disk: lsyncd watches /mnt/ramdisk/<br/>rsync stages a batch on host or USB<br/>Pi releases RAM after publication
+    Note over Disk: lsyncd watches /mnt/ramdisk/<br/>rsync stages one batch within a part on host or USB<br/>Pi releases RAM after publication
 
     alt Film end detected
         Controller->>Controller: Film-end sensor triggers<br/>stop scanning
@@ -246,12 +250,12 @@ Low space pauses READY while the Pi continues polling for STOP. The Pi ends the 
 
 ### Key timing detail
 
-Before opening or resuming a roll, the Pi samples the resolution switch twice, 20 ms apart, and checks the sensor mode and unpacked 12-bit GRBG stream. Each saved request and DNG must match the selected dimensions. The first accepted frame sets the measured shutter for that scan. Later frames must match it at unity analogue gain.
+Before opening a roll, the Pi samples the resolution switch twice, 20 ms apart, and checks the sensor mode and unpacked 12-bit GRBG stream. Each saved request and DNG must match the selected dimensions. The first accepted frame sets the measured shutter for that scan. Later frames must match it at unity analogue gain.
 
 Camera requests for a shot share a 4.5-second deadline, including warmup. Before saving, the Pi checks that the controller still reports the same roll and frame with the lamp on. STOP can finish an already exposed frame while the lamp stays on.
 
 The camera runs continuously with four buffers. A frame delivered after the motor stops may still show moving film. The Pi records the monotonic time when it receives `SHOOT_RAW`. It subtracts the measured exposure duration from `SensorTimestamp` to estimate when the first row started exposing. That row must start at least 20 ms after the command. If the camera keeps returning unusable timestamps or the wrong exposure, the Pi stops the scan without advancing.
 
-The scanner discards five camera frames on the first shot after starting or resuming a scan. For subsequent shots it skips one frame at 4K and none at 2K before checking the exposure start time.
+The scanner discards five camera frames on the first shot of a scan. For subsequent shots it skips one frame at 4K and none at 2K before checking the exposure start time.
 
 On 64-bit Raspberry Pi systems, the scanner builds a small NEON routine at startup and checks its packed bytes against PiDNG. If the compiler is missing or the check fails, PiDNG keeps its own packer. Both paths finish writing the DNG to the RAM disk before the controller can advance again.

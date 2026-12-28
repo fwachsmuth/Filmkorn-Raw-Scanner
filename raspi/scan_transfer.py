@@ -1,5 +1,6 @@
 """Reserve rolls before capture and transfer closed files in lsyncd batches."""
 
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import time
 import uuid
 
 from pairing import manage
-from roll_receiver import Conflict, FRAME, LOG, MARKER, ROLL, identity, queued_target
+from roll_receiver import Conflict, FRAME, LOG, MARKER, ROLL, frame_part, identity, queued_target
 
 RECEIVER = Path(__file__).with_name("roll_receiver.py")
 USB = Path("/mnt/usb")
@@ -104,6 +105,7 @@ class Destination:
             raise Conflict("Unexpected file in scan queue")
         files = {p.name: s.st_size for p, s in snapshot.items()}
         cmd = self._command("receive", name, roll_id, source=str(source), files=files,
+                            part=frame_part(paths[0].name) if name else None,
                             batch=batch, folder=source if name else None)
         if not self.usb:
             cmd = ["rsync", "-tW", "--protect-args", "--timeout=60", "-e", shlex.join(self.ssh),
@@ -134,8 +136,11 @@ def batches(queue):
             if frames:
                 roll_id = identity(folder)
                 limit = BATCH_FRAMES[folder.name[-3:]]
-                for start in range(0, len(frames), limit):
-                    yield folder, folder.name, roll_id, frames[start:start + limit]
+                # Finish and acknowledge one part before sending the next.
+                for _, group in groupby(frames, key=lambda p: frame_part(p.name)):
+                    part = list(group)
+                    for start in range(0, len(part), limit):
+                        yield folder, folder.name, roll_id, part[start:start + limit]
 
 
 def drain(queue, usb):

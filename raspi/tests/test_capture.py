@@ -1057,6 +1057,37 @@ class Capture(unittest.TestCase):
         self.assertIsNone(scanner.state.transfer.scan_lock)
         scanner._end_transport.assert_called_once_with(scanner.Command.ACK_STOP, self.token)
 
+    def test_ram_pause_between_parts_keeps_the_roll_and_frame_number(self):
+        state = scanner.state
+        info = MagicMock(f_frsize=1, f_bavail=230_000_000, f_blocks=256 * 1024**2)
+        request = self.camera.capture_request.return_value
+        self.settled_camera(request)
+        state.flat_dng = b"reference"
+        with patch.multiple(scanner, storage_location=1, _usb_checked=lambda: True,
+                            check_available_disk_space=disk_space,
+                            save_scan_dng=lambda request, name: Path(name).touch()), \
+                patch.object(scanner.os, "statvfs", return_value=info), \
+                patch.object(scanner.scan_transfer.Destination, "_query",
+                             side_effect=lambda action, name, roll_id: json.dumps([name, "usb:1234"])) as reserve:
+            self.send(scanner.Command.START_SCAN, 9)
+            roll = Path(state.roll.path_pattern).parent
+            state.roll.next_frame = 10000
+            info.f_bavail = 90_000_000
+            self.send(scanner.Command.SHOOT_RAW, 9)
+            self.assertIsNotNone(state.roll.disk_wait)
+            self.assertEqual(state.roll.next_frame, 10001)
+            info.f_bavail = 230_000_000
+            state.roll.disk_wait.next_check = 0
+            self.send(scanner.Command.SHOOT_RAW, 9)  # Controller still waiting for READY.
+            self.assertIsNone(state.roll.disk_wait)
+            self.send(scanner.Command.SHOOT_RAW, 10)
+            reserve.assert_called_once()
+            self.assertEqual(state.roll.next_frame, 10002)
+            self.assertEqual((roll / "00000000.dng").read_bytes(), b"reference")
+            batches = scanner.scan_transfer.batches(Path(scanner.RAW_DIRS_PATH))
+            self.assertEqual([[p.name for p in paths] for *_, paths in batches],
+                             [["00000000.dng", "00010000.dng"], ["00010001.dng"]])
+
     def test_disk_critical_and_stalled_both_abort_without_ready(self):
         scanner.state.set_raws_path = MagicMock()
         info = MagicMock(f_frsize=1, f_blocks=256 * 1024**2)

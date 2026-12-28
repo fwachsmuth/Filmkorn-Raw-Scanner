@@ -1,5 +1,6 @@
 """Receive a batch on USB or over SSH. Runs in a private process on either machine."""
 
+import base64
 import ctypes
 import errno
 import json
@@ -18,11 +19,24 @@ import uuid
 MARKER = ".filmkorn-roll"
 ROLL = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} at [0-9]{2}_[0-9]{2}_[0-9]{2}(?: \([0-9]+\))? @[24]K")
 FRAME = re.compile(r"[0-9]{8}\.dng")
+PART_SIZE = 10_000
 LOG = re.compile(r"scan-log-[0-9]{8}-[0-9]{4}\.zip")
 
 
 class Conflict(Exception):
     """The queue and destination disagree. Keep the originals for inspection."""
+
+
+def frame_part(filename):
+    # Frame zero is the optional empty gate. It takes no picture slot.
+    return (max(1, int(filename[:8])) - 1) // PART_SIZE + 1
+
+
+def clip_prefix(roll_id, part):
+    # Narrow Resolve thumbnails show only the first eight characters.
+    # Keep the remaining roll digits after the part to distinguish similar rolls.
+    code = base64.b32encode(bytes.fromhex(roll_id))[:6].decode("ascii")
+    return f"R{code[:3]}-P{part:02d}_{code[3:]}_"
 
 
 def _marker(folder):
@@ -136,17 +150,48 @@ def _enter(name):
         os.close(fd)
 
 
-def _check_roll(root, name, roll_id):
+def _check_roll(root, name, roll_id, part=None):
+    roll = Path("..") if part else Path(".")
     try:
-        if (not os.path.samefile(".", os.path.join(root, name))
+        if (not os.path.samestat(roll.stat(), os.lstat(os.path.join(root, name)))
                 or os.stat(".").st_dev != os.stat(root).st_dev
-                or _marker(Path(".")) != (roll_id, None)):
+                or _marker(roll) != (roll_id, None)):
             raise Conflict(f"Different roll at {name}")
+        if part and (not os.path.samestat(os.stat("."), (roll / part).lstat())
+                     or _marker(Path(".")) != (_part_id(roll_id, part), None)):
+            raise Conflict(f"Different folder at {name}/{part}")
     except FileNotFoundError as exc:
         raise Conflict(f"Missing roll at {name}") from exc
 
 
-def _publish(source, name):
+def _part_id(roll_id, part):
+    return uuid.uuid5(uuid.UUID(hex=roll_id), part).hex
+
+
+def _enter_part(roll_id, number, files):
+    part = f"Part {number:02d}"
+    first = (number - 1) * PART_SIZE + 1
+    # Only the first batch can start a part. Publish the marker and directory
+    # together so an interrupted transfer can't leave an unmarked part.
+    if f"{first:08d}.dng" in files or (number == 1 and "00000000.dng" in files):
+        with tempfile.TemporaryDirectory(dir=".", prefix=".filmkorn-") as stage:
+            new = Path(stage) / part
+            new.mkdir()
+            (new / MARKER).write_text(_part_id(roll_id, part))
+            try:
+                _rename_exclusive(new, part)
+            except FileExistsError:
+                pass  # A retry must pass the same ID checks as any other batch.
+    try:
+        _enter(part)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            raise
+        raise Conflict(f"Missing or invalid folder at {part}") from exc
+    return part
+
+
+def _rename_exclusive(source, name):
     # exFAT has no hard links. Both operations fail atomically if the name exists.
     libc = ctypes.CDLL(None, use_errno=True)
     src, dst = os.fsencode(source), os.fsencode(name)
@@ -154,11 +199,17 @@ def _publish(source, name):
         result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
     else:
         result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
-    if not result:
-        return
-    error = ctypes.get_errno()
-    if error != errno.EEXIST:
+    if result:
+        error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), name)
+
+
+def _publish(source, name):
+    try:
+        _rename_exclusive(source, name)
+        return
+    except FileExistsError:
+        pass
 
     # A lost acknowledgement can leave two complete copies of the same frame.
     if not stat.S_ISREG(os.lstat(name).st_mode):
@@ -253,9 +304,16 @@ def receive(request, args):
 
     files = request["files"]
     pattern = FRAME if name else LOG
-    if not files or not all(pattern.fullmatch(p) for p in files):
+    if request["action"] != "receive" or not files or not all(pattern.fullmatch(p) for p in files):
         raise ValueError("Invalid batch")
     check_space(sum(files.values()) + 4 * 1024**2)
+    if name:
+        number = request["part"]
+        if any(frame_part(filename) != number for filename in files):
+            raise ValueError("Wrong part for this batch")
+        prefix = clip_prefix(roll_id, number)
+        part = _enter_part(roll_id, number, files)
+        _check_roll(root, name, roll_id, part)
     # Keep the working directory on this mount, even across a lazy unmount.
     stage = Path(".filmkorn-" + uuid.uuid4().hex)
     stage.mkdir(mode=0o700)
@@ -264,20 +322,20 @@ def receive(request, args):
             args = ["-tW", "--", *[os.path.join(request["source"], p) for p in files], "."]
         subprocess.run([request["rsync"], *args], cwd=stage, check=True)
         if name:
-            _check_roll(root, name, roll_id)
+            _check_roll(root, name, roll_id, part)
         for filename, size in files.items():
             source = stage / filename
             info = source.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_size != size:
                 raise OSError(f"Incomplete transfer of {filename}")
             if name:
-                _publish(source, filename)
+                _publish(source, prefix + filename)
             else:
                 # The log exporter uses minute precision. Two exports in one
                 # minute must never block the next scan.
                 _publish_log(source)
         if name:
-            _check_roll(root, name, roll_id)
+            _check_roll(root, name, roll_id, part)
     finally:
         shutil.rmtree(stage)
     # stdout carries the rsync protocol. The sender needs a separate positive

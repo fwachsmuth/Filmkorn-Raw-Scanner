@@ -3727,7 +3727,7 @@ def _recover_transfer():
         state.target_failed = True
         return
     storage_location = int(active == LSYNCD_CONF_LOCAL)
-    # Resume validates the original destination again before exposing a frame.
+    # Keep the original route until the worker has drained the queue.
     ethernet_sync_ready = active == LSYNCD_CONF_NET
     try:
         subprocess.run(["sudo", "systemctl", "restart", "filmkorn-lsyncd.service"],
