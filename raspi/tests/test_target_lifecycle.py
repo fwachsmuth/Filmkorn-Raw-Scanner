@@ -55,12 +55,16 @@ class Lifecycle(unittest.TestCase):
             subprocess.run(claim, check=True)
 
     def test_host_test_uses_pinned_ethernet_and_has_deadline(self):
-        with patch.multiple(pi, _read_user_and_host=lambda: "user@mac.local",
-                            _read_scan_destination=lambda: "/Volumes/My Film", _is_paired=lambda: True), \
+        with tempfile.TemporaryDirectory() as temp, patch.object(pi, "_is_paired", return_value=True), \
+                patch.object(pi.ethernet_recovery, "link_issue", return_value=None), \
+                patch.multiple(pi.manage, APP=Path(temp), SSH=Path(temp)), \
                 patch.object(pi.manage, "is_paired", return_value=True) as paired, \
                 patch.object(pi.subprocess, "run") as run:
+            (Path(temp) / ".user_and_host").write_text("user@mac.local")
+            (Path(temp) / ".scan_destination").write_text("/Volumes/My Film")
             run.return_value.returncode = 0
-            self.assertEqual(pi._validate_host_target(), [])
+            run.return_value.stdout = "ready\n"
+            self.assertIsNone(pi._validate_host_target())
             paired.assert_called_once_with("user@mac.local", "/Volumes/My Film")
             command = run.call_args.args[0]
             self.assertEqual(command[0], "ssh")
@@ -68,14 +72,13 @@ class Lifecycle(unittest.TestCase):
             self.assertIn("StrictHostKeyChecking=yes", command)
             self.assertLessEqual(run.call_args.kwargs["timeout"], 10)
             run.side_effect = subprocess.TimeoutExpired(command, 10)
-            with self.assertLogs(level="WARNING"):
-                self.assertEqual(pi._validate_host_target(), ["ssh"])
+            self.assertEqual(pi._validate_host_target(), "mac-unreachable")
 
     def test_paired_host_check_blocks_start_without_a_false_stall(self):
         state = pi.State()
         state.transfer.busy = MagicMock(return_value=False)
         state.target_failed = True
-        probe = MagicMock(target=0, available=False)
+        probe = MagicMock(target=0, available=False, error_screen="mac-unreachable")
         probe.is_alive.return_value = True
         screens = []
 
@@ -102,14 +105,14 @@ class Lifecycle(unittest.TestCase):
             self.assertIsNone(pi.storage_location)
             probe.is_alive.return_value = False
             pi._poll_target(3)
-            self.assertEqual(screens[-1], "storage-error")
+            self.assertEqual(screens[-1], "mac-unreachable")
             pi._poll_target(5)
-            self.assertEqual(screens, ["checking-host", "storage-error"])
+            self.assertEqual(screens, ["checking-host", "mac-unreachable"])
             probe.available = True
             self.assertIs(pi._poll_target(6), pi.TargetOutcome.ACTIVE)
             self.assertEqual(screens[-1], "ready-to-scan-net")
             self.assertTrue(pi.ethernet_sync_ready)
-            self.assertFalse(state.host_check_failed)
+            self.assertIsNone(state.host_error_screen)
 
     def test_empty_gate_report_during_startup_survives_host_check(self):
         state = pi.State()

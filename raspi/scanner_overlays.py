@@ -18,9 +18,14 @@ PAIRING_MIGRATION_SCREENS = {
     "pairing-copy-failed": "warning.png",
 }
 
+MAC_ERRORS = {
+    "ethernet-down", "ethernet-no-ipv4", "mac-unreachable", "mac-drive-missing",
+    "mac-folder-missing", "mac-folder-changed", "mac-write-failed", "mac-full", "mac-check-failed",
+}
+
 SCREEN_DEFINITIONS = {
     name: {"icon_name": icon, "title_key": f"screen.{name}.title", "description_key": f"screen.{name}.description"}
-    for name, icon in PAIRING_MIGRATION_SCREENS.items()
+    for name, icon in {**PAIRING_MIGRATION_SCREENS, **dict.fromkeys(MAC_ERRORS, "warning.png")}.items()
 }
 SCREEN_DEFINITIONS.update({
     "connecting-mac": {
@@ -105,11 +110,6 @@ SCREEN_DEFINITIONS.update({
         "icon_name": "snail.png",
         "title_key": "screen.no-usb3-drive.title",
         "description_key": "screen.no-usb3-drive.description",
-    },
-    "target-dir-does-not-exist": {
-        "icon_name": "warning.png",
-        "title_key": "screen.target-dir-does-not-exist.title",
-        "description_key": "screen.target-dir-does-not-exist.description",
     },
     "unpaired-from-client": {
         "icon_name": "construction.png",

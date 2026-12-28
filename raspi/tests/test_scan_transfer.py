@@ -68,6 +68,27 @@ exit 255
 
         stack.enter_context(patch.object(transfer.Destination, "_command", command))
 
+    def test_mac_probe_distinguishes_a_missing_or_replaced_folder_and_free_space(self):
+        dest = transfer.Destination(False)
+        def result(writable=True):
+            probe = dest.probe_mac(writable=writable)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            return probe.stdout.strip()
+
+        self.assertEqual(result(), "ready")
+        self.assertEqual(result(False), "ready")
+        self.assertEqual(list(self.drive.iterdir()), [])
+        with patch.dict(os.environ, NO_SPACE="1"):
+            self.assertEqual(result(), "mac-full")
+        dest.pin.write_text(dest._query("identify", "", ""))
+        self.drive.rename(self.drive.with_name("Original"))
+        self.assertEqual(result(), "mac-folder-missing")
+        self.drive.mkdir()
+        self.assertEqual(result(), "mac-folder-changed")
+        self.assertEqual(list(self.drive.iterdir()), [])
+        dest.root = "/Volumes/Filmkorn-absent-" + self.queue.parent.name + "/16 mm"
+        self.assertEqual(result(), "mac-drive-missing")
+
     def test_simultaneous_scanners_and_legacy_folder(self):
         legacy = self.drive / NAME
         legacy.mkdir()

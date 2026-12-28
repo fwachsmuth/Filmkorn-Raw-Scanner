@@ -1,12 +1,54 @@
 """Verify the SSH transport without touching the network or a paired host."""
 
+import json
 from pathlib import Path
+import subprocess
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ethernet
+import ethernet_recovery as recovery
+
+
+class Lease(unittest.TestCase):
+    def test_only_a_connected_port_without_a_global_ipv4_address_needs_dhcp(self):
+        link = dict(flags=["UP"], addr_info=[dict(family="inet6", scope="global")])
+        with patch.object(recovery, "_output", side_effect=lambda *args: json.dumps([link])) as run:
+            self.assertEqual(recovery.link_issue(), "ethernet-down")
+            run.assert_called_once_with("ip", "-j", "addr", "show", "dev", "eth0")
+            link["flags"].append("LOWER_UP")
+            self.assertEqual(recovery.link_issue(), "ethernet-no-ipv4")
+            link["addr_info"].append(dict(family="inet", scope="global"))
+            self.assertIsNone(recovery.link_issue())
+
+    def retry(self, *, saved="auto\n0", method="auto", timeout=0, uuid="one", recovered=False):
+        settings = {"connection": {"uuid": {"data": uuid}},
+                    "ipv4": {"method": {"data": method}, "dhcp-timeout": {"data": timeout}}}
+        with patch.object(recovery, "link_issue", return_value=None if recovered else "ethernet-no-ipv4"), \
+                patch.object(recovery, "_output", side_effect=[
+                    "100 (connected)\n/device/2\none", saved, json.dumps({"data": [settings, 4]}), ""]) as run:
+            recovery._retry_dhcp()
+            return [args.args for args in run.call_args_list if args.args[0] == "sudo"]
+
+    def test_retry_changes_only_the_active_wired_timeout(self):
+        for before, after in ((0, "60"), (60, "0")):
+            self.assertEqual(self.retry(timeout=before), [
+                ("sudo", "-n", "nmcli", "device", "modify", "eth0", "ipv4.dhcp-timeout", after)])
+        for options in (dict(saved="manual\n0"), dict(saved="auto\n90"), dict(method="disabled"),
+                        dict(timeout=30), dict(uuid="other"), dict(recovered=True)):
+            self.assertEqual(self.retry(**options), [])
+
+    def test_watch_waits_for_dhcp_and_survives_network_manager_restart(self):
+        stop = MagicMock()
+        stop.wait.side_effect = [False, False, False, False, True]
+        with patch.object(recovery, "link_issue", side_effect=[
+                subprocess.TimeoutExpired("ip", 5), "ethernet-no-ipv4", None, "ethernet-down"]), \
+                patch.object(recovery, "_retry_dhcp") as retry, self.assertLogs(level="WARNING"):
+            recovery.watch(stop)
+        retry.assert_called_once_with()
+        self.assertEqual(stop.wait.call_args_list, [call(15), call(75), call(75), call(15), call(15)])
 
 
 class Cable(unittest.TestCase):

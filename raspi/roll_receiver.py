@@ -214,10 +214,42 @@ def _publish_log(source):
             filename = f"{source.stem} ({number}).zip"
 
 
+def probe_mac(root, expected, writable):
+    """Check the same volume and folder as a new roll before testing writes."""
+    parts = Path(root).parts
+    try:
+        if parts[:2] == ("/", "Volumes") and not Path(*parts[:3]).is_mount():
+            return "mac-drive-missing"
+        _enter(root)
+        actual = destination_id(root, False)
+        if expected and actual != expected:
+            return "mac-folder-changed"
+        check_space(64 * 1024**2)
+        if writable:
+            with tempfile.TemporaryFile(dir=".") as probe:
+                probe.write(b"test")
+        elif not os.access(".", os.W_OK):
+            return "mac-write-failed"
+    except (FileNotFoundError, NotADirectoryError):
+        return "mac-folder-missing"
+    except Conflict:
+        return "mac-folder-changed"
+    except OSError as exc:
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            return "mac-full"
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            return "mac-write-failed"
+        raise
+    return "ready"
+
+
 def receive(request, args):
     root, name, roll_id = request["root"], request["name"], request["id"]
     if not os.path.isabs(root):
         raise ValueError("Expected an absolute destination")
+    if request["action"] == "probe" and not request["usb"]:
+        print(probe_mac(root, request.get("target"), request["writable"]))
+        return
     _enter(root)
     target = destination_id(root, request["usb"])
     if request.get("target") and request["target"] != target:

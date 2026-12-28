@@ -25,7 +25,7 @@ class PairingMigration(unittest.TestCase):
             last_status_screen=None, overlay_cache={}, preview_size=(640, 480), pending_overlay=None,
             no_camera=False, camera=None, shutting_down=False, sleep_mode=False, menu_mode=False,
             target_mode=False, target_validation_error=False, target_selected=0, target_stored_idx=0,
-            target_validation_failures=[], storage_location=None, ethernet_sync_ready=False,
+            storage_location=None, ethernet_sync_ready=False,
             power_warning_active=False, usb3_warning_active=False, _load_target_setting=lambda: 1,
             _is_paired=lambda: self.paired, _end_transport=Mock(), _roll_conflict=lambda: False,
             _apply_hdmi=self.hdmi, display=Mock(name="display"), sync_usb_resources=self.copy,
@@ -115,6 +115,85 @@ class PairingMigration(unittest.TestCase):
             pi._refresh_usb_resources(True)
             self.assertEqual(pi.current_screen, "ready-to-scan-net")
             self.assertEqual(pi.storage_location, 0)
+
+    def test_paired_mac_returns_before_its_drive_during_usb_check(self):
+        self.paired = True
+        pi.USB_CHECKING.write_text("sda\n")
+        with patch.object(pi, "_load_target_setting", return_value=2), \
+                patch.object(pi._TargetProbe, "start", pi._TargetProbe.run), \
+                patch.object(pi, "_read_user_and_host", return_value="user@mac.local"), \
+                patch.object(pi, "_read_scan_destination", return_value="/Volumes/Film/16 mm"), \
+                patch.object(pi.ethernet_recovery, "link_issue", return_value=None), \
+                patch.object(pi.scan_transfer, "Destination") as destination, patch.object(pi, "_atomic_symlink"), \
+                patch.object(pi.subprocess, "run") as run, patch.object(pi.threading, "Thread"), \
+                self.assertLogs(level="WARNING"):
+            pi.GPIO.input.return_value = 0
+            destination.return_value.probe_mac.side_effect = [
+                Mock(returncode=255, stderr="failed"), Mock(returncode=0, stdout="mac-drive-missing"),
+                Mock(returncode=0, stdout="ready")]
+            self.boot()
+            self.assertEqual(pi.current_screen, "checking-host")
+            pi._poll_target(2)
+            self.assertEqual(pi.current_screen, "mac-unreachable")
+            pi.showInsertFilm()
+            pi._poll_target(4)
+            self.assertEqual(pi.current_screen, "mac-unreachable")
+            pi._poll_target(5)
+            pi.showReadyToScan()
+            self.assertEqual(pi.current_screen, "mac-drive-missing")
+            self.assertFalse(pi.state._claim_storage(pi.Command.SCAN_REJECTED))
+            self.assertIsNone(pi.storage_location)
+            run.assert_not_called()
+            pi._poll_target(7)
+            self.assertIs(pi._poll_target(8), pi.TargetOutcome.ACTIVE)
+            self.assertEqual(pi.current_screen, "ready-to-scan-net")
+            self.assertNotIn("storage-error", self.events)
+            self.assertEqual(pi.storage_location, 0)
+            pi.GPIO.input.return_value = 1
+            pi._poll_target(9)
+            self.assertEqual(pi.current_screen, "checking-filesystem")
+
+    def test_idle_mac_check_preserves_readiness_until_failure_then_requires_a_write(self):
+        self.paired = True
+        pi.storage_location = 0
+        pi.state.target_failed = False
+        pi.state.requested_target = 0
+        pi.show_ready_to_scan()
+        with patch.object(pi._TargetProbe, "start", pi._TargetProbe.run), \
+                patch.object(pi, "_validate_host_target", side_effect=[None, "ethernet-no-ipv4", None]) as check, \
+                patch.object(pi, "_atomic_symlink"), patch.object(pi.subprocess, "run") as run, \
+                patch.object(pi.threading, "Thread"):
+            pi._poll_target(1)
+            check.assert_called_once_with(writable=False)
+            pi._poll_target(2)
+            pi._poll_target(10)
+            self.assertEqual(check.call_count, 1)
+            self.assertTrue(pi.ready_to_scan)
+            pi._poll_target(11)
+            pi._poll_target(12)
+            self.assertFalse(pi.ready_to_scan)
+            self.assertEqual(pi.current_screen, "ethernet-no-ipv4")
+            run.assert_not_called()
+            check.assert_called_with(writable=True)
+            pi._poll_target(13)
+            self.assertTrue(pi.ready_to_scan)
+            self.assertEqual(pi.current_screen, "ready-to-scan-net")
+
+    def test_mac_status_text_fits_both_displays_in_every_language(self):
+        with patch.object(pi, "_read_scan_destination", return_value="/Volumes/Film 4TB/16 mm"):
+            for locale in ("en", "de", "fr", "it", "es"):
+                pi._load_locale(locale)
+                pi.overlay_cache.clear()
+                for page in pi.overlays.MAC_ERRORS:
+                    with self.subTest(locale=locale, screen=page):
+                        self.assertIn(page, pi.SCAN_BLOCKING_SCREENS)
+                        with patch.object(pi.overlays, "fit", wraps=pi.overlays.fit) as lines:
+                            pi.show_screen(page)
+                        rendered = " ".join(pi.overlays.fit(*a, **k)[0] for a, k in lines.call_args_list)
+                        for key in ("title", "description"):
+                            text = pi._target_text(f"screen.{page}.{key}")
+                            self.assertFalse(text.startswith("screen."))
+                            self.assertEqual(rendered.count(text), 2)
 
     def test_manual_sleep_and_failed_usb_check_after_wake(self):
         pi.USB_CHECKING.write_text("sda\n")

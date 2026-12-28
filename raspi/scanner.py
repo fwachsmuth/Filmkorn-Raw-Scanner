@@ -18,7 +18,6 @@ import time
 import os
 import os.path
 from pathlib import Path
-import shlex
 import secrets
 import select
 import struct
@@ -35,6 +34,7 @@ from raw_histogram import (CAMERA_BUFFERS, FULL_RESOLUTION, HALF_RESOLUTION, Exp
 from usb_resources import sync_host_resources, sync_usb_resources
 import controller_protocol as protocol
 from controller_protocol import Command, Page, PanelStatus, TransportStatus
+import ethernet_recovery
 import monitor
 import temporary_ssh
 from remote_panel import RemotePanel, wifi_setup_overlay
@@ -156,8 +156,7 @@ remote_panel = None
 target_mode = False
 target_selected = 0
 target_stored_idx = 2  # Default to GPIO5 (auto mode)
-target_validation_error = False  # True when showing validation error screen
-target_validation_failures = []  # List of failed tests: "ping", "ssh", "write"
+target_validation_error = None
 last_target_unknown_command = None  # Track last unknown command to avoid log spam
 TARGET_COMMANDS = (Command.TARGET_PREV, Command.TARGET_NEXT, Command.TARGET_CONFIRM, Command.TARGET_CANCEL)
 TARGET_OPTIONS = [
@@ -249,7 +248,7 @@ STATUS_SCREENS = {
     "ready-to-scan-net",
     "no-drive-connected",
     "waiting-for-files-to-sync",
-    "target-dir-does-not-exist",
+    *overlays.MAC_ERRORS,
     "no-host-computer-paired-yet",
     "updating-ino",
     "calibrating-motor",
@@ -261,6 +260,7 @@ SCAN_BLOCKING_SCREENS = {
     *overlays.PAIRING_MIGRATION_SCREENS,
     "checking-filesystem",
     "checking-host",
+    *overlays.MAC_ERRORS,
     "no-drive-connected",
     "no-host-computer-paired-yet",
     "no-camera-connected",
@@ -353,9 +353,10 @@ class State:
         self.requested_target = None
         self.pairing_drive = None
         self.target_failed = False
-        self.host_check_failed = False
+        self.host_error_screen = None
         self.target_probe = None
         self.retry_target_at = 0
+        self.recheck_mac_at = 0
         self.preferences_loaded = False
         self.remote_step_until = 0
         self.late_request = None
@@ -387,7 +388,12 @@ class State:
         except (OSError, ValueError, scan_transfer.Conflict) as exc:
             logging.error("Cannot open the scan folder: %s", exc)
             self.stop_scan()
-            show_screen("roll-conflict" if isinstance(exc, scan_transfer.Conflict) else "storage-error")
+            if isinstance(exc, scan_transfer.Conflict):
+                show_screen("roll-conflict")
+            elif storage_location == 0 and not self.transfer.draining:
+                _await_target(0)
+            else:
+                show_screen("storage-error")
             return
         self.roll.path_pattern = os.path.join(folder, "{:08d}.dng")
         logging.info("Set raws path to %s", self.roll.path_pattern)
@@ -475,6 +481,7 @@ class State:
             return
         self.gate_empty = False
         self.flat_capture = None
+        self.target_probe = None  # Discard any idle check that predates this roll.
         self.scanning = True
         self.roll.begin(sequence)
         self.pot_movement = 0
@@ -775,7 +782,8 @@ def show_screen(message):
     # Keep the plain page for "Writing files". Present all other pages with their badges in one pass.
     hint = _("settings.hold") if message in ("insert-film", "ready-to-scan", "ready-to-scan-local",
                                             "ready-to-scan-net", "no-usb3-drive") else ""
-    pending_overlay = _render_page(overlays.status, message, _, name=display.name, hint=hint, cache_key=message)
+    translate = _target_text if message in overlays.MAC_ERRORS else _
+    pending_overlay = _render_page(overlays.status, message, translate, name=display.name, hint=hint, cache_key=message)
     _render_scan_overlay()
     _apply_overlay_if_ready()
 
@@ -1181,42 +1189,40 @@ def _move_target_selection(step):
     _show_target_selection()
 
 
-def _validate_host_target() -> list:
-    """The same pinned, Ethernet-bound SSH path used for scans must be writable."""
-    user_and_host = _read_user_and_host()
-    scan_destination = _read_scan_destination()
-    if not user_and_host or not scan_destination or not _is_paired():
-        return ["config"]
+def _validate_host_target(*, writable=True) -> Optional[str]:
+    """Return the blocking screen, or None if the selected Mac folder is ready."""
+    if not _is_paired():
+        return "no-host-computer-paired-yet"
     try:
-        result = _probe_remote_path(user_and_host, scan_destination)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        logging.warning("target: Ethernet write check failed: %s", error)
-        return ["ssh"]
+        issue = ethernet_recovery.link_issue()
+        if issue:
+            return issue
+        result = scan_transfer.Destination(False).probe_mac(writable=writable)
+    except subprocess.TimeoutExpired:
+        return "mac-unreachable"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        logging.warning("Cannot check Mac destination: %s", error)
+        return "mac-check-failed"
     if result.returncode:
-        logging.warning("target: ssh/write test failed: %s", result.stderr.strip())
-        return ["ssh" if result.returncode == 255 else "write"]
-    return []
+        logging.warning("Mac destination check failed: %s", result.stderr.strip())
+        return "mac-unreachable" if result.returncode == 255 else "mac-check-failed"
+    reply = result.stdout.strip()
+    if reply == "ready":
+        return None
+    return reply if reply in overlays.MAC_ERRORS else "mac-check-failed"
+
+
+def _target_text(key):
+    # Only show the short drive or folder name on the scanner and Remote.
+    path = Path(_read_scan_destination() or "/")
+    drive = path.parts[2] if path.parts[:2] == ("/", "Volumes") and len(path.parts) > 2 else ""
+    return _(key, drive=drive, folder=path.name or "/")
+
 
 def _show_target_validation_error():
-    """Show error screen with specific failed tests."""
-    global current_screen, pending_overlay, overlay_ready, preview_started, target_validation_failures
-    
-    lines = [_("target.error.title"), ""]
-
-    if "config" in target_validation_failures:
-        lines.append(_("target.error.no-config"))
-        lines.append(_("target.error.run-pairing"))
-    else:
-        if "ping" in target_validation_failures:
-            lines.append(_("target.error.ping"))
-            lines.append(_("target.error.ping-hint"))
-        if "ssh" in target_validation_failures:
-            lines.append(_("target.error.ssh"))
-            lines.append(_("target.error.ssh-hint"))
-        if "write" in target_validation_failures:
-            lines.append(_("target.error.write"))
-            lines.append(_("target.error.write-hint"))
-
+    global current_screen, pending_overlay, overlay_ready
+    screen = overlays.SCREEN_DEFINITIONS[target_validation_error]
+    lines = [_target_text(screen["title_key"]), _target_text(screen["description_key"])]
     button_labels = {2: _("btn.back")}
     current_screen = "target_validation_error"
     if not preview_started:
@@ -1229,14 +1235,13 @@ def _show_target_validation_error():
     _apply_overlay_if_ready()
 
 def _target_confirm():
-    global target_mode, target_stored_idx, target_selected, menu_mode, target_validation_error, target_validation_failures
+    global target_mode, target_stored_idx, target_selected, menu_mode, target_validation_error
     if not target_mode:
         return
     
     # If we're in validation error mode, just go back to target selection
     if target_validation_error:
-        target_validation_error = False
-        target_validation_failures = []
+        target_validation_error = None
         # Ensure target_mode is still True (should be, but make it explicit)
         target_mode = True
         logging.info("target: returning to target selection from validation error (via confirm)")
@@ -1257,13 +1262,11 @@ def _target_confirm():
     if target_value == 0 and not manage.legacy_pairing():
         logging.info("target: validating Host Computer connectivity...")
         show_update_screen([_("target.checking"), _("target.please-wait")])
-        failures = _validate_host_target()
-        if failures:
-            logging.warning("target: validation failed: %s", failures)
+        target_validation_error = _validate_host_target()
+        if target_validation_error:
+            logging.warning("target: validation failed: %s", target_validation_error)
             # Restore previous selection
             target_selected = previous_selected
-            target_validation_error = True
-            target_validation_failures = failures
             _show_target_validation_error()
             return  # Don't change target, stay in target_mode
     
@@ -1272,8 +1275,7 @@ def _target_confirm():
         return
     target_stored_idx = target_selected  # Update cached stored index
     target_mode = False
-    target_validation_error = False
-    target_validation_failures = []
+    target_validation_error = None
     _legacy_exit(Command.TARGET_EXIT)
     
     state.target_probe = None
@@ -1291,14 +1293,13 @@ def _target_confirm():
         show_ready_to_scan()
 
 def _target_cancel():
-    global target_mode, menu_mode, target_validation_error, target_validation_failures
+    global target_mode, menu_mode, target_validation_error
     if not target_mode:
         return
     
     # If we're in validation error mode, go back to target selection
     if target_validation_error:
-        target_validation_error = False
-        target_validation_failures = []
+        target_validation_error = None
         # Ensure target_mode is still True (should be, but make it explicit)
         target_mode = True
         logging.info("target: returning to target selection from validation error")
@@ -1307,8 +1308,7 @@ def _target_cancel():
     
     logging.info("target: canceled by user")
     target_mode = False
-    target_validation_error = False
-    target_validation_failures = []
+    target_validation_error = None
     _legacy_exit(Command.TARGET_EXIT)
     # If we came from menu, go back to menu; otherwise show ready screen
     if menu_mode:
@@ -2218,7 +2218,7 @@ def _render_scan_overlay():
     if preview_size is None:
         return
     is_status = current_screen in STATUS_SCREENS or current_screen == "no-usb3-drive"
-    show_resolution = is_status and current_screen != "target-dir-does-not-exist"
+    show_resolution = is_status and current_screen not in overlays.MAC_ERRORS
     shutter = None
     if show_shutter and last_shutter_value is not None:
         shutter = _format_shutter_speed(last_shutter_value)
@@ -2370,7 +2370,7 @@ def _enter_sleep_mode():
     state.displayed_panel = None
     state.target_probe = None
     state.target_failed = True
-    state.host_check_failed = False
+    state.host_error_screen = None
     state.retry_target_at = 0
     shutter_speed = None
     state.manual_pot = None
@@ -2690,14 +2690,20 @@ class TargetOutcome(enum.Enum):
 
 class _TargetProbe(threading.Thread):
     """Probe only. The controller loop owns target changes and service restarts."""
-    def __init__(self, target):
+    def __init__(self, target, *, recheck=False):
         super().__init__(daemon=True)
+        self.recheck = recheck
         self.target = target
         self.available = False
+        self.error_screen = None
 
     def run(self):
         try:
-            self.available = _ensure_usb_mount() if self.target else not _validate_host_target()
+            if self.target:
+                self.available = _ensure_usb_mount()
+            else:
+                self.error_screen = _validate_host_target(writable=not self.recheck)
+                self.available = self.error_screen is None
         except (OSError, ValueError, subprocess.SubprocessError):
             logging.exception("Cannot check scan target")
 
@@ -2719,12 +2725,22 @@ def _poll_target(now):
             return TargetOutcome.WAITING
         state.target_probe = None
         if probe.available:
+            if not route and storage_location == 0 and not state.target_failed:
+                return TargetOutcome.ACTIVE
             return switch_lsyncd_config(route)
         if not route:
-            state.host_check_failed = True
+            state.host_error_screen = probe.error_screen or "mac-check-failed"
             _await_target(route)
     if route == storage_location and not state.target_failed:
-        if (route and _usb_checked()) or (not route and _is_paired()):
+        if route and _usb_checked():
+            return TargetOutcome.ACTIVE
+        if not route and _is_paired():
+            # A ready Mac can lose its drive while the scanner waits for film.
+            if (now >= state.recheck_mac_at and not state.roll.continuing
+                    and current_screen in NOTICE_SCREENS):
+                state.recheck_mac_at = now + 10
+                state.target_probe = _TargetProbe(0, recheck=True)
+                state.target_probe.start()
             return TargetOutcome.ACTIVE
     if route and current_screen == "checking-filesystem" and _usb_checked():
         return switch_lsyncd_config(route)
@@ -2782,16 +2798,17 @@ def _await_target(route):
     ethernet_sync_ready = False
     state.target_failed = True
     if route:
-        state.host_check_failed = False
+        state.host_error_screen = None
         screen = _usb_wait_screen()
     elif not _is_paired():
-        state.host_check_failed = False
+        state.host_error_screen = None
         screen = _unpaired_screen()
     else:
         # Keep Start blocked throughout the probe. Show an error only after
         # a failure, and keep it visible during subsequent retries.
-        screen = "storage-error" if state.host_check_failed else "checking-host"
+        screen = state.host_error_screen or "checking-host"
     if current_screen != screen and not _menu_active():
+        logging.info("Waiting for scan destination: %s", screen)
         show_screen(screen)
     return TargetOutcome.WAITING
 
@@ -3613,18 +3630,6 @@ def _find_usb_disk_name() -> Optional[str]:
             return name
     return None
 
-def _probe_remote_path(user_and_host: str, scan_destination: str):
-    directory = shlex.quote(scan_destination)
-    remote_cmd = f'probe=$(mktemp {directory}/.filmkorn.XXXXXXXX) && rm -f "$probe"'
-    return subprocess.run(
-        [
-            "ssh", "-i", "/home/pi/.ssh/id_filmkorn-scanner_ed25519",
-            "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-            *manage.active_ssh_options(user_and_host, scan_destination), user_and_host, remote_cmd,
-        ],
-        capture_output=True, text=True, timeout=10,
-    )
-
 
 def switch_lsyncd_config(route: int) -> TargetOutcome:
     global ready_to_scan
@@ -3634,7 +3639,7 @@ def switch_lsyncd_config(route: int) -> TargetOutcome:
         outcome = _switch_lsyncd_config(route)
     if outcome is TargetOutcome.FAILED:
         ready_to_scan = False
-        state.host_check_failed = not route
+        state.host_error_screen = None if route else "storage-error"
         show_screen("storage-error")
     elif outcome is TargetOutcome.ACTIVE:
         if not shutting_down and not _menu_active():
@@ -3677,8 +3682,9 @@ def _switch_lsyncd_config(route):
         return _await_target(selected)
     storage_location = route
     state.target_failed = False
-    state.host_check_failed = False
+    state.host_error_screen = None
     ethernet_sync_ready = not route
+    state.recheck_mac_at = time.monotonic() + 10
     return TargetOutcome.ACTIVE
 
 
@@ -4987,7 +4993,9 @@ if __name__ == '__main__':
     if args.continue_at != -1:
         state.roll.continue_on_start(args.continue_at)
 
+    stop_network_check = threading.Event()
     try:
+        threading.Thread(target=ethernet_recovery.watch, args=(stop_network_check,), daemon=True).start()
         service = ServiceCycle()
         while service.step(time.monotonic()):
             pass
@@ -4995,6 +5003,7 @@ if __name__ == '__main__':
         print()
         sys.exit(1)
     finally:
+        stop_network_check.set()
         shutting_down = True
         _start_shutdown_timer()
         _cancel_pairing_mode(redraw=False)

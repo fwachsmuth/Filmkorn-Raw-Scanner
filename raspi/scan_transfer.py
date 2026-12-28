@@ -67,6 +67,13 @@ class Destination:
             raise OSError(result.stderr.strip() or "Cannot open the scan destination")
         return result.stdout.strip()
 
+    def probe_mac(self, *, writable):
+        if self.usb:
+            raise ValueError("Expected a Mac destination")
+        command = self._command("probe", "", "", writable=writable)
+        return subprocess.run([*self.ssh, self.host, shlex.join(command)],
+                              capture_output=True, text=True, timeout=10)
+
     def check_host_folder(self, host, destination):
         if self.usb or self.host != host or self.root != destination:
             raise Conflict("The selected scan folder changed")

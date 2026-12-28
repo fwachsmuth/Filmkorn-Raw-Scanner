@@ -87,7 +87,7 @@ class Buttons(ControllerFixture):
                    target_mode=False, target_validation_error=False, usb3_warning_active=False,
                    power_warning_active=False, last_usb_speed_check=0, usb_speed_warning_logged=False,
                    last_usb_power_check=0, usb_power_warning_logged=False,
-                   default_scaler_crop=None, target_validation_failures=[],
+                   default_scaler_crop=None,
                    RemotePanel=MagicMock(), _enter_pairing_mode=self.pairing)
         self.patch(pi.state.transfer, busy=lambda root: False)
         self.patch(pi.releases, current_tag=lambda repo: "v1",
@@ -1167,8 +1167,7 @@ class Buttons(ControllerFixture):
     def test_target_error_survives_reboot(self):
         self.settings(0)
         self.press("ok")
-        pi.target_validation_error = True
-        pi.target_validation_failures = ["ping"]
+        pi.target_validation_error = "ethernet-down"
         self.boot()
         self.assertTrue(pi.target_mode)
         self.assertEqual(self.board.mode, pi.Page.TARGET)
