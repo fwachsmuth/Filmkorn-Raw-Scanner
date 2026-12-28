@@ -74,9 +74,14 @@ def calibration_bounds(width, height):
 
 def _bayer_order(config):
     fmt = config["format"]
-    if fmt not in ("SGRBG12", "SRGGB12", "SBGGR12", "SGBRG12"):
-        raise ValueError(f"Expected unpacked 12-bit Bayer data, got {fmt}")
+    if fmt not in ("SGRBG12", "SRGGB12", "SBGGR12", "SGBRG12", "SGRBG16"):
+        raise ValueError(f"Expected unpacked IMX477 data, got {fmt}")
     return fmt[1:5]
+
+
+def _samples(words, config):
+    # Pi 5 left-aligns the same 12 sensor bits. Shift only the sites we use.
+    return words >> 4 if config["format"] == "SGRBG16" else words
 
 
 def _clipped_neighbours(strip):
@@ -91,7 +96,7 @@ def exposure_peak(buffer, config, *, flat=False):
     """Return the brightest local signal above black and whether it clips."""
     _bayer_order(config)
     left, top, right, bottom = calibration_bounds(*config["size"])
-    raw = buffer[top:bottom, left * 2:right * 2].view("<u2")
+    raw = _samples(buffer[top:bottom, left * 2:right * 2].view("<u2"), config)
     maximum = raw.max()
     if maximum > WHITE_LEVEL:
         raise ValueError("RAW samples exceed 12 bits")
@@ -212,9 +217,9 @@ class ExposureCalibration:
 def measure(buffer, config):
     width, height = config["size"]
     order = _bayer_order(config)
-    # Rows may have padding. Each sensor site occupies the low 12 bits of a word.
+    # Rows may have padding beyond the active sensor area.
     left, top, right, bottom = inset_bounds(width, height)
-    raw = buffer[top:bottom, left * 2:right * 2].view("<u2")
+    raw = _samples(buffer[top:bottom, left * 2:right * 2].view("<u2"), config)
     counts = np.zeros((3, 128))
     shadows = [0, 0, 0]
     highlights = [0, 0, 0]
@@ -384,7 +389,7 @@ def _draw_rgb(buffer, config, rgb, gains=(1.0, 1.0, 1.0)):
     rows = _sample_rows(width, height, stride, w, h)
     planes = {}
     for row, indices in enumerate(rows):
-        sites = pairs[indices].view("<u2").reshape(h, w, 2)
+        sites = _samples(pairs[indices].view("<u2").reshape(h, w, 2), config)
         for col in range(2):
             colour = order[2 * row + col]
             values = sites[:, :, col]
