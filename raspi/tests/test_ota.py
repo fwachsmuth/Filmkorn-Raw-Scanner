@@ -44,6 +44,9 @@ class Upgrade(unittest.TestCase):
         self.cmdline = root / "cmdline.txt"
         self.original = b"console=tty1 root=PARTUUID=abc12345-02 rootwait\n"
         self.cmdline.write_bytes(self.original)
+        self.config = root / "config.txt"
+        self.original_config = b"camera_auto_detect=1\n[cm4]\notg_mode=1\n[all]\n"
+        self.config.write_bytes(self.original_config)
         self.backups = root / "backups"
         (self.origin / ota.HOOKS).mkdir()
         shutil.copy(Path(ota.__file__).with_name("boot_settings.py"), self.origin / ota.HOOKS)
@@ -116,9 +119,9 @@ class Upgrade(unittest.TestCase):
                 self.assertEqual(kwargs["env"]["FILMKORN_UPDATE_DISPLAY"], "1")
             self.step(name)
         elif command == "python3" and args[-1] == ota.HOOKS / "boot_settings.py":
-            self.step("boot display")
+            self.step("boot settings")
             self.assertEqual(self.health_reads, 6)
-            runpy.run_path(str(args[-1]))["apply"](self.cmdline, self.backups)
+            runpy.run_path(str(args[-1]))["configure"](self.cmdline.parent, self.backups)
         elif command == "python3":
             self.firmware = self.git("rev-parse", "HEAD")
             self.step("flash" if self.firmware == self.after else "restore firmware")
@@ -166,6 +169,7 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.wifi, dict(zip(ota.WIFI, ("enabled", "disabled"))))
         self.assertEqual(self.services[ota.WIFI[0]], "active")
         self.assertEqual(self.cmdline.read_bytes(), self.original)
+        self.assertEqual(self.config.read_bytes(), self.original_config)
         self.assertFalse(self.backups.exists())
         self.assertFalse(ota.WORK.exists())
 
@@ -250,8 +254,11 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), self.after)
         self.assertEqual(self.firmware, self.after)
         self.assertEqual(self.cmdline.read_bytes(), self.original.rstrip() + b" systemd.show_status=false\n")
-        backup, = self.backups.iterdir()
-        self.assertEqual(backup.read_bytes(), self.original)
+        self.assertEqual(self.config.read_bytes(), b"camera_auto_detect=1\n[cm4]\notg_mode=1\n"
+                                                   b"camera_auto_detect=0\ndtoverlay=imx477\n[all]\n")
+        for name, original in (("cmdline", self.original), ("config", self.original_config)):
+            backup, = self.backups.glob(name + ".*.bak")
+            self.assertEqual(backup.read_bytes(), original)
         self.assertEqual(self.service.read_text(), "after")
         steps = ["stop", "display prepare", "checkout", "preflight", "display controller", "flash",
                  "postflight", "display services", "install_services", "display startup", "start"]
@@ -264,7 +271,8 @@ class Upgrade(unittest.TestCase):
         self.git("tag", "v1.2.9", self.before, origin=True)
         ota.update("v1.2.9", self.before)
         self.assertEqual(self.cmdline.read_bytes(), self.original)
-        self.assertNotIn("boot display", self.actions)
+        self.assertEqual(self.config.read_bytes(), self.original_config)
+        self.assertNotIn("boot settings", self.actions)
 
     def test_moved_deleted_dirty_and_pending_refused_before_stop(self):
         self.git("tag", "-f", self.tag, self.before, origin=True)

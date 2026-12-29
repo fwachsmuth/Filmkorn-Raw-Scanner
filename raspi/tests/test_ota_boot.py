@@ -16,6 +16,46 @@ boot = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(boot)
 
 
+class CM4Camera(unittest.TestCase):
+    def test_only_cm4_gets_the_hq_camera_once(self):
+        prefix = b"camera_auto_detect=1\r\n[cm4]\r\n# dtoverlay=imx477,cam0\r\notg_mode=1\r\n"
+        suffix = b"\r\n[cm5]\r\ndtoverlay=dwc2,dr_mode=host\r\n[all]\r\ndtparam=i2c_arm=on"
+        updated = boot.cm4_camera(prefix + suffix)
+        self.assertEqual(updated, prefix + b"camera_auto_detect=0\r\ndtoverlay=imx477\r\n" + suffix)
+        self.assertEqual(boot.cm4_camera(updated), updated)
+
+    def test_older_config_without_a_cm4_section_resets_filters(self):
+        original = b"camera_auto_detect=1\n[pi5]\ndtoverlay=imx477,cam0"
+        self.assertEqual(boot.cm4_camera(original), original +
+                         b"\n[all]\n[cm4]\ncamera_auto_detect=0\ndtoverlay=imx477\n[all]\n")
+
+    def test_partial_configuration_only_gets_the_missing_setting(self):
+        for line, missing in ((b"dtoverlay=imx477", b"camera_auto_detect=0"),
+                              (b"camera_auto_detect = 0 # manual", b"dtoverlay=imx477")):
+            prefix = b"camera_auto_detect=1\n[cm4]\n" + line
+            updated = boot.cm4_camera(prefix)
+            self.assertEqual(updated, prefix + b"\n" + missing + b"\n")
+            self.assertEqual(boot.cm4_camera(updated), updated)
+
+    def test_preserve_existing_settings_and_custom_ports(self):
+        for original in (b"[cm4]\ndtoverlay = imx477 # HQ\ncamera_auto_detect=0\n[all]\n",
+                         b"[cm4]\ndtoverlay=imx477,cam0 # custom carrier\n[all]\n",
+                         b"[pi4]\ndtoverlay=imx477\n[cm4]\notg_mode=1\n",
+                         b"camera_auto_detect=0\n[cm4]\ndtoverlay=imx477"):
+            self.assertEqual(boot.cm4_camera(original), original)
+
+    def test_disable_autodetection_only_on_cm4(self):
+        prefix = b"camera_auto_detect=1\n[cm4]\n"
+        original = prefix + b"camera_auto_detect = 1  # 1 camera\n[all]\n"
+        self.assertEqual(boot.cm4_camera(original), prefix +
+                         b"camera_auto_detect = 0  # 1 camera\ndtoverlay=imx477\n[all]\n")
+        original = b"[cm4]\notg_mode=1\n[all]\ncamera_auto_detect=1\n"
+        updated = boot.cm4_camera(original)
+        self.assertTrue(updated.startswith(original))
+        self.assertTrue(updated.endswith(b"[cm4]\ncamera_auto_detect=0\ndtoverlay=imx477\n[all]\n"))
+        self.assertEqual(boot.cm4_camera(updated), updated)
+
+
 class BootSettings(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -83,17 +123,58 @@ class BootSettings(unittest.TestCase):
         self.assertEqual(boot.quiet_cmdline(expected), expected)
 
     def test_repeat_install_leaves_correct_file_and_first_backup_alone(self):
+        config = self.path.with_name("config.txt")
+        original = b"camera_auto_detect=1\n[cm4]\notg_mode=1\n[all]\n"
+        config.write_bytes(original)
         self.assertIn("next boot", self.migrate())
         self.assertEqual(self.path.read_bytes(), self.original.rstrip() + b" systemd.show_status=false\n")
-        inode = self.path.stat().st_ino
+        self.assertEqual(config.read_bytes(), b"camera_auto_detect=1\n[cm4]\notg_mode=1\n"
+                                              b"camera_auto_detect=0\ndtoverlay=imx477\n[all]\n")
+        files = [self.path, config]
+        inodes = [file.stat().st_ino for file in files]
+        saved = set(self.backups.iterdir())
+        self.assertEqual(len(saved), 2)
+        for file, data in zip(files, (self.original, original)):
+            backup, = self.backups.glob(file.stem + ".*.bak")
+            self.assertEqual(backup.read_bytes(), data)
+            self.assertEqual(backup.stat().st_mode & 0o077, 0)
         self.assertEqual(self.migrate(), "")
-        self.assertEqual(self.path.stat().st_ino, inode)
-        saved, = self.backups.iterdir()
-        self.assertEqual(saved.read_bytes(), self.original)
-        self.assertEqual(saved.stat().st_mode & 0o077, 0)
+        self.assertEqual([file.stat().st_ino for file in files], inodes)
         self.path.write_bytes(b"quiet systemd.show_status=false root=PARTUUID=other")
         self.assertEqual(self.migrate(), "")
-        self.assertEqual(list(self.backups.iterdir()), [saved])
+        self.assertEqual(set(self.backups.iterdir()), saved)
+
+    def test_manual_overlay_on_a_card_with_quiet_console(self):
+        self.path.write_bytes(boot.quiet_cmdline(self.original))
+        config = self.path.with_name("config.txt")
+        original = b"camera_auto_detect=1\n[cm4]\ndtoverlay=imx477\n[all]\n"
+        config.write_bytes(original)
+        self.assertIn("config.txt", self.migrate())
+        self.assertEqual(config.read_bytes(), b"camera_auto_detect=1\n[cm4]\ndtoverlay=imx477\n"
+                                              b"camera_auto_detect=0\n[all]\n")
+        self.assertEqual(self.migrate(), "")
+        saved, = self.backups.iterdir()
+        self.assertEqual(saved.read_bytes(), original)
+
+    def test_invalid_or_unwritable_config_is_preserved(self):
+        self.path.write_bytes(boot.quiet_cmdline(self.original))
+        config = self.path.with_name("config.txt")
+        config.symlink_to(self.path)
+        self.assertIn("regular config.txt", self.migrate())
+        self.assertTrue(config.is_symlink())
+        config.unlink()
+        for data in (b"", b"camera_auto_detect=1\0", b"[cm4\n", b"camera_auto_detect=\n"):
+            config.write_bytes(data)
+            self.assertIn("Warning", self.migrate())
+            self.assertEqual(config.read_bytes(), data)
+        self.assertFalse(self.backups.exists())
+        original = b"[cm4]\notg_mode=1\n[all]\n"
+        config.write_bytes(original)
+        with patch.object(boot.os, "replace", side_effect=PermissionError("read only")):
+            self.assertIn("read only", self.migrate())
+        self.assertEqual(config.read_bytes(), original)
+        saved, = self.backups.iterdir()
+        self.assertEqual(saved.read_bytes(), original)
 
     def test_unmounted_missing_linked_or_unrecognized_file_is_untouched(self):
         with patch.object(boot, "_restore_sd_boot", return_value=False):

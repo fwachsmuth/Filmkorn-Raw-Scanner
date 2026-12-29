@@ -61,7 +61,9 @@ Before pushing, add an `OTA:` line to the commit message or pull request descrip
 
 Run `host-computer/helper/dev/test-ota.sh` with Docker running, the release tags available locally and NumPy and Pillow installed for Python 3. It tests the managed updater and rollback, builds a disposable SD image and runs the updaters from 1.0.0, 1.1.1 and 1.2.0 against the new installation scripts. It simulates the Pi hardware and service manager. Check changes that depend on the camera, controller or boot process on a real scanner before tagging a release.
 
-The scanner starts with its installed updater. Older versions call the new release's hooks and `raspi/systemd/install_services.sh` after checkout. Put migrations where those versions can reach them. Check that running them twice preserves user settings. For example, new images and upgrades share `raspi/ota-updating/boot_settings.py`. On an existing card it backs up `/boot/firmware/cmdline.txt` under `/var/lib/filmkorn/boot/` before changing the status display for the next boot.
+The scanner starts with its installed updater. Older versions call the new release's hooks and `raspi/systemd/install_services.sh` after checkout. Put migrations where those versions can reach them. Check that running them twice preserves user settings.
+
+New images and upgrades share `raspi/ota-updating/boot_settings.py`. It sets the console options in `cmdline.txt` and configures the HQ Camera on CAM1 under `[cm4]` in `config.txt`. On an existing card, it backs up each file that needs changes under `/var/lib/filmkorn/boot/` before replacing it. The settings take effect on the next boot.
 
 ## Announce a scanner update
 

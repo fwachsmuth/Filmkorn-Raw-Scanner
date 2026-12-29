@@ -29,6 +29,8 @@ mkdir -p "$repo" /etc/{systemd/system,polkit-1/rules.d,udev/rules.d}
 printf '%s\n' "$UPDATER" > /old-update.sh
 printf 'console=tty1 systemd.show_status=auto root=PARTUUID=abc12345-02 rootwait systemd.show_status=false\r\n' > /original
 cp /original /boot/firmware/cmdline.txt
+printf '%s\n' dtparam=i2c_arm=on camera_auto_detect=1 '[cm4]' otg_mode=1 '[all]' hdmi_force_hotplug=1 > /original-config
+cp /original-config /boot/firmware/config.txt
 ln -s /bin/true /usr/local/bin/avrdude
 
 # Simulate checkout, GPIO, installed packages and the service manager. Use
@@ -100,6 +102,8 @@ if [[ $UPDATER == *'trap on_exit EXIT'* ]]; then
   [[ ! -e /etc/systemd/system/ssh.service.d/filmkorn-pairing.conf ]]
   [[ ! -e /var/lib/filmkorn/update ]]
   cmp /original /boot/firmware/cmdline.txt
+  cmp /original-config /boot/firmware/config.txt
+  [[ ! -e /var/lib/filmkorn/boot ]]
   : > /display-stages
 fi
 bash /old-update.sh v1.3.0
@@ -107,8 +111,15 @@ printf 'prepare\ncontroller\nservices\n' | cmp - /display-stages
 cd /
 source /capture.sh
 verify_services
+# Repeating the migration must leave both files and their first backups intact.
+stat -c '%i' /boot/firmware/{cmdline,config}.txt > /boot-inodes
+python3 -B "$repo/raspi/ota-updating/boot_settings.py"
+stat -c '%i' /boot/firmware/{cmdline,config}.txt | cmp /boot-inodes -
 cmp /original /var/lib/filmkorn/boot/cmdline.*.bak
+cmp /original-config /var/lib/filmkorn/boot/config.*.bak
 printf 'console=tty1 root=PARTUUID=abc12345-02 rootwait systemd.show_status=false\n' | cmp - /boot/firmware/cmdline.txt
+printf '%s\n' dtparam=i2c_arm=on camera_auto_detect=1 '[cm4]' otg_mode=1 camera_auto_detect=0 \
+  dtoverlay=imx477 '[all]' hdmi_force_hotplug=1 | cmp - /boot/firmware/config.txt
 echo "OTA boot settings and installed services match the SD image requirements."
 TEST
 done

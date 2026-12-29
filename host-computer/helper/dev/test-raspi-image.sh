@@ -42,10 +42,13 @@ done
 for file in home/pi/.ssh/id_test home/pi/.bash_history etc/ssh/ssh_host_ed25519_key; do
   echo 'private-test-data' > "$file"
 done
+mkdir -p boot/firmware/overlays
 for file in "$app"/{scanner.py,scanner-helpers/filmkorn-firstboot.sh,systemd/filmkorn-firstboot.service} \
-  boot/firmware/config.txt usr/share/dbus-1/system.d/wpa_supplicant.conf; do
+  boot/firmware/{bcm2711-rpi-cm4.dtb,overlays/imx477.dtbo} usr/share/dbus-1/system.d/wpa_supplicant.conf; do
   echo 'expected-test-file' > "$file"
 done
+printf '%s\n' dtparam=i2c_arm=on camera_auto_detect=1 '[cm4]' otg_mode=1 \
+  '[cm5]' dtoverlay=dwc2,dr_mode=host '[all]' hdmi_force_hotplug=1 > boot/firmware/config.txt
 printf 'console=tty1 systemd.show_status=auto root=PARTUUID=abc12345-02 rootwait systemd.show_status=false\r\n' > boot/firmware/cmdline.txt
 while read -r mode src dest; do
   echo "fixture $src" > "$app/$src"
@@ -95,6 +98,9 @@ cmp -n 512 /result /disk
 if grep -aEq 'private-test-data|private-scanner-data|private-controller-data|synthetic-test-secret|[=-]0123456789abcdef' /result; then exit 1; fi
 printf 'console=tty1 root=PARTUUID=abc12345-02 rootwait systemd.show_status=false\n' > /expected-cmdline
 mtype -i /result@@1M ::cmdline.txt | cmp /expected-cmdline -
+printf '%s\n' dtparam=i2c_arm=on camera_auto_detect=1 '[cm4]' otg_mode=1 camera_auto_detect=0 \
+  dtoverlay=imx477 '[cm5]' dtoverlay=dwc2,dr_mode=host '[all]' hdmi_force_hotplug=1 > /expected-config
+mtype -i /result@@1M ::config.txt | cmp /expected-config -
 dd if=/result of=/rootfs bs=1M skip=65 status=none
 debugfs -R "cat /etc/shadow" /rootfs | grep -q '^pi:!:19700:'
 debugfs -R 'stat /etc/machine-id' /rootfs | grep -q 'Size: 0$'

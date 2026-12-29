@@ -27,6 +27,8 @@ app=home/pi/Filmkorn-Raw-Scanner/raspi
 boot=boot/firmware
 test -s "$boot/cmdline.txt"
 test -s "$boot/config.txt"
+test -s "$boot/bcm2711-rpi-cm4.dtb"
+test -s "$boot/overlays/imx477.dtbo"
 test -s "$app/scanner.py"
 source /usr/local/bin/capture.sh
 verify_services
