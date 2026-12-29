@@ -30,6 +30,24 @@ class MaintenanceTools(unittest.TestCase):
                               env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
                                    "CALLS": str(self.log), **env})
 
+    def test_ramdisk_size_uses_linux_memory_total(self):
+        helper = self.root / "create_ramdisk.sh"
+        script = (ROOT / "raspi/scanner-helpers/create_ramdisk.sh").read_text()
+        helper.write_text(script.replace("/proc/meminfo", "meminfo").replace(
+            "/mnt/ramdisk", "ramdisk").replace("/usr/bin/mount", "mount"))
+        self.stub("mountpoint", "exit 1")
+        self.stub("mount", "exit 0")
+        gib = 1024**2  # KiB
+        for total, expected in ((928396, 384 * 1024), (gib, 384 * 1024),
+                                (1889928, 1889928 - gib), (4 * gib, 3 * gib),
+                                (512 * 1024, 256 * 1024), (None, 256 * 1024)):
+            with self.subTest(total=total):
+                (self.root / "meminfo").write_text(f"MemTotal: {total} kB\n" if total else "")
+                self.log.write_text("")
+                result = self.invoke(helper)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"mount -t tmpfs -o size={expected}k tmpfs ramdisk\n", self.log.read_text())
+
     def test_image_defers_ssh_until_first_boot_creates_host_keys(self):
         app = self.root / "home/pi/Filmkorn-Raw-Scanner/raspi"
         app.parent.mkdir(parents=True)

@@ -1086,6 +1086,19 @@ class Capture(unittest.TestCase):
             job.get_result.side_effect = None
             self.assertIs(capture_before(scanner.time.monotonic() + 1), job.get_result.return_value)
 
+    def test_one_gb_pi_queue_pauses_and_resumes_at_whole_frames(self):
+        info = SimpleNamespace(f_frsize=4096, f_blocks=384 * 1024**2 // 4096)
+        with patch.object(scanner.os, "statvfs", return_value=info):
+            for frame_bytes, pause, resume in ((18_496_128, 11, 5), (4_624_608, 44, 21)):
+                with self.subTest(frame_bytes=frame_bytes):
+                    blocks = (frame_bytes + info.f_frsize - 1) // info.f_frsize
+                    for count, ready in ((pause - 1, True), (pause, False),
+                                         (resume + 1, False), (resume, True)):
+                        info.f_bavail = info.f_blocks - 1 - count * blocks  # One block for the roll marker.
+                        if scanner.state.roll.disk_wait:
+                            scanner.state.roll.disk_wait.next_check = 0
+                        self.assertEqual(disk_space(), ready)
+
     def test_small_disk_pauses_before_first_step_resumes_and_handles_stop(self):
         scanner.state.set_raws_path = MagicMock()
         info = MagicMock(f_frsize=1, f_bavail=90_000_000, f_blocks=256 * 1024**2)

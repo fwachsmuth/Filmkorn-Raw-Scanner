@@ -1,20 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Create and mount a tmpfs RAM disk at /mnt/ramdisk.
-# Size is computed to leave ~1 GiB free for the camera.
-
 MNT="/mnt/ramdisk"
-LEAVE_KIB=1048576  # 1 GiB in KiB
+GIB_KIB=$((1024 * 1024))
+TOTAL_KIB="$(awk '/^MemTotal:/ && $2 ~ /^[0-9]+$/ {print $2; exit}' /proc/meminfo)"
 
-# Total RAM in KiB
-TOTAL_KIB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
-
-# Keep at least 256 MiB ramdisk if something is weird
-if [[ -z "${TOTAL_KIB}" || "${TOTAL_KIB}" -le $((LEAVE_KIB + 262144)) ]]; then
-  SIZE_KIB=262144
+# Linux reports less than the fitted RAM (about 906 MiB on a 1 GB Pi 4B).
+# On larger boards, leave 1 GiB for the camera and the rest of the system.
+if (( TOTAL_KIB >= 768 * 1024 && TOTAL_KIB <= GIB_KIB )); then
+  SIZE_KIB=$((384 * 1024))
+elif (( TOTAL_KIB > GIB_KIB + 256 * 1024 )); then
+  SIZE_KIB=$((TOTAL_KIB - GIB_KIB))
 else
-  SIZE_KIB=$((TOTAL_KIB - LEAVE_KIB))
+  SIZE_KIB=$((256 * 1024))
 fi
 
 mkdir -p "${MNT}"
