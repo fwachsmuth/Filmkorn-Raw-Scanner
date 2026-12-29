@@ -30,7 +30,7 @@ import logging
 
 from datetime import datetime
 from raw_histogram import (CAMERA_BUFFERS, FULL_RESOLUTION, HALF_RESOLUTION, ExposureCalibration,
-                           RawPreview, settled_exposure)
+                           RawPreview, gate_clipped, settled_exposure)
 from usb_resources import sync_host_resources, sync_usb_resources
 import controller_protocol as protocol
 from controller_protocol import Command, Page, PanelStatus, TransportStatus
@@ -46,7 +46,7 @@ import console_display
 from update_dialog import UpdateDialog
 import scanner_overlays as overlays
 import scan_transfer
-from scan_roll import DiskWait, Roll
+from scan_roll import EMPTY_GATE_FRAMES, DiskWait, Roll
 from transfer_queue import DrainStatus, TransferQueue, has_pending_files
 from roll_receiver import usb_volume
 import storage_guard
@@ -214,12 +214,15 @@ LOCALE_OPTIONS = [
 ]
 LOCALES_DIR = os.path.join(os.path.dirname(__file__), "locales")
 MOTOR_CALIB_DEFAULT = 100  # default motorMinDuty when no calibration is stored
-# Film-end sensor mode
+# The Pi stores the menu index. The controller only needs the sensor mode.
 filmend_stored_idx = 0  # Default to Normal
+FILMEND_CONTENTS_IDX = 3
+SENSOR_DISABLED = 2
 FILMEND_OPTIONS = [
     ("filmend.option.normal",   0),  # HIGH=film present, LOW=no film (default)
     ("filmend.option.inverted", 1),  # LOW=film present, HIGH=no film
-    ("filmend.option.none",     2),  # skip all checks, film always present
+    ("filmend.option.none",     SENSOR_DISABLED),
+    ("filmend.option.contents", SENSOR_DISABLED),
 ]
 FILMEND_DEFAULT_IDX = 0
 current_locale = "en"
@@ -1052,6 +1055,10 @@ class SettingSelection:
 
     def draw(self):
         note = _("awb.hint") if self.page == "awb" else ""
+        if self.page == "filmend" and self.selected == FILMEND_CONTENTS_IDX:
+            note = _("filmend.contents-hint", count=EMPTY_GATE_FRAMES)
+            if state.roll.first_stop_frame > EMPTY_GATE_FRAMES:
+                note += " " + _("filmend.minimum", first=state.roll.first_stop_frame)
         _show_settings_page(self.page, self.labels, self.selected, checked=self.saved,
                             note=note, start_preview=self.page == "awb")
 
@@ -1856,7 +1863,9 @@ def _show_menu_screen():
         if "menu.item.firmware-update" in MENU_ITEMS:
             layout["highlights"] = _release_highlights(notice, MENU_ITEMS.index("menu.item.firmware-update"))
     if "menu.item.filmend-sensor" in MENU_ITEMS:
-        values["menu.item.filmend-sensor"] = _(FILMEND_OPTIONS[_load_filmend_setting()][0])
+        mode = _load_filmend_setting()
+        values["menu.item.filmend-sensor"] = _("filmend.contents-summary" if mode == FILMEND_CONTENTS_IDX
+                                               else FILMEND_OPTIONS[mode][0])
     title = {Page.MAIN: "menu.title", Page.CALIBRATE: "menu.item.calibrate-motor"}.get(group, "menu.item." + page)
     _show_settings_page(page, [_(item) if item else "—" for item in MENU_ITEMS], menu_selected,
                         title=_(title), values=[values.get(item) for item in MENU_ITEMS],
@@ -2657,7 +2666,7 @@ def _reconfigure_camera(raw_size, *, temporary=False):
 
 def _film_sensor(empty):
     _cancel_flat()
-    if filmend_stored_idx == 2:  # Sensor disabled
+    if FILMEND_OPTIONS[filmend_stored_idx][1] == SENSOR_DISABLED:
         state.reset_gate()
         return
     if empty and not state.gate_empty:
@@ -3866,7 +3875,12 @@ def set_lamp_off(arg_bytes=None):
 
 
 def save_scan_dng(request, path):
-    scan_dng.write(path, scan_dng.encode(request, _raw_size()))
+    measure = None
+    if filmend_stored_idx == FILMEND_CONTENTS_IDX and state.roll.check_film_contents():
+        measure = gate_clipped
+    data, empty_gate = scan_dng.encode_and_measure(request, _raw_size(), measure)
+    scan_dng.write(path, data)
+    return empty_gate
 
 
 def _camera_offline():
@@ -4113,7 +4127,7 @@ def shoot_raw(arg_bytes):
             state.stop_scan()
             show_screen("transport-error")
             return
-        save_scan_dng(request, roll.path_pattern.format(roll.next_frame))
+        empty_gate = save_scan_dng(request, roll.path_pattern.format(roll.next_frame))
         display.capture(request)
     except Exception:
         logging.exception("Could not capture or save frame %d", roll.next_frame)
@@ -4123,7 +4137,7 @@ def shoot_raw(arg_bytes):
     finally:
         if request is not None:
             request.release()
-    roll.frame_saved()
+    film_ended = roll.frame_saved(empty_gate=empty_gate)
     display.advances += 1
     now = time.time()
     if roll.last_frame_time is not None:
@@ -4145,6 +4159,10 @@ def shoot_raw(arg_bytes):
     roll.last_frame_time = now
     if status.stopping:
         state.stop_scan(arg_bytes)
+    elif film_ended:
+        logging.info("Blank frame detection stopped the scan after %d empty frames through frame %d",
+                     roll.empty_frames, roll.next_frame - 1)
+        state.stop_scan()
     else:
         say_ready()
 
@@ -5000,8 +5018,14 @@ class ServiceCycle:
 
 
 if __name__ == '__main__':
-    argparse.ArgumentParser().parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--test-film-contents", action="store_true",
+                        help=f"Allow blank frame detection to stop a short test roll after {EMPTY_GATE_FRAMES} empty frames")
+    args = parser.parse_args()
     setup()
+    if args.test_film_contents:
+        logging.warning("Blank frame detection test enabled for this session. Skipping the 2,500-frame minimum.")
+        state.roll.first_stop_frame = EMPTY_GATE_FRAMES
 
     stop_network_check = threading.Event()
     try:

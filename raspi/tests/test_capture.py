@@ -82,7 +82,7 @@ class DngWriter(unittest.TestCase):
         request = MagicMock(config=Capture.config())
         for frame in (fixture(), fixture(model="RaspberryPi imx478"),
                       fixture(model="RaspberryPi imx477", uid=b"12345678901")):
-            with patch.object(scanner.scan_dng, "_pack", return_value=bytearray(frame[0])), \
+            with patch.object(scanner.scan_dng, "_pack", return_value=(bytearray(frame[0]), None)), \
                     self.assertRaises(ValueError):
                 scanner.scan_dng.encode(request, scanner.HALF_RESOLUTION)
 
@@ -104,7 +104,12 @@ class Capture(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "00000000.dng"
-        pack = patch.object(scanner.scan_dng, "_pack", lambda request: bytearray(request.pack_dng()))
+
+        def pack_dng(request, measure):
+            reading = measure(request.raw, request.config["raw"]) if measure else None
+            return bytearray(request.pack_dng()), reading
+
+        pack = patch.object(scanner.scan_dng, "_pack", pack_dng)
         pack.start()
         self.addCleanup(pack.stop)
         self.camera = MagicMock()
@@ -846,6 +851,66 @@ class Capture(unittest.TestCase):
         first = call(42, 141, token + [255, 255, scanner.protocol.crc8([141] + token + [255, 255])])
         second = call(42, 141, token + [0, 0, scanner.protocol.crc8([141] + token + [0, 0])])
         self.assertEqual(write.call_args_list, [first, first, second, second])
+
+    def test_film_contents_saves_last_frame_before_stop_and_ignores_retries(self):
+        state = scanner.state
+        cmd = scanner.Command
+        queue = Path(scanner.RAW_DIRS_PATH)
+        state.set_raws_path = MagicMock()
+        state.roll.path_pattern = str(queue / "{:08d}.dng")
+        request = self.camera.capture_request.return_value
+        self.settled_camera(request)
+        request.pack_dng.return_value = fixture(model="RaspberryPi imx477")[0]
+        raw = np.zeros((1520, 2048), dtype="<u2")
+        raw[1::2, ::2] = 4095
+        request.raw = raw.view("u1")
+        with patch.object(scanner, "filmend_stored_idx", 3), \
+                patch.object(scanner, "gate_clipped", wraps=raw_histogram.gate_clipped) as meter:
+            self.send(cmd.START_SCAN, 65534)
+            state.roll.next_frame = 2451
+            self.send(cmd.SHOOT_RAW, 65534)
+            meter.assert_not_called()
+            self.send(cmd.SHOOT_RAW, 65535)
+            self.send(cmd.SHOOT_RAW, 65535)
+            self.assertEqual(meter.call_count, 1)
+            self.assertEqual(state.roll.empty_frames, 1)
+            for _ in range(48):
+                self.assertFalse(state.roll.frame_saved(empty_gate=True))
+            self.assertEqual(state.roll.next_frame, 2501)
+            scanner.arduino.reset_mock()
+            self.send(cmd.SHOOT_RAW, state.roll.sequence)
+        self.assertTrue((queue / "00002501.dng").exists())
+        self.assertEqual(meter.call_count, 2)
+        self.assertFalse(state.scanning)
+        self.assertTrue(state.transfer.draining)
+        scanner._end_transport.assert_called_once_with(cmd.ABORT_SCAN, self.token)
+        scanner.arduino.write_i2c_block_data.assert_not_called()
+
+    def test_film_contents_needs_both_thresholds_on_the_same_roll(self):
+        roll = scanner.Roll()
+        roll.begin(0)
+        for _ in range(2500):
+            self.assertFalse(roll.frame_saved(empty_gate=True))
+        self.assertFalse(roll.frame_saved(empty_gate=False))
+        for _ in range(49):
+            self.assertFalse(roll.frame_saved(empty_gate=True))
+        self.assertFalse(roll.frame_saved(empty_gate=False))
+        for _ in range(49):
+            self.assertFalse(roll.frame_saved(empty_gate=True))
+        self.assertTrue(roll.frame_saved(empty_gate=True))
+        roll.begin(123)
+        self.assertEqual(roll.empty_frames, 0)
+        self.assertFalse(roll.check_film_contents())
+
+    def test_only_film_contents_measures_scan_frames(self):
+        request = MagicMock(config=self.config())
+        request.pack_dng.return_value = fixture(model="RaspberryPi imx477")[0]
+        scanner.state.roll.next_frame = 10001
+        with patch.object(scanner, "gate_clipped") as meter, patch.object(scanner.scan_dng, "write"):
+            for mode in (0, 1, 2):
+                with patch.object(scanner, "filmend_stored_idx", mode):
+                    self.assertFalse(scanner.save_scan_dng(request, self.path))
+            meter.assert_not_called()
 
     def test_poll_retries_damaged_scan_packets(self):
         scanner.state.scanning = True
@@ -1820,10 +1885,11 @@ class Capture(unittest.TestCase):
     def test_no_flat_with_sensor_disabled(self):
         cmd = scanner.Command
         self.send(cmd.LAMP_ON)
-        with patch.object(scanner, "filmend_stored_idx", 2):
-            self.send(cmd.SET_INITVALUES, 450)
-            self.send(cmd.IDLE)
-            self.assertIsNone(scanner.state.flat_capture)
+        for mode in (2, 3):
+            with patch.object(scanner, "filmend_stored_idx", mode):
+                self.send(cmd.SET_INITVALUES, 450)
+                self.send(cmd.IDLE)
+                self.assertIsNone(scanner.state.flat_capture)
 
     def test_flat_cannot_overwrite_an_existing_file(self):
         cmd = scanner.Command
@@ -2960,6 +3026,20 @@ class Histogram(unittest.TestCase):
             meter.next_shutter(500000, 500000, 500, False)
         with self.assertRaises(ValueError):
             meter.next_shutter(300, 290, 3839, True)
+
+    def test_film_contents_counts_cells_across_the_ffc_area_only(self):
+        config = {"size": (32, 264), "format": "SGRBG12"}
+        raw = np.full((264, 40), 4095, dtype="<u2")  # Bright margins and row padding.
+        gate = raw[:, 6:30]
+        for y, x in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            gate[:] = 4094
+            gate[y:198:2, x::2] = 4095  # Exactly 75%, one clipped site per cell.
+            self.assertFalse(raw_histogram.gate_clipped(raw.view("u1"), config))
+            gate[262+y, 22+x] = 4095
+            self.assertTrue(raw_histogram.gate_clipped(raw.view("u1"), config))
+        gate[:198] = 4095
+        gate[198:] = 4094
+        self.assertFalse(raw_histogram.gate_clipped(raw.view("u1"), config))
 
     def test_exposure_peak_checks_full_height_and_each_bayer_phase(self):
         config = {"size": (32, 260), "format": "SGRBG12"}

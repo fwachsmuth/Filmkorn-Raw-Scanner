@@ -84,6 +84,29 @@ def _samples(words, config):
     return words >> 4 if config["format"] == "SGRBG16" else words
 
 
+def gate_clipped(buffer, config):
+    """Check normalized 12-bit scan data for clipping in over 75% of FFC cells."""
+    left, top, right, bottom = calibration_bounds(*config["size"])
+    raw = buffer[top:bottom, left * 2:right * 2].view("<u2")
+    if raw.shape != (bottom - top, right - left):
+        raise ValueError("Incomplete RAW gate area")
+    cells = raw.size // 4
+    # Most frames rule out an empty gate after just a quarter of the rows.
+    # Work in strips to keep the temporary masks small even in 4K.
+    unclipped = 0
+    for y in range(0, raw.shape[0], 128):
+        strip = raw[y:y+128]
+        unclipped += strip.size // 4
+        if strip.max() >= WHITE_LEVEL:
+            # Two adjacent boolean bytes form one word. OR the two rows
+            # so a cell with several saturated sites still counts once.
+            pairs = (strip == WHITE_LEVEL).view(np.uint16)
+            unclipped -= np.count_nonzero(pairs[::2] | pairs[1::2])
+        if 4 * unclipped >= cells:
+            return False
+    return True
+
+
 def _clipped_neighbours(strip):
     # A 3x3 window includes adjacent colours and the nearest same-colour
     # sites on the Bayer grid. A lone stuck pixel cannot trigger a retry.

@@ -5,6 +5,9 @@ import time
 from typing import Optional
 
 
+EMPTY_GATE_FRAMES = 50
+
+
 class DiskWait:
     def __init__(self, now):
         self.started = now
@@ -17,6 +20,8 @@ class Roll:
         self.sequence = None
         self.path_pattern: Optional[str] = None
         self.next_frame = 0
+        self.empty_frames = 0
+        self.first_stop_frame = 2501
         self.warmup_needed = False
         self.exposure = None
         self.disk_wait = None
@@ -28,16 +33,24 @@ class Roll:
 
     def begin(self, sequence):
         self.next_frame = 1  # Reserve frame zero even without a reference.
+        self.empty_frames = 0
         self.last_progress = time.monotonic()
         self.sequence = sequence
         self._reset_fps()
         self.warmup_needed = True
 
-    def frame_saved(self):
+    def check_film_contents(self):
+        # Skip frames that cannot contribute to the earliest possible stop.
+        return self.next_frame >= self.first_stop_frame - EMPTY_GATE_FRAMES + 1
+
+    def frame_saved(self, *, empty_gate=False):
+        self.empty_frames = self.empty_frames + 1 if empty_gate else 0
+        film_ended = self.next_frame >= self.first_stop_frame and self.empty_frames >= EMPTY_GATE_FRAMES
         self.next_frame += 1
         self.last_progress = time.monotonic()
         # Only the controller sequence wraps. File numbers keep increasing.
         self.sequence = (self.sequence + 1) & 0xffff
+        return film_ended
 
     def _reset_fps(self):
         if self._fps_history is not None:

@@ -358,6 +358,15 @@ class EEPROM(unittest.TestCase):
             self.assertTrue(scanner._backup_incomplete)
             self.assertEqual(scanner._backup_retry_at, 0)
 
+    def test_film_contents_survives_eeprom_restore_as_a_distinct_mode(self):
+        self.backup.files = {9: self.path}
+        with patch.object(scanner, "FILMEND_FILE", self.path):
+            self.assertTrue(scanner._save_filmend_setting(3))
+            self.assertEqual(self.backup._read_image(self.bus)[1], {9: b"3"})
+            self.path.unlink()
+            self.backup.restore(self.bus)
+            self.assertEqual(scanner._load_filmend_setting(), scanner.FILMEND_CONTENTS_IDX)
+
     def test_setting_replace_failure_leaves_controller_and_card_unchanged(self):
         self.path.write_bytes(b"0")
         setting = scanner.SettingSelection("filmend", 2, [], "")

@@ -280,6 +280,10 @@
   "filmend.option.normal": "Normal",
   "filmend.option.inverted": "Invers\u00e9",
   "filmend.option.none": "Aucun",
+  "filmend.option.contents": "Détection d’images vides (expérimentale)",
+  "filmend.contents-summary": "Images vides",
+  "filmend.contents-hint": "Le scan s’arrête si la fenêtre paraît vide pendant {count} images de suite. Pas de FFC automatique.",
+  "filmend.minimum": "Arrêt possible dès l’image {first}.",
   "filmend.title": "Capteur fin de film",
   "filmend.current": "Actuel\u00a0: {label}"
 }

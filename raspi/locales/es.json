@@ -280,6 +280,10 @@
   "filmend.option.normal": "Normal",
   "filmend.option.inverted": "Invertido",
   "filmend.option.none": "Ninguno",
+  "filmend.option.contents": "Detección de fotogramas vacíos (experimental)",
+  "filmend.contents-summary": "Fotogramas vacíos",
+  "filmend.contents-hint": "El escaneo se detiene si la ventanilla parece vacía durante {count} fotogramas seguidos. Sin FFC automática.",
+  "filmend.minimum": "El escaneo puede detenerse a partir del fotograma {first}.",
   "filmend.title": "Sensor fin de film",
   "filmend.current": "Actual: {label}"
 }

@@ -1,5 +1,7 @@
 # Next scanner release
 
+If your scanner has no film-end sensor, try **Settings → Film transport → Film-end sensor → Blank frame detection (experimental)**. The scan stops when the camera sees an empty gate for 50 consecutive frames, no earlier than frame 2,501. Long stretches of clear leader can also trigger a stop. This mode skips the automatic FFC reference.
+
 You can now scan in 2K and 4K on a **1 GB Raspberry Pi 4B**. We tested both modes on a 2 GB Pi limited to 1 GB. If the USB drive or network falls behind, the scanner pauses sooner and resumes automatically when the transfer catches up.
 
 Several scanners can now send scans to one Mac at the same time. Open **Pair Filmkorn-Scanner (Mac)** in **Filmkorn Tools → macOS** to import an existing pairing, add a scanner or test a connection. Give each scanner its own folder. The app is also available on paired drives and in the Mac scan destination.

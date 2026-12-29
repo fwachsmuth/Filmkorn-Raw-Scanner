@@ -280,6 +280,10 @@
   "filmend.option.normal": "Normal",
   "filmend.option.inverted": "Inverted",
   "filmend.option.none": "None",
+  "filmend.option.contents": "Blank frame detection (experimental)",
+  "filmend.contents-summary": "Blank frame detection",
+  "filmend.contents-hint": "The scan stops if the gate looks empty for {count} consecutive frames. Automatic FFC is off.",
+  "filmend.minimum": "The earliest stop is frame {first}.",
   "filmend.title": "Film-end sensor",
   "filmend.current": "Current: {label}"
 }

@@ -280,6 +280,10 @@
   "filmend.option.normal": "Normale",
   "filmend.option.inverted": "Invertito",
   "filmend.option.none": "Nessuno",
+  "filmend.option.contents": "Rilevamento fotogrammi vuoti (sperimentale)",
+  "filmend.contents-summary": "Fotogrammi vuoti",
+  "filmend.contents-hint": "La scansione si ferma se la finestra appare vuota per {count} fotogrammi di fila. FFC automatica disattivata.",
+  "filmend.minimum": "L’arresto è possibile dal fotogramma {first}.",
   "filmend.title": "Sensore fine film",
   "filmend.current": "Corrente: {label}"
 }

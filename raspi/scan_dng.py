@@ -26,7 +26,7 @@ def check_raw_config(config, expected):
         raise ValueError(f"Expected {expected} unpacked 12-bit GRBG, got sensor={sensor}, raw={raw}")
 
 
-def _pack(request):
+def _pack(request, measure):
     from picamera2 import MappedArray
     from pidng.camdefs import Picamera2Camera
     from pidng.core import PICAM2DNG
@@ -47,26 +47,32 @@ def _pack(request):
     writer.options(compress=False)
     # PiDNG finishes packing before the camera reuses the buffer.
     with MappedArray(request, "raw", write=False) as raw:
-        if not pisp:
-            return writer.convert(raw.array)
-        # The Pi 5 puts four padding bits below each sample. Ignore the row padding.
-        words = raw.array[:, :width * 2].view("<u2")
-        if words.shape != (height, width) or np.bitwise_or.reduce(words, axis=None) & 15:
-            raise ValueError("Expected left-aligned 12-bit IMX477 samples")
-        pixels = np.right_shift(words, 4, order="C")
-        return writer.convert(pixels.view("u1"))
+        buffer = raw.array
+        if pisp:
+            # The Pi 5 puts four padding bits below each sample. Ignore the row padding.
+            words = buffer[:, :width * 2].view("<u2")
+            if words.shape != (height, width) or np.bitwise_or.reduce(words, axis=None) & 15:
+                raise ValueError("Expected left-aligned 12-bit IMX477 samples")
+            buffer = np.right_shift(words, 4, order="C").view("u1")
+        # Meter the same 12-bit pixels without mapping or shifting them again.
+        reading = measure(buffer, config) if measure is not None else None
+        return writer.convert(buffer), reading
 
 
 def encode(request, expected):
+    return encode_and_measure(request, expected)[0]
+
+
+def encode_and_measure(request, expected, measure=None):
     check_raw_config(request.config, expected)
-    frame = _pack(request)
+    frame, reading = _pack(request, measure)
     shape, _, offsets = dng.inspect(frame[:4096], len(frame), capture=True)
     if shape != expected:
         raise ValueError(f"Expected {expected} DNG, got {shape}")
     for tag, payload in dng.EDITS.items():
         pos = offsets[tag]
         frame[pos:pos + len(payload)] = payload
-    return frame
+    return frame, reading
 
 
 def write(path, data):

@@ -40,6 +40,7 @@ class Pi5(unittest.TestCase):
         request.picam2.camera_properties = {"Model": "imx477"}
         raw = np.full((height, 2048), 65535, dtype="<u2")
         pixels = np.arange(width * height, dtype="<u2").reshape(height, width) % 4096
+        pixels[::2, 1::2] = 4095
         raw[:, :width] = pixels << 4
         request.config["raw"].update(format="SGRBG16", stride=4096, framesize=raw.nbytes)
         original = request.config["raw"].copy()
@@ -64,7 +65,8 @@ class Pi5(unittest.TestCase):
         }
         with patch.dict(sys.modules, modules):
             raw.flags.writeable = False
-            result = scanner.scan_dng.encode(request, (width, height))
+            result, clipped = scanner.scan_dng.encode_and_measure(request, (width, height), raw_histogram.gate_clipped)
+            self.assertTrue(clipped)
             camera.assert_called_once_with(dict(size=(width, height), format="SGRBG12",
                                                 stride=width * 2, framesize=pixels.nbytes),
                                            request.get_metadata.return_value, "imx477")

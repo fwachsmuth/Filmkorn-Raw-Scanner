@@ -280,6 +280,10 @@
   "filmend.option.normal": "Normal",
   "filmend.option.inverted": "Invertiert",
   "filmend.option.none": "Keiner",
+  "filmend.option.contents": "Leerbilderkennung (experimentell)",
+  "filmend.contents-summary": "Leerbilderkennung",
+  "filmend.contents-hint": "Der Scan endet, wenn das Bildfenster {count} Bilder in Folge leer erscheint. Keine automatische FFC.",
+  "filmend.minimum": "Frühester Stopp bei Bild {first}.",
   "filmend.title": "Filmende-Sensor",
   "filmend.current": "Aktuell: {label}"
 }

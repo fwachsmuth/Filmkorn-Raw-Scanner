@@ -2,7 +2,9 @@
 
 import errno
 import json
+from pathlib import Path
 import subprocess
+import tempfile
 from unittest.mock import MagicMock, call, patch
 
 import numpy as np
@@ -359,6 +361,54 @@ class Buttons(ControllerFixture):
         self.main(6)
         self.press("down")
         self.main(0)
+
+    def test_film_contents_short_roll_stops_the_controller_without_an_extra_step(self):
+        self.patch(pi, _translations={}, current_locale="en", _save_filmend_setting=MagicMock(return_value=True))
+        pi.state.roll.first_stop_frame = pi.EMPTY_GATE_FRAMES  # --test-film-contents
+        pi._load_locale("en")
+        self.settings(3, 0)
+        self.press("ok")
+        with patch.object(pi.overlays, "menu", wraps=pi.overlays.menu) as draw:
+            self.press("up")
+            self.assertEqual(pi.active_setting.labels[3], "Blank frame detection (experimental)")
+            self.assertEqual(draw.call_args.kwargs["note"],
+                             "The scan stops if the gate looks empty for 50 consecutive frames. Automatic FFC is off.")
+        self.press("ok")
+        pi._save_filmend_setting.assert_called_once_with(3)
+        for _ in range(2):
+            self.press("release")
+        self.group(pi.Page.TRANSPORT, 0)
+        self.press("back")
+        self.press("back")
+        self.idle()
+        self.assertEqual(pi._read_transport_status().mode, 2)
+
+        with tempfile.TemporaryDirectory() as queue:
+            raw = np.full((16, 32), 4095, dtype="<u2").view("u1")
+
+            def encode(request, size, measure):
+                return b"frame", measure(raw, {"size": (32, 16)})
+
+            self.patch(pi.scan_dng, encode_and_measure=encode)
+            self.patch(pi, RAW_DIRS_PATH=queue, _roll_conflict=lambda: False,
+                       check_available_disk_space=lambda: True, _capture_settled=MagicMock(),
+                       update_fps_overlay=MagicMock())
+            self.patch(pi.state, _prepare_roll_camera=lambda: True, _claim_storage=lambda reject: True,
+                       set_raws_path=MagicMock())
+            pi.state.roll.path_pattern = str(Path(queue) / "{:08d}.dng")
+            self.board.film(False)
+            self.press("scan")
+            for frame in range(1, 51):
+                self.assertTrue(pi.state.scanning)
+                self.board.key("release")
+                self.board.finish_step()
+                pi.loop()
+                self.assertTrue((Path(queue) / f"{frame:08d}.dng").is_file())
+            self.assertFalse(pi.state.scanning)
+            self.board.key("release")
+            status = pi._read_transport_status()
+            self.assertFalse(status.scanning or status.lit or status.stopping or status.fault)
+            self.assertEqual(self.board.steps, 50)
 
     def test_group_back_and_wrap_restore_the_exact_row(self):
         for row, page, last in ((3, pi.Page.TRANSPORT, 1), (4, pi.Page.MAINTENANCE, 2),

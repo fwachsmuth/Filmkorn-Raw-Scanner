@@ -34,6 +34,16 @@ Only the scanner loop presents panels. The camera callback publishes histogram m
 
 Changing the film exposure keeps the reference. Changing resolution clears it. The scanner can take another while the gate is empty. When you start a scan, the Pi queues the reference as `00000000.dng` and clears the preview copy. The first film frame is always number 1, even if you skipped the reference. With the film sensor disabled, scans start at frame 1 without a reference.
 
+### Blank frame detection (experimental)
+
+Under **Film transport → Film-end sensor**, choose **Blank frame detection (experimental)** to let the camera detect an empty gate. The Pi saves the fourth option as index 3 and sets the controller’s sensor mode to **None** (2). This disables automatic FFC capture.
+
+The Pi checks the same rectangle it meters for FFC, using the 12-bit RAW buffer already open for DNG encoding. A 2×2 Bayer cell counts once if any of its four samples reaches 4095. More than 75% of the cells must clip for 50 consecutive frames. The earliest stop is frame 2,501, so the first frame worth checking is 2,452. An automatic storage pause or a new part keeps the count. A repeated request for a saved frame adds nothing. Starting a new scan clears the count.
+
+The Pi saves the last frame and sends `CMD_ABORT_SCAN` in place of the next `CMD_READY_FRAME`. The controller turns off the lamp without advancing or ejecting film. Pending files transfer as usual.
+
+For a short hardware test, start `scanner.py` with `--test-film-contents`. This lets the scan stop as early as frame 50 for that process only. The regular service uses the full minimum.
+
 ### EEPROM backup
 
 The Pi checks controller firmware before restoring settings. It requests up to 28 bytes at a time with command 80 and polls register 81. A busy reply (`0xF0`) leaves pending scanner commands queued. Each completed reply contains the request tag (`0xE0`–`0xEF`), two offset bytes (high byte first), the data and a CRC-8 over the preceding bytes (polynomial `0x07`, initial value zero). Older Pi software can still read raw data with commands 56 and 58.
@@ -222,19 +232,24 @@ sequenceDiagram
         Cam->>Pi: Return 12-bit RAW and exposure metadata
         Pi->>Controller: Verify roll, frame and lamp status
         Pi->>Disk: Write DNG to /mnt/ramdisk/
-        Pi->>Controller: I2C → CMD_READY_FRAME(n + 1)
+        opt Continue scanning
+            Pi->>Controller: I2C → CMD_READY_FRAME(n + 1)
+        end
     end
 
     Note over Disk: lsyncd watches /mnt/ramdisk/<br/>rsync stages one batch within a part on host or USB<br/>Pi releases RAM after publication
 
-    alt Film end detected
+    alt Pi detects an empty gate
+        Pi->>Controller: CMD_ABORT_SCAN
+    else Film-end sensor triggers
         Controller->>Controller: Film-end sensor triggers<br/>stop scanning
         Controller->>Pi: I2C poll → CMD_STOP_SCAN
+        Pi->>Controller: CMD_ACK_STOP
     else User stops
         User->>Controller: Press STOP
         Controller->>Pi: I2C poll → CMD_STOP_SCAN
+        Pi->>Controller: CMD_ACK_STOP
     end
-    Pi->>Controller: CMD_ACK_STOP
     Pi->>Pi: Wait for RAM disk to drain<br/>then show idle screen
 ```
 
