@@ -24,8 +24,10 @@ echo 'id=0123456789abcdef' > etc/avahi/services/filmkorn.service
 mkdir -p home/pi/.config/filmkorn/tmp "$profiles" etc/.git/objects etc/ssh home/pi/.ssh root var/lib/filmkorn-imaging var/lib/NetworkManager \
   "$app"/{scanner-helpers,systemd} etc/wpa_supplicant usr/share/dbus-1/system.d
 mkdir -p home/pi/.arduino15 home/pi/bin var/lib/apt/lists
+for path in home/pi/.arduino15/package_index.json home/pi/bin/arduino-cli var/lib/apt/lists/test-index; do
+  echo 'excluded-build-cache' > "$path"
+done
 private_state=(
-  home/pi/.arduino15/package_index.json home/pi/bin/arduino-cli var/lib/apt/lists/test-index
   home/pi/.ssh/filmkorn_{owner.json,transaction.json,quarantine}
   var/lib/filmkorn/controller/pending.eep var/lib/filmkorn/update/status.json var/lib/filmkorn/boot/cmdline.test.bak
 )
@@ -97,7 +99,7 @@ cp "$app/systemd/filmkorn-scanner.service" "$scanner"
 { header; archive_files false false false; } | bash /usr/local/bin/assemble.sh | gzip -dc > /result
 [[ $(stat -c%s /result) == $((193 * 1024 * 1024)) ]]
 cmp -n 512 /result /disk
-if grep -aEq 'private-test-data|private-scanner-data|private-controller-data|synthetic-test-secret|[=-]0123456789abcdef' /result; then exit 1; fi
+if grep -aEq 'private-test-data|private-scanner-data|private-controller-data|excluded-build-cache|synthetic-test-secret|[=-]0123456789abcdef' /result; then exit 1; fi
 printf 'console=tty1 root=PARTUUID=abc12345-02 rootwait systemd.show_status=false\n' > /expected-cmdline
 mtype -i /result@@1M ::cmdline.txt | cmp /expected-cmdline -
 printf '%s\n' dtparam=i2c_arm=on camera_auto_detect=1 '[cm4]' otg_mode=1 camera_auto_detect=0 \
