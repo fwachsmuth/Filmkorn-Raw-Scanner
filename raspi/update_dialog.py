@@ -16,6 +16,8 @@ class UpdateDialog:
     preferred: Optional[Release] = None
     error: Optional[str] = None
     mailbox: Optional[deque] = None
+    preview: Optional[deque] = None
+    download: int = 0
     choice: Optional[Release] = None
     confirmation: Optional[int] = None  # 0 = No, 1 = Yes
     deadline: Optional[float] = None
@@ -54,7 +56,8 @@ class UpdateDialog:
         return False
 
     def dismiss_confirmation(self):
-        self.choice = self.confirmation = None
+        self.choice = self.confirmation = self.preview = None
+        self.download = 0
 
     def reset_selection(self):
         self.dismiss_confirmation()

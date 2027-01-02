@@ -4,7 +4,7 @@ set -euo pipefail
 # Runs after git checkout and before flashing.
 # Use this for checks that depend on the checked-out version
 # (e.g., required files, config validation, network tests),
-# and for installing packages or system-wide config changes.
+# without changing the installed packages.
 # Execution details:
 # - Runs as root (systemd-run), not as the pi user.
 # - Minimal environment; HOME is /root and PATH may be limited.
@@ -30,37 +30,23 @@ if [[ -z ${FILMKORN_UPDATE_DISPLAY:-} ]]; then
     python3 -B raspi/update_progress.py prepare || true
 fi
 
-# --- WiFi Captive Portal Dependencies ---
-# Install packages required for the WiFi setup captive portal feature
+# System releases require the installed updater to stage and verify the
+# transaction before checkout. Older updaters cannot complete the handoff.
+if [[ -e raspi/ota-updating/system.json ]] && [[ ${1:-} != --managed || ${FILMKORN_SYSTEM_READY:-} != 1 ]]; then
+    python3 -B raspi/update_progress.py prerequisite || true
+    log "Install v1.5.0 first in Settings → Maintenance → Firmware update."
+    sleep 5  # The old installer immediately replaces this screen with rollback.
+    exit 1
+fi
 
-WIFI_PORTAL_PACKAGES=(
-    hostapd     # WiFi access point daemon
-    dnsmasq     # DHCP/DNS for captive portal
-    python3-flask  # Web framework for portal
-)
-
-# Check if any packages need to be installed
-PACKAGES_TO_INSTALL=()
-for pkg in "${WIFI_PORTAL_PACKAGES[@]}"; do
-    if ! dpkg -l "$pkg" 2>/dev/null | grep -q "^ii"; then
-        PACKAGES_TO_INSTALL+=("$pkg")
+# All supported images already provide these packages. Never resolve a
+# missing dependency against a changing mirror during a firmware update.
+for pkg in hostapd dnsmasq python3-flask; do
+    if ! dpkg -l "$pkg" 2>/dev/null | grep -q '^ii '; then
+        log "Missing Wi-Fi package $pkg. Use a supported scanner image."
+        exit 1
     fi
 done
-
-if [ ${#PACKAGES_TO_INSTALL[@]} -gt 0 ]; then
-    log "preflight: installing WiFi portal packages: ${PACKAGES_TO_INSTALL[*]}"
-    
-    # Update package lists
-    apt-get update -qq
-    
-    # Install packages
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        "${PACKAGES_TO_INSTALL[@]}"
-    
-    log "preflight: packages installed successfully"
-else
-    log "preflight: WiFi portal packages already installed"
-fi
 
 if [[ -z ${FILMKORN_UPDATE_DISPLAY:-} ]]; then
     python3 -B raspi/update_progress.py controller || true

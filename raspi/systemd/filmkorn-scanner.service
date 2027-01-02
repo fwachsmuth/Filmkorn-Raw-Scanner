@@ -1,4 +1,7 @@
 [Unit]
+# A power cut loses the transient permit. Only the updater can admit a test start.
+ConditionPathExists=|!/var/lib/filmkorn/system-update
+ConditionPathExists=|/run/filmkorn-system-start
 Description=Filmkorn Scanner controller
 After=network-online.target
 Wants=network-online.target

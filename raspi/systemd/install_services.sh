@@ -86,6 +86,19 @@ sudo systemctl daemon-reload
 sudo systemctl enable filmkorn-otp-schedule.service
 sudo systemctl start filmkorn-otp-schedule.service
 
+# Stage the recovery entry point in root-owned storage before either
+# service can start. The public key must arrive in an earlier firmware.
+sudo install -m 0755 "$SCRIPT_DIR/../system_update.py" /usr/local/sbin/filmkorn-system-update
+sudo install -m 0644 "$SCRIPT_DIR/filmkorn-system-update.service" \
+  /etc/systemd/system/filmkorn-system-update.service
+signers="$SCRIPT_DIR/../ota-updating/system-signers"
+if [[ -f "$signers" && ! -e "$SCRIPT_DIR/../ota-updating/system.json" && ! -e /etc/filmkorn/system-signers ]]; then
+  sudo install -D -m 0644 "$signers" /etc/filmkorn/system-signers
+fi
+sudo python3 -I -B /usr/local/sbin/filmkorn-system-update --record-base
+sudo systemctl daemon-reload
+sudo systemctl enable filmkorn-system-update.service
+
 ###
 ### filmkorn-scanner.service
 ###

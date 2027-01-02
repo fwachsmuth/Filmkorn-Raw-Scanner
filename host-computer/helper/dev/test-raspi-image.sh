@@ -23,7 +23,9 @@ echo 'host-name=filmkorn-scanner-0123456789abcdef' > etc/avahi/avahi-daemon.conf
 echo 'id=0123456789abcdef' > etc/avahi/services/filmkorn.service
 mkdir -p home/pi/.config/filmkorn/tmp "$profiles" etc/.git/objects etc/ssh home/pi/.ssh root var/lib/filmkorn-imaging var/lib/NetworkManager \
   "$app"/{scanner-helpers,systemd} etc/wpa_supplicant usr/share/dbus-1/system.d
+mkdir -p home/pi/.arduino15 home/pi/bin var/lib/apt/lists
 private_state=(
+  home/pi/.arduino15/package_index.json home/pi/bin/arduino-cli var/lib/apt/lists/test-index
   home/pi/.ssh/filmkorn_{owner.json,transaction.json,quarantine}
   var/lib/filmkorn/controller/pending.eep var/lib/filmkorn/update/status.json var/lib/filmkorn/boot/cmdline.test.bak
 )
@@ -58,7 +60,7 @@ links=etc/systemd/system/multi-user.target.wants
 mkdir -p "$links"
 if verify_services 2>/error; then exit 1; fi
 grep -q 'Enable filmkorn-scanner.service' /error
-for name in filmkorn-{scanner,ramdisk,lsyncd,otp-schedule}.service; do
+for name in filmkorn-{scanner,ramdisk,lsyncd,otp-schedule,system-update}.service; do
   ln -s "../$name" "$links/$name"
 done
 ln -sfn /dev/null "$links/filmkorn-scanner.service"

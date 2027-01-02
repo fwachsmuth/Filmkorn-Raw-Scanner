@@ -19,6 +19,8 @@ for release in v1.0.0 v1.1.1 v1.2.0; do
     -v "$PWD/raspi/systemd:/target/systemd:ro" \
     -v "$PWD/raspi/scanner-helpers:/target/scanner-helpers:ro" \
     -v "$PWD/raspi/ota-updating:/target/ota-updating:ro" \
+    -v "$PWD/raspi/system_update.py:/target/system_update.py:ro" \
+    -v "$PWD/raspi/scanner_releases.py:/target/scanner_releases.py:ro" \
     -v "$PWD/raspi/update_progress.py:/target/update_progress.py:ro" \
     -v "$PWD/raspi/console_display.py:/target/console_display.py:ro" \
     -v "$dev/pishrink/capture.sh:/capture.sh:ro" \
@@ -42,6 +44,7 @@ git() {
       return 0
     fi
     cp -R /target raspi
+    if [[ -e /package-target ]]; then touch raspi/ota-updating/system.json; fi
     echo 'storage_guard() { exec 9</dev/null; }' > raspi/systemd/storage-guard.sh
     mkdir -p scan-controller/build/arduino.avr.pro
     touch scan-controller/build/arduino.avr.pro/scan-controller.ino.with_bootloader.hex
@@ -95,8 +98,15 @@ export -f git sudo python3 logger dpkg
 if [[ $UPDATER == *'trap on_exit EXIT'* ]]; then
   unit=/etc/systemd/system/filmkorn-scanner.service
   echo Type=simple > "$unit"
+  # An installed shell updater must refuse a package target before flash.
+  touch /package-target
+  if bash /old-update.sh v1.5.1; then exit 1; fi
+  [[ -d /failed-checkout && -e /running ]]
+  grep -qx prerequisite /display-stages
+  mv /failed-checkout /rejected-package
+  mv /package-target /tested-package
   touch /fail-restart
-  if bash /old-update.sh v1.3.0; then exit 1; fi
+  if bash /old-update.sh v1.5.0; then exit 1; fi
   [[ -d /failed-checkout && -e /running && ! -e /fail-restart ]]
   grep -qx 'Type=simple' "$unit"
   [[ ! -e /etc/systemd/system/ssh.service.d/filmkorn-pairing.conf ]]
@@ -106,7 +116,7 @@ if [[ $UPDATER == *'trap on_exit EXIT'* ]]; then
   [[ ! -e /var/lib/filmkorn/boot ]]
   : > /display-stages
 fi
-bash /old-update.sh v1.3.0
+bash /old-update.sh v1.5.0
 printf 'prepare\ncontroller\nservices\n' | cmp - /display-stages
 cd /
 source /capture.sh

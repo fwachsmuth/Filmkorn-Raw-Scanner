@@ -40,6 +40,7 @@ import temporary_ssh
 from remote_panel import RemotePanel, wifi_setup_overlay
 import scanner_identity
 import scanner_releases as releases
+import system_update
 import update_notice
 import update_progress
 import console_display
@@ -339,6 +340,7 @@ class State:
         self.transfer = TransferQueue()
         self.needs_setup = False
         self.startup_confirmed = False
+        self.system_check = False
         self.notices = update_notice.UpdateNotices()
         self.notice_text = ""
         self.notice_retry = 0
@@ -854,10 +856,16 @@ def _release_highlights(notice, row):
 
 
 def _show_update_selection():
+    if update_dialog.preview is not None:
+        show_update_screen([_("update.checking")])
+        return
     if update_dialog.confirmation is not None and update_dialog.choice:
         choice = update_dialog.choice
+        note = f"{choice.tag}  ·  {choice.revision[:12]}"
+        if update_dialog.download:
+            note += f"  ·  {(update_dialog.download + 999) // 1000} kB"
         _show_settings_page("update_confirm", [_("update.no"), _("update.yes")], update_dialog.confirmation,
-                            title=_("update.confirm-title"), note=f"{choice.tag}  ·  {choice.revision[:12]}")
+                            title=_("update.confirm-title"), note=note)
         return
     if update_dialog.error:
         logging.error("update: error=%s", update_dialog.error)
@@ -865,19 +873,20 @@ def _show_update_selection():
         return
     if not update_dialog.tags:
         logging.info("update: no installable tags")
-        show_update_screen([_("update.no-update"), _("update.no-tags")])
+        status = "update.checking" if update_dialog.mailbox is not None else "update.no-update"
+        if update_dialog.current_tag:
+            show_update_screen([_(status), _("update.current", tag=update_dialog.current_tag)])
+        else:
+            show_update_screen([_("update.error"), _("update.unknown")])
         return
 
     note = _("update.current", tag=update_dialog.current_tag) if update_dialog.current_tag else ""
     notice = state.notices.current
-    highlights = values = None
+    highlights = None
     if notice and notice.release in update_dialog.tags:
         highlights = _release_highlights(notice, update_dialog.tags.index(notice.release))
-        if highlights and update_dialog.selected == highlights.row:
-            values = [_("update.installed") if r.tag == update_dialog.current_tag else ""
-                      for r in update_dialog.tags]
     _show_settings_page("update", [r.tag for r in update_dialog.tags], update_dialog.selected,
-                        note=note, values=values, highlights=highlights)
+                        note=note, highlights=highlights)
 
 
 def _enter_update_mode():
@@ -894,10 +903,10 @@ def _enter_update_mode():
         update_dialog.current_tag = releases.current_tag(repo_root)
     except OSError:
         logging.exception("Cannot read local releases")
-    _show_update_selection()
 
     # Each visit owns its own mailbox. A late worker can only write to its own.
     mailbox = update_dialog.mailbox = deque()
+    _show_update_selection()
 
     def refresh():
         try:
@@ -929,20 +938,34 @@ def _poll_update():
         return
     if update_dialog.mailbox:
         tags = update_dialog.mailbox.popleft()
+        update_dialog.mailbox = None
         update_dialog.set_tags(tags or ())
         if tags is None:
             update_dialog.error = _("update.could-not-start")
         if not update_dialog.choice:
             _show_update_selection()
+    if update_dialog.preview:
+        size = update_dialog.preview.popleft()
+        update_dialog.preview = None
+        if size is None:
+            update_dialog.dismiss_confirmation()
+            update_dialog.error = _("update.could-not-start")
+        else:
+            update_dialog.download = size
+        _show_update_selection()
     if update_dialog.deadline is not None and time.monotonic() >= update_dialog.deadline:
+        download = update_dialog.download
         choice = update_dialog.choice
+        ready = choice and choice in update_dialog.tags and _update_ready()
         update_dialog.reset_selection()
-        if choice and choice in update_dialog.tags and _update_ready():
-            _start_update(choice)
+        if ready:
+            _start_update(choice, download)
 
 
 def _move_update_selection(step):
     if not update_mode or update_dialog.deadline or update_in_progress:
+        return
+    if update_dialog.preview is not None:
         return
     update_dialog.move(step)
     _show_update_selection()
@@ -953,6 +976,8 @@ def _update_ready():
         if (state.scanning or state.transfer.draining or logs_in_progress or unpair_in_progress
                 or shutting_down or sleep_mode or not update_mode or update_in_progress):
             raise ValueError("Scanner busy")
+        if update_dialog.download and not _transport_stopped():
+            raise ValueError("Cannot confirm idle transport")
         storage_guard.require_tmpfs()
         with manage.idle():
             return True
@@ -965,17 +990,18 @@ def _update_ready():
     return False
 
 
-def _start_update(choice):
+def _start_update(choice, download=0):
     global update_in_progress, update_process
     logging.info("update: starting %s at %s", *choice)
-    show_update_screen([_("update.updating", tag=choice.tag), _("update.please-wait")])
+    message = _("update.downloading") if download else _("update.please-wait")
+    show_update_screen([_("update.updating", tag=choice.tag), message])
     update_script = os.path.join(os.path.dirname(__file__), "ota-updating", "update.sh")
     if shutting_down or sleep_mode or state.scanning or state.transfer.draining or not update_mode:
         return
     try:
         update_process = subprocess.Popen(
             ["sudo", "-n", "systemd-run", "--unit=filmkorn-update", "--collect",
-             "--wait", "--no-ask-password", "/bin/bash", update_script, *choice],
+             "--wait", "--no-ask-password", "/bin/bash", update_script, *choice, *([str(download)] if download else [])],
             cwd=repo_root,
         )
         update_in_progress = True
@@ -987,6 +1013,8 @@ def _start_update(choice):
 def _update_confirm():
     if not update_mode or update_dialog.deadline or update_in_progress or shutting_down or sleep_mode:
         return
+    if update_dialog.preview is not None or update_dialog.error:
+        return
     if update_dialog.press_ok():
         if _update_ready():
             update_dialog.deadline = time.monotonic() + 5.0
@@ -994,6 +1022,20 @@ def _update_confirm():
         else:
             update_dialog.dismiss_confirmation()
         return
+    choice = update_dialog.choice
+    if choice and releases.newer("v1.5.0", choice.tag, development=True):
+        # The first updater release is firmware-only. Look up later plans
+        # off the controller thread and discard late results on Back.
+        preview = update_dialog.preview = deque()
+
+        def inspect_release():
+            try:
+                preview.append(releases.download_size(repo_root, choice))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                logging.exception("Cannot read the system update plan")
+                preview.append(None)
+
+        threading.Thread(target=inspect_release, daemon=True).start()
     _show_update_selection()
 
 
@@ -4468,6 +4510,7 @@ def _setup_hardware(progress):
     GPIO.setup(5, GPIO.IN, pull_up_down=GPIO.PUD_UP)
     
     state = State()
+    state.system_check = system_update.HOLD.exists()
     # Restore settings before choosing a storage route or building overlays.
     arduino = SMBus(1) # Indicates /dev/ic2-1 where the Arduino is connected
     sleep(1) # wait a bit here to avoid i2c IO Errors
@@ -4618,10 +4661,15 @@ def loop():
     _poll_overlay()
     _poll_controller()
     _ack_panel()
-    if pairing_requests is not None:
+    if pairing_requests is not None and not state.system_check:
         _poll_pairing_request(time.monotonic())
     if (not state.startup_confirmed and not state.needs_setup and not shutting_down
             and state.panel and state.setup_request is None and (no_camera or not state.panel.event)):
+        if state.system_check:
+            if no_camera or not camera.capture_metadata():
+                raise RuntimeError("System update requires a working camera")
+            if not _transport_stopped():
+                raise RuntimeError("Cannot confirm idle transport")
         _notify_ready()
         state.startup_confirmed = True
 
@@ -4639,8 +4687,9 @@ def _poll_controller():
     if state.needs_setup:
         _configure_controller()
         return
-    _poll_access(time.monotonic())
-    _check_pairing_file_mtimes()
+    if not state.system_check:
+        _poll_access(time.monotonic())
+        _check_pairing_file_mtimes()
     if state.needs_setup:
         return
 
@@ -4690,6 +4739,8 @@ def _poll_controller():
         logging.error(f"Received unknown command byte: {received[0]} (raw: {received})")
         return
 
+    if state.system_check and command not in (Command.SET_INITVALUES, Command.BOARD_REV):
+        return
     if not state.scanning:
         _poll_download(command == Command.IDLE and received[3] != 2)
     if not state.scanning and command in (Command.IDLE, Command.SET_EXP) and received[3] == 2:
@@ -4947,6 +4998,13 @@ class ServiceCycle:
 
     def step(self, now):
         global idle_since
+        if state.system_check and not shutting_down:
+            if system_update.HOLD.exists():
+                if not state.startup_confirmed:
+                    loop()
+                time.sleep(0.05)
+                return True
+            state.system_check = False
         if not state.scanning and not shutting_down:
             if _poll_sleep_button(now):
                 time.sleep(0.05)

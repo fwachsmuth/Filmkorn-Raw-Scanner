@@ -188,7 +188,9 @@ If the folder or a frame conflicts, the scanner stops and keeps pending frames i
 
 ### Updates and manual service installation
 
-The confirmation screen shows the tag and commit. Back cancels the five-second warning. The scanner checks the transfer queue at confirmation and again before launch. The installer holds the exclusive scan lock, verifies the fetched commit and refuses local changes. It stops the scanner before checkout. The RAM disk stays mounted.
+**Settings → Maintenance → Firmware update** offers only newer versions. The local list, remote list and installer compare numeric versions against release tags on the running commit. An untagged checkout needs a known release before it can update. To return to an older version, write a compatible image to a spare SD card.
+
+The confirmation screen shows the tag, commit and any system download. Back cancels the five-second warning. The scanner checks the transfer queue at confirmation and again before launch. The installer holds the exclusive scan lock, verifies the fetched commit and refuses local changes. It stops the scanner before checkout. The RAM disk stays mounted.
 
 While the scanner service is stopped, the installer shows the current update step on the HDMI console. Older installers first show progress when the new checkout runs `preflight.sh`. During an update restart, the scanner service redraws the last step until the camera takes over. The console uses RGB565 at 800 × 480 or 640 × 480 and falls back to text on other displays.
 
@@ -196,7 +198,15 @@ The programmer reads the connected ATmega328P at each startup. Before a chip era
 
 The scanner reports readiness to systemd after the controller accepts the settings and acknowledges the initial display. With no camera it reports degraded operation and keeps motion disabled. The updater then checks that the scanner and transfer services stay up. On failure the installer restores the previous checkout, firmware and installed service files. If recovery fails, inspect `/var/lib/filmkorn/update/status.json` and the saved files alongside it before another update.
 
-Older updaters first run the new checks in `preflight.sh`, after checkout and before flashing. That hook checks for a stopped scanner, pending files and EEPROM protection. The older installer still controls rollback. The new installer refuses downgrades that lack the storage checks or cannot confirm startup.
+Older updaters first run the new checks in `preflight.sh`, after checkout and before flashing. The older installer still controls rollback. The 1.5.0 test image includes the complete Trixie refresh. A direct jump from an older updater to a package transaction stops here before programming. Missing Wi-Fi dependencies also stop the update. All supported images already include them.
+
+### System packages on the 1.5 branch
+
+The isolated package trial covers only rsync on the original 64-bit Debian 13 image. It stays inactive on the refreshed test image. A firmware release without `raspi/ota-updating/system.json` needs no package server. For a release with that file, the installed updater verifies the SSH-signed Git tag against its existing trust file. The signed commit binds the package list to the selected revision. The installer checks the board, kernel, boot mount, disk space, package database and full inventory. It verifies the local package hash and exact offline APT plan before checkout. A card already at the required inventory skips the package download and second startup.
+
+The scanner must confirm the controller, idle motor, a camera frame and the transfer service before the package step. During this check it accepts no scan, pairing or sleep requests. After stopping both services and checking the queue again, the installer hands the verified files and startup record to `/var/lib/filmkorn/system-update`. This is the end of automatic firmware rollback. Only the local package can be installed from here. A second successful startup and clean package audit are required before the scanner accepts input again.
+
+On reboot, the pending directory blocks normal scanner and transfer startup. `filmkorn-system-update.service` can attempt the same verified release once offline. If recovery fails, leave the card intact, inspect the service journal and `error.json` where available, and boot a compatible recovery card. The inventory fingerprint in `/etc/filmkorn/system-base.json` survives image capture.
 
 ---
 

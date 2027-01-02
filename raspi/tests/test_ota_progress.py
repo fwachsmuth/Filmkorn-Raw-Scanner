@@ -21,7 +21,9 @@ class UpdateDisplay(unittest.TestCase):
             progress = display.Progress()
             progress.messages = json.loads(path.read_text())
             for width in (640, 800):
-                for stage in (*display.STEPS, "rollback", "recovery"):
+                for stage in (*display.STEPS, "rollback", "recovery", "prerequisite",
+                              "verifying", "packages", "system-recovery"):
+                    progress.steps = display.STEPS
                     with self.subTest(locale=path.stem, width=width, stage=stage), \
                             patch.object(console, "framebuffer") as draw, patch.object(console, "text") as text:
                         progress.show(stage, animate=False)
@@ -32,9 +34,10 @@ class UpdateDisplay(unittest.TestCase):
                         self.assertTrue(image[180:270, :, :3].any())
                         self.assertTrue(image[430:470, :width // 2, :3].any())
                         active = np.flatnonzero((image[280, :, :3] == [213, 27, 42]).all(axis=1))
-                        if stage in display.STEPS:
-                            pitch = scanner.overlays.Layout((width, 480)).content // 5
-                            x = width // 2 + (display.STEPS.index(stage) - 2) * pitch + 4
+                        if stage in progress.steps:
+                            count = len(progress.steps)
+                            pitch = scanner.overlays.Layout((width, 480)).content // (count + 1)
+                            x = width // 2 - pitch * count // 2 + progress.steps.index(stage) * pitch + 4
                             np.testing.assert_array_equal(active, np.arange(x, x + pitch - 8))
                         else:
                             self.assertEqual(active.size, 0)

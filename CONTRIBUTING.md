@@ -65,6 +65,16 @@ The scanner starts with its installed updater. Older versions call the new relea
 
 New images and upgrades share `raspi/ota-updating/boot_settings.py`. It sets the console options in `cmdline.txt` and configures the HQ Camera on CAM1 under `[cm4]` in `config.txt`. On an existing card, it backs up each file that needs changes under `/var/lib/filmkorn/boot/` before replacing it. The settings take effect on the next boot.
 
+### Test the 1.5.0 SD image
+
+The unprefixed tag identifies a test image. A fresh card recognizes its installed version without development credentials. Ordinary scanners continue to offer only releases prefixed with `v`. Installing a Git checkout alone leaves the old Linux packages in place.
+
+The image uses the updated 64-bit Trixie packages for Pi 4B, Pi 5 and CM4. Use the same signed Debian and Raspberry Pi indexes for both kernels, firmware, camera libraries and Python bindings. Keep the compiler and libc headers for `raspi/dng_packing.py`, and verify every library linked by `/usr/local/bin/avrdude`. The image carries the prebuilt controller HEX. Install the Arduino CLI and AVR core separately on machines used to rebuild it.
+
+Check both kernel and initramfs pairs, module trees, device trees, IMX477 overlays and the installed package fingerprint. A new card generates its own SSH keys and may need Wi-Fi setup, pairing and motor calibration. Keep the previous card intact. Test short scans at both resolutions, transfers, controller startup and a cold boot on each board.
+
+The existing signed rsync test exercises offline recovery for one package. It cannot perform the full Trixie refresh. Keep that test isolated from the SD image. A separate in-place upgrade must handle the complete package transition, boot files, a reboot and recovery before it can be offered to installed scanners.
+
 ## Announce a scanner update
 
 Pushing `v1.4.0` makes it available under **Settings → Maintenance → Firmware update**. To announce it later, add an annotated tag to the same commit. Write up to three short bullet points in English. Each point has room for two lines on the scanner.

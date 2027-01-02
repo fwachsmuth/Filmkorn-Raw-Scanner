@@ -17,6 +17,9 @@ archive_files() {
     './var/lib/filmkorn-imaging*' 'imaging-*.tgz' './var/backups/*'
     './boot/*userconf*' './boot/*firstrun.sh' './boot/*network-config'
     './var/lib/filmkorn/firstboot.done' './var/swap' './zero.fill'
+    # The scanner flashes a prebuilt controller HEX. Only developer
+    # checkouts need the Arduino toolchain. APT can rebuild its indexes.
+    './home/pi/.arduino15' './home/pi/bin/arduino-cli' './var/lib/apt/lists/*'
     './var/log/*' './tmp/*' './var/tmp/*' './var/cache/apt/archives/*'
     './run/*' './proc/*' './sys/*' './dev/*' './mnt/*/*' './media/*/*'
     "$app"/{.user_and_host,.scan_destination,.host_path,lsyncd-to-host.conf}
@@ -47,7 +50,7 @@ archive_files() {
 # of these, so a clean checkout alone cannot confirm the image is usable.
 service_files() {
   local name
-  for name in filmkorn-{scanner,ramdisk,lsyncd,sleep,wake,otp-schedule,wifi@} usb-{mount-largest,umount}@; do
+  for name in filmkorn-{scanner,ramdisk,lsyncd,system-update,sleep,wake,otp-schedule,wifi@} usb-{mount-largest,umount}@; do
     echo "644 systemd/$name.service etc/systemd/system/$name.service"
   done
   for name in filmkorn-{otp,pairing}; do
@@ -56,6 +59,7 @@ service_files() {
   for name in mount-largest-usb filmkorn-{otp-revoke,otp-schedule,sleep,wake}; do
     echo "755 scanner-helpers/$name.sh usr/local/sbin/$name.sh"
   done
+  echo '755 system_update.py usr/local/sbin/filmkorn-system-update'
   echo '755 scanner-helpers/filmkorn_otp.py usr/local/sbin/filmkorn-otp'
   echo '755 scanner-helpers/create_ramdisk.sh usr/local/sbin/filmkorn-create-ramdisk.sh'
   echo '644 systemd/99-usb-mount-largest.rules etc/udev/rules.d/99-usb-mount-largest.rules'
@@ -74,7 +78,7 @@ verify_services() {
   done < <(service_files)
   # A disabled service can have the correct contents and still never boot.
   # Check the literal target because absolute links refer to the Pi's root.
-  for name in filmkorn-{scanner,ramdisk,lsyncd,otp-schedule}.service; do
+  for name in filmkorn-{scanner,ramdisk,lsyncd,otp-schedule,system-update}.service; do
     link=etc/systemd/system/multi-user.target.wants/$name
     case "$(readlink "$link" || true)" in
       "../$name"|"/etc/systemd/system/$name") ;;
@@ -104,7 +108,12 @@ source_identity() {
     echo "The scanner checkout has local changes. Commit or remove them before imaging." >&2
     return 1
   fi
+  if [[ -e /var/lib/filmkorn/update || -e /var/lib/filmkorn/system-update ]]; then
+    echo "Finish scanner maintenance before capturing the image." >&2
+    return 1
+  fi
   verify_services || return 1
+  python3 -I -B /usr/local/sbin/filmkorn-system-update --check-base || return 1
   digest=$(sha256sum "$repo/scan-controller/build/arduino.avr.pro/scan-controller.ino.with_bootloader.hex") || return 1
   printf '%s %s\n' "$revision" "${digest%% *}"
 }

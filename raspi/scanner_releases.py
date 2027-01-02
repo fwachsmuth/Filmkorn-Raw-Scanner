@@ -16,6 +16,37 @@ class Release(NamedTuple):
     revision: str
 
 
+def version(tag, *, development=False, stable=False):
+    """Order release numbers numerically. A final release follows its previews."""
+    if not isinstance(tag, str) or len(tag) > 64:
+        return ()
+    if not development and not tag.startswith("v" if stable else OTA_TAG_PREFIX):
+        return ()
+    match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+                         r"(?:-([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*))?", tag)
+    if not match:
+        return ()
+    major, minor, patch, preview = match.groups()
+    numbers = (int(major), int(minor), int(patch))
+    if stable:
+        return numbers if preview is None else ()
+    parts = tuple((0, int(p)) if p.isdigit() else (1, p) for p in (preview or "").split("."))
+    return (*numbers, preview is None, parts)
+
+
+def installed_tag(tags):
+    # A test image can carry an unprefixed tag even without a development
+    # SSH key. This does not make unprefixed releases selectable remotely.
+    def key(tag):
+        return version(tag, development=True), tag
+    return max((tag for tag in tags if version(tag, development=True)), key=key, default=None)
+
+
+def newer(current, candidate, *, development=False):
+    baseline = version(current, development=True)
+    return bool(baseline) and version(candidate, development=development) > baseline
+
+
 def _git(repo_root, *args, timeout=None):
     logging.info("update: git %s", " ".join(args))
     return subprocess.run(
@@ -76,6 +107,12 @@ def remote_refs(repo_root, url, *, timeout=30):
 def list_tags(repo_root, *, remote=False):
     # Read the refs without changing the working scanner's tags or its origin.
     dev = _has_dev_keys()
+    head = _git(repo_root, "rev-parse", "--verify", "HEAD")
+    if head.returncode:
+        raise OSError(head.stderr.strip())
+    current = current_tag(repo_root)
+    if not current:
+        return ()
     if remote:
         url = _git(repo_root, "remote", "get-url", "origin").stdout.strip()
         if url.startswith("git@github.com:") and not dev:
@@ -87,15 +124,39 @@ def list_tags(repo_root, *, remote=False):
         if result.returncode:
             raise OSError(result.stderr.strip())
         _, refs = tag_refs(result.stdout)
-    return tuple(Release(tag, sha) for tag, sha in refs.items()
-                 if (tag.startswith(OTA_TAG_PREFIX) or dev)
-                 and re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9._-]+)?", tag))
+    candidates = (Release(tag, sha) for tag, sha in refs.items()
+                  if sha != head.stdout.strip() and newer(current, tag, development=dev))
+    return tuple(sorted(candidates, key=lambda r: version(r.tag, development=dev)))
 
 
 def current_tag(repo_root) -> Optional[str]:
-    result = _git(repo_root, "describe", "--tags", "--exact-match", "--exclude=notify-*")
+    result = _git(repo_root, "tag", "--points-at", "HEAD")
     if result.returncode != 0:
         logging.info("update: no exact tag for current commit")
         return None
-    logging.info("update: current tag is %s", result.stdout.strip())
-    return result.stdout.strip() or None
+    tag = installed_tag(result.stdout.splitlines())
+    logging.info("update: current tag is %s", tag)
+    return tag
+
+
+def download_size(repo_root, choice):
+    """Preview only the chosen revision. The installer verifies it independently."""
+    import system_update
+
+    def git(*args):
+        result = _git(repo_root, *args, timeout=60)
+        if result.returncode:
+            raise OSError(result.stderr.strip())
+        return result.stdout.strip()
+
+    if _git(repo_root, "cat-file", "-e", choice.revision + "^{commit}").returncode:
+        # Keep local refs and FETCH_HEAD untouched even on a cancelled prompt.
+        url = git("remote", "get-url", "origin")
+        if url.startswith("git@github.com:") and not _has_dev_keys():
+            url = "https://github.com/" + url.split(":", 1)[1]
+        git("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules",
+            "--", url, "refs/tags/" + choice.tag)
+    if not git("ls-tree", choice.revision, "--", system_update.PLAN):
+        return 0
+    system_update.validate_plan(git("show", choice.revision + ":" + system_update.PLAN))
+    return 0 if system_update.inventory() == system_update.AFTER else system_update.PACKAGE["bytes"]

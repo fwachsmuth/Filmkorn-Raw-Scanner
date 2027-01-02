@@ -10,7 +10,7 @@ import re
 import threading
 from urllib.request import urlopen
 
-from scanner_releases import Release, remote_refs
+from scanner_releases import Release, remote_refs, version as release_version
 
 
 REPOSITORY = "fwachsmuth/Filmkorn-Raw-Scanner"
@@ -20,12 +20,7 @@ DAY = 24 * 60 * 60
 
 
 def version(tag):
-    if not isinstance(tag, str) or len(tag) > 64:
-        return ()
-    match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", tag)
-    if not match or any(part.startswith("0") and len(part) > 1 for part in match.groups()):
-        return ()
-    return tuple(map(int, match.groups()))
+    return release_version(tag, stable=True)
 
 
 @dataclass(frozen=True)

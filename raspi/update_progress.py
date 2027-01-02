@@ -32,6 +32,7 @@ def _messages():
 
 class Progress:
     def __init__(self):
+        self.steps = STEPS
         self.messages = None
         self.done = threading.Event()
         self.worker = None
@@ -49,10 +50,14 @@ class Progress:
             # Keep the installed version's strings when checkout replaces the files.
             if self.messages is None:
                 self.messages = _messages()
-            step = STEPS.index(stage) + 1 if stage in STEPS else None
+            if stage == "packages":
+                self.steps = ("packages", "startup")
+            elif stage == "verifying":
+                self.steps = ("prepare", "verifying", "controller", "services", "startup")
+            step = self.steps.index(stage) + 1 if stage in self.steps else None
             title = self.messages["update.title" if step else "update.failed"]
             message = self.messages["update." + stage]
-            hint = self.messages["update.recovery-hint" if stage == "recovery" else "update.power"]
+            hint = self.messages["update.recovery-hint" if stage in ("recovery", "system-recovery") else "update.power"]
             self._present(title, message, hint, step, animate)
         except InterruptedError:
             # The installer uses this exception to start rollback on SIGTERM.
@@ -63,7 +68,7 @@ class Progress:
     def _present(self, title, message, hint, step, animate):
         def draw(tick):
             console_display.framebuffer(lambda size: scanner_overlays.update_progress(
-                title, message, hint, step, len(STEPS), tick, size=size))
+                title, message, hint, step, len(self.steps), tick, size=size))
 
         if scanner_overlays:
             try:
@@ -78,7 +83,7 @@ class Progress:
                     self.worker = threading.Thread(target=self._refresh, args=(draw,), daemon=True)
                     self.worker.start()
                 return
-        count = f" ({step}/{len(STEPS)})" if step else ""
+        count = f" ({step}/{len(self.steps)})" if step else ""
         console_display.text(title + count, message, hint)
 
     def _refresh(self, draw):

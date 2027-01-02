@@ -1,0 +1,15 @@
+[Unit]
+Description=Finish an interrupted Filmkorn system update offline
+ConditionPathExists=/var/lib/filmkorn/system-update
+Requires=filmkorn-ramdisk.service
+After=filmkorn-ramdisk.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=10min
+ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/filmkorn-system-update --recover
+ExecStopPost=/usr/bin/python3 -I -B /usr/local/sbin/filmkorn-system-update --report
+
+[Install]
+WantedBy=multi-user.target

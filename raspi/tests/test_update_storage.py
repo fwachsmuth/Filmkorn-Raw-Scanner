@@ -186,6 +186,34 @@ class Maintenance(unittest.TestCase):
             self.assertEqual(scanner.update_dialog.tags, (self.release,))
             self.assertEqual(scanner.update_dialog.confirmation, 1)
 
+    def test_package_preview_binds_size_to_one_confirmation_and_rechecks_motor(self):
+        choice = scanner.releases.Release("v1.5.1", "3" * 40)
+        scanner.update_dialog = scanner.UpdateDialog(tags=(choice,))
+        with patch.object(scanner.threading, "Thread") as thread, \
+                patch.object(scanner.releases, "download_size", return_value=479932), \
+                patch.object(scanner, "_show_settings_page") as page, \
+                patch.object(scanner, "_transport_stopped", return_value=True) as idle:
+            scanner._update_confirm()
+            scanner._move_update_selection(1)
+            scanner._update_confirm()
+            self.assertEqual(scanner.update_dialog.confirmation, 0)
+            thread.call_args.kwargs["target"]()
+            scanner._poll_update()
+            self.assertIn("480 kB", page.call_args.kwargs["note"])
+            scanner._move_update_selection(1)
+            scanner._update_confirm()
+            self.clock.return_value = 6
+            scanner._poll_update()
+            self.assertEqual(idle.call_count, 2)
+            self.assertEqual(self.launch.call_args.args[0][-3:], [*choice, "479932"])
+
+    def test_cannot_launch_when_motor_status_is_unknown(self):
+        scanner.update_dialog.download = 479932
+        with patch.object(scanner, "_transport_stopped", return_value=None), self.assertLogs(level="WARNING"):
+            scanner._update_confirm()
+        self.assertIsNone(scanner.update_dialog.deadline)
+        self.launch.assert_not_called()
+
     def test_confirmation_keeps_revision_and_single_warning_deadline(self):
         self.visit((self.release, scanner.releases.Release("v1.2.0", "2" * 40)))
         scanner._poll_update()
