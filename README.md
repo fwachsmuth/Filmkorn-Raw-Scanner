@@ -11,9 +11,15 @@ Yes, it is. Now anyone can build a scanner that digitizes their films gently and
 
 *(Click to play on Youtube)*
 
+## Getting started
+
+The [scanner image](https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/latest) works on Raspberry Pi 4B (including 1 GB), Raspberry Pi 5 and Compute Module 4. On a CM4 carrier, connect the HQ Camera to CAM1. For setup and your first reel, see the [English user guide](host-computer/helper/tools/guides/Filmkorn%20Scanner%201.4.0%20-%20User%20Guide.pdf) or the [German Bedienungsanleitung](host-computer/helper/tools/guides/Filmkorn%20Scanner%201.4.0%20-%20Bedienungsanleitung.pdf).
+
 ## Software on the scan drive
 
-Open **Filmkorn Tools → Read Me.html** for the guide in English or German. Choose **macOS** or **Windows** in the same folder for the [Decoder installer](https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.0.1) and DNG Tool. The scanner refreshes both when you connect the drive. The 3D models are in **3D-printable Parts**.
+Open **Filmkorn Tools → Read Me.html** for the Decoder guide in English or German. The **macOS** and **Windows** folders contain the [Filmkorn Decoder 1.1.0 installers](https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.1.0) and DNG Tool. The scanner refreshes these files when you connect the drive. The 3D models are in **3D-printable Parts**.
+
+After installing or updating Decoder, open an empty Resolve project and choose **Workspace → Scripts → Install Filmkorn Presets**. Drag the whole scan folder into Resolve. Each part becomes a clip of up to 10,000 film frames. The roll and part numbers appear at the start of each filename.
 
 ## Scan straight to a Mac
 

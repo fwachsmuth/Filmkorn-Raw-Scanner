@@ -54,21 +54,30 @@ td,th { text-align: left; border: 1px solid var(--line); padding: .4em }
 <li>RAW und CinemaDNG mit bis zu 24 Megapixeln und 8192 Pixeln Breite (nur in Resolve Studio)</li>
 <li><strong>SDR und HDR aus demselben Projekt mit demselben Grading</strong> (nur in Resolve Studio). Darüber freue ich mich am meisten. In Farbnegativen steckt ein unglaublicher Belichtungsspielraum. Auf einem Mac oder iPad mit XDR-Display sieht das fast aus wie eine richtige Filmprojektion!</li>
 <li>GPU-Beschleunigung mit Metal, CUDA oder OpenCL</li>
-<li><a href="https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.0.1">Filmkorn Decoder 1.0.1 herunterladen</a> für Macs mit Apple-Chip oder Windows x64. Das Mac-Paket enthält die Vorgaben für Studio. Unter Windows wählst du Free oder Studio. Da die MSI-Datei unsigniert ist, zeigt Windows möglicherweise einen unbekannten Herausgeber an.</li>
+<li><a href="https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.1.0">Filmkorn Decoder 1.1.0 herunterladen</a> für Macs mit Apple-Chip oder Windows x64. Das Mac-Paket enthält die Vorgaben für Studio. Unter Windows wählst du Free oder Studio. Da die MSI-Datei unsigniert ist, zeigt Windows möglicherweise einen unbekannten Herausgeber an.</li>
 </ul>
+<h2 id="de-neu-in-version-110">Neu in Version 1.1.0</h2>
+<ul>
+<li>In Resolve Studio starten die Vorgaben <strong>SDR + HDR</strong> jetzt in SDR. Auf der Color-Seite zeigt <strong>Trim → None</strong> das Bild in Rec.709 Gamma 2.4. Mit <strong>HDR 1000</strong> wechselst du zur HDR-Vorschau. Beide Ansichten verwenden dasselbe Grading.</li>
+<li><strong>Flat-field correction</strong> ermittelt den Lichtverlauf jetzt aus einer glatten Fläche. So hinterlassen Staub und Kratzer auf dem Referenzbild kaum noch Spuren auf der ganzen Rolle. Bei einer neuen Einrichtung ist <strong>Brightness only</strong> voreingestellt. Für Farbstiche am Bildrand oder <strong>Match empty gate</strong> wählst du unter <strong>Advanced → Flat-field correction</strong> die Option <strong>Full RGB</strong>.</li>
+<li>Lass die Leerbilder in der Gruppe. Wenn du nur die Ausleuchtung ändern möchtest, wähle auf dem Referenzbild <strong>Replace FFC only</strong>. Ziehe mit <strong>Open FX Overlay</strong> den Bereich auf und klicke auf <strong>Apply lighting only</strong>. Der Decoder berechnet die Maskenfarbe aus denselben Pixeln neu. Falls er danach fragt, klicke zuerst auf dem ursprünglichen Maskenbild auf <strong>Read saved mask area</strong>.</li>
+<li>Bei neuen Negativen mit <strong>Custom Linear Input</strong> ist <strong>Photographic</strong> voreingestellt. Beim Invertieren liegt die Untergrenze je Kanal bei 0,01 % des jeweiligen Maskenwerts. Beim Bestimmen der Rollenhelligkeit lässt der Decoder Werte unter dieser Grenze aus. Zur Kontrolle kannst du unter <strong>Advanced → Scanner limits and output → Scanner black policy</strong> auf <strong>Strict</strong> umschalten.</li>
+<li>Bei Farbumkehrfilm aus dem Filmkorn-Scanner wählst du für den Weißabgleich die Vorgabe passend zum Filter oder misst eine neutrale Stelle. Mit <strong>Roll brightness</strong> kannst du die Helligkeit der ganzen Rolle bei Negativ- und Umkehrfilm anpassen.</li>
+</ul>
+<p>Beim Öffnen älterer Projekte bleiben die gespeicherte Korrektur und Einstellungen wie Full RGB und Strict erhalten. Für den neuen Filter misst du das Referenzbild noch einmal. Speichere vorher eine Kopie, wenn du die Ergebnisse vergleichen möchtest.</p>
 <h2 id="de-schnellstart">Schnellstart</h2>
 <aside role="note"><strong>Wichtig</strong><p>Hast du mit dem Filmkorn Raw Scanner und Firmware 1.0.0 oder älter gescannt? Korrigiere vor dem Import der DNGs einmal pro Scan die Farbangaben mit dem <strong>Filmkorn DNG Tool</strong>.</p>
 <p><a href="https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-macOS.zip">Mac (Apple-Chip, ZIP)</a> · <a href="https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-Windows-x64.exe">Windows x64</a> · <a href="https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-Windows-ARM64.exe">Windows ARM64</a> · <a href="https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-Windows-x86.exe">Windows x86</a></p>
 </aside>
 <ul>
 <li>Schließe DaVinci Resolve und starte das Installationsprogramm.</li>
-<li>Für die Vorgaben öffnest du ein leeres Projekt und wählst <strong>Workspace → Scripts → Install Filmkorn Presets</strong>.</li>
+<li>Öffne ein leeres Projekt und wähle <strong>Workspace → Scripts → Install Filmkorn Presets</strong>. Führe diesen Schritt auch nach dem Update auf 1.1.0 aus. Lass die alten Vorgaben <strong>SDR + HDR</strong> sichern und ersetzen. Eigene Varianten benennst du vorher um. Bestehende Projekte behalten ihre Einstellungen.</li>
 <li>Richte das <a href="https://github.com/fwachsmuth/Filmkorn-Decoder/wiki/Getting-started#setup">Farbmanagement für dein Projekt</a> ein.</li>
 <li>Importiere deine gescannten Negative oder Positive, am besten als RAW-Dateien.</li>
 <li>Teile die Filmrolle in Szenen auf und fasse alle Clips der Rolle in einer Gruppe zusammen.</li>
 <li>Ziehe <strong>Filmkorn Decoder</strong> aus dem Effects-Panel auf einen der ersten Nodes in Group Pre-Clip. Damit legst du die Grundkorrektur für die ganze Rolle fest.</li>
 <li>Stimme die einzelnen Szenen mit den Primaries, Log Wheels oder HDR Wheels in den Clip-Nodes ab.</li>
-<li>Exportiere deinen Film in SDR, HDR oder beidem. Viel Spaß beim Anschauen!</li>
+<li>Zum Anschauen wählst du in Deliver oder Quick Export <strong>Filmkorn SDR</strong> oder <strong>Filmkorn HDR</strong>. Beide verwenden die automatische Qualitätseinstellung. Die beiden <strong>Master</strong>-Vorgaben verwenden ProRes 422 HQ. Lass in Deliver <strong>Trim Pass</strong> auf <strong>None</strong>. Die Exportvorgabe bestimmt die Ausgabe unabhängig von der Vorschau.</li>
 </ul>
 <p>Die <a href="https://github.com/fwachsmuth/Filmkorn-Decoder/wiki/Getting-started">Anleitung für den Einstieg</a> und das achtminütige Video zeigen dir die Schritte im Detail.</p>
 <p><a class="tutorial" href="https://youtu.be/3RveZm0ggNo" style="background-image:url(https://i.ytimg.com/vi/3RveZm0ggNo/maxresdefault.jpg)"><span>Filmkorn Decoder im Einsatz</span></a><template><iframe loading="lazy" src="https://www.youtube-nocookie.com/embed/3RveZm0ggNo" title="Filmkorn Decoder im Einsatz" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></template></p>
@@ -78,7 +87,8 @@ td,th { text-align: left; border: 1px solid var(--line); padding: .4em }
 <h2 id="de-unterstützung">Unterstützung</h2>
 <p>Filmkorn Decoder ist kostenlos und quelloffen. Wenn dir das Plug-in hilft, deine Filme einem größeren Publikum zu zeigen, <em>und</em> du es dir leisten kannst, freue ich mich über ein paar Meter Super-8-Film. 🎞️</p>
 <p>Das motiviert mich auch, das Plug-in weiterzupflegen. :)</p>
-<p><a class="donate" href="https://www.paypal.me/fwachsmuth">Mit PayPal spenden</a></p>
+<p><a class="donate" href="https://www.paypal.me/fwachsmuth">Mit PayPal spenden</a>
+<a href="https://ko-fi.com/R0X82CURH6">Mit Ko-fi spenden</a></p>
 <h2 id="de-selbst-kompilieren">Selbst kompilieren</h2>
 <p>Du brauchst CMake ab 3.21, die Boost-Header ab 1.88 und Xcode (Apple-Chip) oder Visual Studio 2022 (Windows x64). Gib den Pfad zum Ordner <code>Developer/OpenFX</code> deiner Resolve-Installation an.</p>
 <pre><code class="language-sh">cmake -S . -B build -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release &quot;-DFILMKORN_OFX_SDK=/path/to/Developer/OpenFX&quot;
@@ -99,21 +109,30 @@ cmake --build build --config Release --target FilmkornDecoder
 <li>Supports up to 24 MP Raw Files / CinemaDNG with up to 8192 px (Resolve Studio only)</li>
 <li><strong>SDR and HDR output from one project/grade</strong> (Resolve Studio only). This is what makes me most happy — color neg has an incredible latitude and if you have e.g. a Mac or iPad with an XDR display, the results look incredibly dynamic, really resembling a proper projection!</li>
 <li>Really fast thanks to careful GPU acceleration (Metal, CUDA, OpenCL). No stutter from this plugin!</li>
-<li><a href="https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.0.1">Download Filmkorn Decoder 1.0.1</a> for Apple silicon or Windows x64. The Mac package includes Studio presets. On Windows, choose Free or Studio. Windows may show an unknown publisher because the MSI is unsigned.</li>
+<li><a href="https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.1.0">Download Filmkorn Decoder 1.1.0</a> for Apple silicon or Windows x64. The Mac package includes Studio presets. On Windows, choose Free or Studio. Windows may show an unknown publisher because the MSI is unsigned.</li>
 </ul>
+<h2 id="whats-new-in-110">What’s new in 1.1.0</h2>
+<ul>
+<li>In Resolve Studio, the <strong>SDR + HDR</strong> presets now open in SDR. On the Color page, <strong>Trim → None</strong> shows Rec.709 Gamma 2.4. Choose <strong>HDR 1000</strong> to preview HDR. The two views share your grade.</li>
+<li><strong>Flat-field correction</strong> now fits a smooth surface to the lighting in your reference. This keeps dust and scratches on a blank frame from showing up across the roll. New setups start with <strong>Brightness only</strong>. Choose <strong>Full RGB</strong> under <strong>Advanced → Flat-field correction</strong> for uneven color or <strong>Match empty gate</strong>.</li>
+<li>Keep the blank frames in the group. To change the lighting without choosing a new mask sample, select <strong>Replace FFC only</strong> on the lighting frame. Draw the area with <strong>Open FX Overlay</strong> and click <strong>Apply lighting only</strong>. The Decoder recalculates the mask color from the same pixels. If it asks, use <strong>Read saved mask area</strong> on the original mask frame first.</li>
+<li>New <strong>Custom Linear Input</strong> negatives use <strong>Photographic</strong>. During inversion, each channel has a lower limit of 0.01% of its mask level. The Decoder skips samples below that limit when setting roll brightness. For diagnostics, choose <strong>Strict</strong> under <strong>Advanced → Scanner limits and output → Scanner black policy</strong>.</li>
+<li>For color reversal from a Filmkorn scanner, choose the white balance preset that matches your filter, or measure a neutral patch. You can adjust <strong>Roll brightness</strong> on both negatives and reversal film.</li>
+</ul>
+<p>Opening an older project keeps the saved correction, including Full RGB and Strict. To use the new filter, measure the reference again. Save a copy first if you want to compare the results.</p>
 <h2 id="quick-start">Quick Start</h2>
 <aside role="note"><strong>Important</strong><p>If you scanned with Filmkorn Raw Scanner firmware 1.0.0 or earlier, use the <strong>Filmkorn DNG Tool</strong> to correct the color tags before importing your DNGs. You only need to do this once per scan.</p>
 <p><a href="https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-macOS.zip">Mac (Apple silicon, ZIP)</a> · <a href="https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-Windows-x64.exe">Windows x64</a> · <a href="https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-Windows-ARM64.exe">Windows ARM64</a> · <a href="https://github.com/fwachsmuth/Filmkorn-Raw-Scanner/releases/download/dng-tool-v0.1.2/Filmkorn-DNG-Tool-Windows-x86.exe">Windows x86</a></p>
 </aside>
 <ul>
 <li>Quit DaVinci Resolve and run the installer.</li>
-<li>To add the presets, open an empty project and choose <strong>Workspace → Scripts → Install Filmkorn Presets</strong>.</li>
+<li>Open an empty project and choose <strong>Workspace → Scripts → Install Filmkorn Presets</strong>. Run this again after upgrading to 1.1.0. Choose to back up and replace the old <strong>SDR + HDR</strong> presets. If you customized one, rename it first. Existing projects keep their settings.</li>
 <li>Set up <a href="https://github.com/fwachsmuth/Filmkorn-Decoder/wiki/Getting-started#setup">color management for your project</a>.</li>
 <li>Import your scanned negatives (or positives), ideally scanned as raw files</li>
 <li>Split the imported film roll into scenes and group all its clips</li>
 <li>Use the <strong>Filmkorn Decoder</strong> plugin (Effects panel) on a Pre-Clip node. It should run very early in the chain and outputs a base grade for the entire film roll</li>
 <li>Use regular built-in grading tools (Primary Wheels, Log Wheels, HDR Wheels etc) in regular Clip Color nodes to grade each scene</li>
-<li>Export as SDR and/or HDR and enjoy amazing results :)</li>
+<li>In Deliver or Quick Export, choose <strong>Filmkorn SDR</strong> or <strong>Filmkorn HDR</strong> for a viewing copy. Both use automatic quality. The two <strong>Master</strong> presets use ProRes 422 HQ. Leave <strong>Trim Pass</strong> at <strong>None</strong> in Deliver. The export preset selects the output independently of the viewer.</li>
 </ul>
 <p>For more detailed information, read the <a href="https://github.com/fwachsmuth/Filmkorn-Decoder/wiki/Getting-started">Getting Started Guide</a>, or watch this 8 min video for a detailed walkthrough:</p>
 <p><a class="tutorial" href="https://youtu.be/3RveZm0ggNo" style="background-image:url(https://i.ytimg.com/vi/3RveZm0ggNo/maxresdefault.jpg)"><span>Filmkorn Decoder Tutorial</span></a><template><iframe loading="lazy" src="https://www.youtube-nocookie.com/embed/3RveZm0ggNo" title="Filmkorn Decoder Tutorial" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></template></p>
@@ -123,7 +142,8 @@ cmake --build build --config Release --target FilmkornDecoder
 <h2 id="support">Support</h2>
 <p>Filmkorn Decoder is free and open source. If it helps you bring your films to a wider audience, <em>and</em> you can afford it, consider buying me a few meters of Super 8 film. 🎞️</p>
 <p>That also motivates me to keep the plugin maintained. :)</p>
-<p><a class="donate" href="https://www.paypal.me/fwachsmuth">Donate via PayPal</a></p>
+<p><a class="donate" href="https://www.paypal.me/fwachsmuth">Donate via PayPal</a>
+<a href="https://ko-fi.com/R0X82CURH6">ko-fi</a></p>
 <h2 id="compilation">Compilation</h2>
 <p>You'll need CMake 3.21+, Boost 1.88+ headers and Xcode (Apple silicon) or Visual Studio 2022 (Windows x64). Point CMake at Resolve’s <code>Developer/OpenFX</code> folder.</p>
 <pre><code class="language-sh">cmake -S . -B build -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release &quot;-DFILMKORN_OFX_SDK=/path/to/Developer/OpenFX&quot;

@@ -1,10 +1,55 @@
-# Next scanner release
+# Filmkorn Raw Scanner 1.4.0
 
-If your scanner has no film-end sensor, try **Settings → Film transport → Film-end sensor → Blank frame detection (experimental)**. The scan stops when the camera sees an empty gate for 50 consecutive frames, no earlier than frame 2,501. Long stretches of clear leader can also trigger a stop. This mode skips the automatic FFC reference.
+## Long rolls in DaVinci Resolve
 
-You can now scan in 2K and 4K on a **1 GB Raspberry Pi 4B**. We tested both modes on a 2 GB Pi limited to 1 GB. If the USB drive or network falls behind, the scanner pauses sooner and resumes automatically when the transfer catches up.
+Drag the whole scan folder into Resolve. Each part of the roll appears as a separate clip, whether you scanned to a USB drive or a Mac. **Part 01** holds up to 10,000 film frames plus the optional picture of the empty gate. **Part 02** starts at frame 10,001.
+
+The roll and part come first in the filenames, so you can tell the clips apart even in a small thumbnail. For example, `R001-P01_00010000.dng` is followed by `R001-P02_00010001.dng`. Each scanner counts from R001 to R999, then starts again at R001.
+
+**STOP ends the roll.** Pressing SCAN again starts a new one. If the scanner pauses to let the drive or network catch up, it resumes on the same roll automatically.
+
+## Scanning without a film-end sensor
+
+Choose **Settings → Film transport → Film-end sensor → Blank frame detection (experimental)**. The scan stops when the camera sees an empty gate for 50 consecutive frames. The earliest stop is frame 2,501. For a shorter strip, press **STOP** yourself.
+
+Long stretches of clear leader can also trigger a stop. This setting skips the automatic flat-field reference (FFC).
+
+## Filmkorn Decoder 1.1.0
+
+Open **Filmkorn Tools** beside your scans for the [Decoder 1.1.0 installers](https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.1.0) for Apple silicon and Windows x64, the bilingual **Read Me.html** and both scanner guides.
+
+Flat-field correction now reduces the effect of dust and scratches in the reference frame across the roll. The updated SDR + HDR project presets open in SDR. **After installing or updating Decoder**, open an empty Resolve project and choose **Workspace → Scripts → Install Filmkorn Presets**.
+
+## Raspberry Pi support
+
+One SD image works on all three boards.
+
+- **Raspberry Pi 4B** now supports 2K and 4K scanning with 1 GB of RAM. We tested both modes on a 2 GB Pi limited to 1 GB. If the drive falls behind, the scanner pauses sooner and resumes when the transfer catches up.
+- **Raspberry Pi 5** uses all 12 bits from the HQ Camera for preview, exposure metering and DNG capture. If you see **USB power limited to 600 mA**, try connecting the 27 W supply directly. Opening Preview clears the message.
+- **Compute Module 4** supports the HQ Camera on **CAM1**. The update preserves custom camera port selections.
+
+## Other improvements
+
+- If the scanner loses its Ethernet address, it tries to reconnect automatically. The display helps you tell a loose cable from a missing Mac drive, a changed folder, a permissions problem or a full disk.
+- New DNGs include the camera model and a unique ID for each frame. The scanner also avoids an extra copy of the RAW frame when writing DNGs.
+
+## Updating
+
+Choose **Settings → Maintenance → Firmware update** and select **v1.4.0**. On a 1 GB Pi 4B or a CM4, reboot once after updating for the new memory or camera settings to take effect.
+
+Already paired with a Mac on 1.3.0? Keep using your existing pairing. If you’re coming from an earlier version, open **Filmkorn Tools → macOS → Pair Filmkorn-Scanner (Mac)** and choose **I** to import your pairing.
+
+For a new SD card, write **filmkorn-raspi-20270102-1.4.0.img.gz** with Raspberry Pi Imager. Leave the file compressed. The matching **.sha256** file lets you check the download.
+
+---
+
+# Filmkorn Raw Scanner 1.3.0
 
 Several scanners can now send scans to one Mac at the same time. Open **Pair Filmkorn-Scanner (Mac)** in **Filmkorn Tools → macOS** to import an existing pairing, add a scanner or test a connection. Give each scanner its own folder. The app is also available on paired drives and in the Mac scan destination.
+
+---
+
+# Filmkorn Raw Scanner 1.2.0
 
 Open **Filmkorn Tools** on the scan drive for the [Filmkorn Decoder 1.0.1 installers](https://github.com/fwachsmuth/Filmkorn-Decoder/releases/tag/v1.0.1) and the English and German **Read Me.html**. The scanner moves its tools from the old **Filmkorn** folder and leaves your own files there.
 
